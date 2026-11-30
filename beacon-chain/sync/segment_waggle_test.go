@@ -101,8 +101,8 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	require.Equal(t, pubsub.ValidationIgnore, accept(bad), "a rejection as sync stopped")
 }
 
-// stoppingCtx is a context whose stop shows in Err while Done stays open, so that no AfterFunc
-// callback runs on it: the moment after a context is cancelled and before its callbacks have run.
+// stoppingCtx is a test fake that shows its stop through Err while Done stays open, so that no
+// AfterFunc callback runs: the moment after a context is cancelled and before its callbacks run.
 type stoppingCtx struct {
 	context.Context
 	stopped atomic.Bool

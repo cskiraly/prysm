@@ -271,10 +271,17 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	if ctx.Err() != nil {
 		return errors.Wrap(ErrSegmentsNotEnqueued, "the caller gave the group up before the node on Waggle took it")
 	}
+	// One publish at a time waits for the node. It holds the node's place until Publish returns,
+	// past its caller's deadline if the node is still busy; another is refused before any work.
+	release, ok := n.Reserve()
+	if !ok {
+		return errors.Wrap(ErrSegmentsNotEnqueued, "an earlier group still waits for the node on Waggle")
+	}
 	pbs := make([]*ethpb.ExecutionPayloadSegment, 0, len(segs))
 	for _, seg := range segs {
 		pb, err := seg.ToProto()
 		if err != nil {
+			release()
 			return errors.Wrap(err, "could not convert payload segment to its wire type")
 		}
 		pbs = append(pbs, pb)
@@ -283,9 +290,7 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
 	s.SegmentGroupSeen(bytesutil.ToBytes32(segs[0].Group), place, count, threshold)
 	// The node takes the group on its goroutine, which may be busy with a received segment's accept
-	// path: the caller's deadline, which its fallback to the whole envelope waits on, is kept. The
-	// goroutine left behind at the deadline ends when the node is free, and until then the node
-	// refuses another publish at once.
+	// path: the caller's deadline, which its fallback to the whole envelope waits on, is kept.
 	type published struct {
 		res seacast.PublishResult
 		err error
@@ -293,14 +298,13 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	out := make(chan published, 1)
 	go func() {
 		res, err := n.Publish(ctx, pbs)
+		release() // before the result, so that a caller's next publish finds the place free
 		out <- published{res, err}
 	}()
 	select {
 	case p := <-out:
 		switch {
 		case p.err == nil:
-		case errors.Is(p.err, segmentgossip.ErrPublishWaiting):
-			return errors.Wrap(ErrSegmentsNotEnqueued, "an earlier group still waits for the node on Waggle")
 		case ctx.Err() != nil && errors.Is(p.err, ctx.Err()):
 			return errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
 		default:

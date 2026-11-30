@@ -184,14 +184,11 @@ var (
 	wagglePace = []seacast.HeartbeatPhase{seacast.BeatPace}
 )
 
-// ErrPublishWaiting is Publish's error while another publish waits for the node's goroutine.
-var ErrPublishWaiting = errors.New("segmentgossip: another publish waits for the Waggle node")
-
 // WaggleNode is the payload's SEACAST node on Waggle at one fork digest.
 type WaggleNode struct {
 	b         *waggle.Binding
 	heartbeat time.Duration
-	waiting   chan struct{} // holds the one publish that may wait for the node's goroutine
+	waiting   chan struct{} // the one place for a publish that waits for the node's goroutine
 }
 
 // NewWaggleNode makes the node on w, the Waggle on h, over the payload type t. It runs once Run is
@@ -268,16 +265,21 @@ func (n *WaggleNode) beat(ctx context.Context) {
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
-// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
-// ended by the time the node's goroutine takes them: a group its caller gave up on is not published
-// later. One publish at a time waits for that goroutine; another returns ErrPublishWaiting at once.
-func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
+// Reserve takes the node's one place for a publish that waits for its goroutine, and returns the
+// function that gives it back. It returns false while another publish holds the place.
+func (n *WaggleNode) Reserve() (release func(), ok bool) {
 	select {
 	case n.waiting <- struct{}{}:
-		defer func() { <-n.waiting }()
+		return func() { <-n.waiting }, true
 	default:
-		return seacast.PublishResult{}, ErrPublishWaiting
+		return nil, false
 	}
+}
+
+// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
+// ended by the time the node's goroutine takes them: a group its caller gave up on is not published
+// later.
+func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {
 		c, err := ChunkOfSegment(seg)

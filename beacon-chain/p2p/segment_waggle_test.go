@@ -287,7 +287,8 @@ func waggleEvents(t *testing.T, counter string) float64 {
 // for the node, another is refused at once. Once the node is free, it does not publish the group its
 // caller gave up on: in the second after, no segment of it reaches the other service, and the node's
 // Publish with an ended context publishes nothing. A caller whose context has ended already gets
-// ErrSegmentsNotEnqueued before its batch is converted.
+// ErrSegmentsNotEnqueued before its batch is converted. The node's place for a waiting publish is
+// given back when the node is free, and when a batch fails conversion: the next publish goes out.
 func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	svcs, digest := waggleServices(t, 2)
 	src, other := svcs[0], svcs[1]
@@ -307,17 +308,16 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 		t.Fatal("the source's node never ran its accept hook")
 	}
 
+	late, next := waggleTestGroup(t, 8, 4, 0xdd), waggleTestGroup(t, 8, 4, 0xee)
 	const deadline = 300 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), deadline)
 	defer cancel()
 	start := time.Now()
-	late := waggleTestGroup(t, 8, 4, 0xdd)
 	err := src.s.BroadcastSegments(ctx, late)
 	took := time.Since(start)
 	t.Logf("BroadcastSegments returned %v after %v, the node busy", err, took)
 	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
 	require.Equal(t, true, took < deadline+500*time.Millisecond, "returned %v after the deadline", took-deadline)
-	next := waggleTestGroup(t, 8, 4, 0xee)
 	err = src.s.BroadcastSegments(t.Context(), next)
 	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
 	require.ErrorContains(t, "an earlier group still waits", err, "a publish while another waits")
@@ -341,6 +341,19 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	require.Equal(t, 0, res.PeersAdmitted, "a publish with an ended context")
 	// A segment without a descriptor fails conversion, so only the check before it gives this error.
 	require.ErrorIs(t, src.s.BroadcastSegments(ended, []*segments.SegmentMessage{{}}), ErrSegmentsNotEnqueued)
+
+	n := src.s.segmentWaggle.node(digest)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if give, ok := n.Reserve(); ok {
+			give()
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the publish given up on never gave the node's place back")
+		}
+	}
+	require.ErrorContains(t, "could not convert", src.s.BroadcastSegments(t.Context(), []*segments.SegmentMessage{{}}))
+	require.NoError(t, src.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xff)), "the publish after a failed conversion")
 }
 
 // TestSegmentWaggleLeaveWhileBusy: while the node at a digest is busy with a received segment's accept
