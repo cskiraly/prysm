@@ -174,6 +174,7 @@ func TestConfigureBeaconChain_SegmentedAggregateGossip(t *testing.T) {
 // TestConfigureBeaconChain_SeacastWaggle: --seacast-waggle needs the payload's segment path, and is
 // refused beside the aggregates' chunk path, which the Waggle binding does not carry yet.
 func TestConfigureBeaconChain_SeacastWaggle(t *testing.T) {
+	t.Cleanup(InitWithReset(&Flags{}))
 	app := cli.App{}
 	set := flag.NewFlagSet("test", 0)
 	set.Bool(SeacastWaggle.Name, true, "test")
