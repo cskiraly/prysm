@@ -44,7 +44,7 @@ type WaggleConfig struct {
 	// their lifetimes, and its gossip the lazy degree, factor, windows and retransmissions.
 	Gossip pubsub.GossipSubParams
 	// Limits is the deferred store's limit per peer and the live window, as the gossipsub path's.
-	Limits pubsub.SeacastLimits
+	Limits seacast.Limits
 	// UplinkMbps is the node's uplink, which stretches the ask window below askUplinkMbps as on the
 	// gossipsub path.
 	UplinkMbps int
@@ -85,7 +85,7 @@ func CheckWaggleUplink(uplinkMbps int) error {
 // own. The relations take the mesh's sizes and no backoff after a PRUNE. Not set: the switches of a
 // host's mesh (JoinPush, JoinedByLink, ForwardPerID) and of a decode (PushRebuilt, DropTombstones),
 // which the Waggle node runs neither. The node's heartbeat is the WaggleNode's (HostHeartbeat).
-func WaggleNodeConfig(p pubsub.TypeParams, cfg WaggleConfig) seacast.Config {
+func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
 	g := cfg.Gossip
 	// The node's holding lasts as long as the router's: the seen cache's lifetime, and at least the
 	// history's.
@@ -213,9 +213,9 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 			return nil, errors.New("segmentgossip: Waggle aggregates need the forward-all type, its topic and level 1")
 		}
 		registry.aggregate = &waggleAggregateType{t: a.Type, verify: a.Verify}
-		types = append(types, pubsub.SeacastTypeAggregate)
-		attached = map[seacast.TypeID]waggle.Attached{pubsub.SeacastTypeAggregate: registry.aggregate}
-		topics[pubsub.SeacastTypeAggregate] = a.TopicName
+		types = append(types, TypeAggregate)
+		attached = map[seacast.TypeID]waggle.Attached{TypeAggregate: registry.aggregate}
+		topics[TypeAggregate] = a.TopicName
 	}
 	b, err := waggle.New(h, w, waggle.Config{
 		Driver: driver.Config{
@@ -369,7 +369,7 @@ func (r waggleRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
 	switch id {
 	case seacast.TypePayload:
 		return r.payload, true
-	case pubsub.SeacastTypeAggregate:
+	case TypeAggregate:
 		if r.aggregate != nil {
 			return r.aggregate, true
 		}

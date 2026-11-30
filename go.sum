@@ -161,8 +161,10 @@ github.com/creack/pty v1.1.7/go.mod h1:lj5s0c3V2DBrqTV7llrYr5NG6My20zk30Fl46Y7Do
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/cskiraly/go-waggle v0.0.0-20261129225821-ae42343e1c53 h1:eZzf/BIIeeZKO8SoqSJKmRQHIVQEQJvUvqZJDIdNijY=
 github.com/cskiraly/go-waggle v0.0.0-20261129225821-ae42343e1c53/go.mod h1:BG+FmqnBl+UPlN0WQ08wCN0NR2f5Kmb0kdbLKBOjbnY=
-github.com/cskiraly/seacast-go v0.3.1-0.20261130162321-95d8fb3f6762 h1:F386CQS6TKwfzzO3ac9GzN+HgGMn+1Oiuaqo4r/w2+0=
-github.com/cskiraly/seacast-go v0.3.1-0.20261130162321-95d8fb3f6762/go.mod h1:hpjhkbYLx6kKbjsvM6JPamzpFXs6R2lDGM/iW4Of594=
+github.com/cskiraly/seacast-go v0.3.1-0.20261130222258-21eebfa19afe h1:dipiLgvhA4f2OxsYsI885xGoYsnugV8b483y+KZLj1A=
+github.com/cskiraly/seacast-go v0.3.1-0.20261130222258-21eebfa19afe/go.mod h1:hpjhkbYLx6kKbjsvM6JPamzpFXs6R2lDGM/iW4Of594=
+github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130222258-21eebfa19afe h1:XMviTF2LAxNvaYh2U9nxAi87JdWGfHD4sgyreY6ELmk=
+github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130222258-21eebfa19afe/go.mod h1:/F0McdMua/d/tAWLu2tZy5reAp+2TlGMTQSKDhELUS0=
 github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130173701-95f879cee14b h1:+M0GXUCpAsIK/0cwNLXTc6fXFsj3D+z3R/+/w3kY8Eo=
 github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130173701-95f879cee14b/go.mod h1:DQrjHpazt5s56QEz5P4VfmPyPLArTpq99DbPIxT1zY4=
 github.com/cyberdelia/templates v0.0.0-20141128023046-ca7fffd4298c/go.mod h1:GyV+0YP4qX0UQ7r2MoYZ+AvYDp12OF5yg4q8rGnyNh4=
@@ -558,8 +560,6 @@ github.com/libp2p/go-libp2p-asn-util v0.4.1 h1:xqL7++IKD9TBFMgnLPZR6/6iYhawHKHl9
 github.com/libp2p/go-libp2p-asn-util v0.4.1/go.mod h1:d/NI6XZ9qxw67b4e+NgpQexCIiFYJjErASrYW4PFDN8=
 github.com/libp2p/go-libp2p-mplex v0.11.0 h1:0vwpLXRSfkTzshEjETIEgJaVxXvg+orbxYoIb3Ty5qM=
 github.com/libp2p/go-libp2p-mplex v0.11.0/go.mod h1:QrsdNY3lzjpdo9V1goJfPb0O65Nms0sUR8CDAO18f6k=
-github.com/libp2p/go-libp2p-pubsub v0.19.0 h1:9eyitBeXjW09XyDQF+EYL6RGRJ50Df1G9aTjB3XOMQQ=
-github.com/libp2p/go-libp2p-pubsub v0.19.0/go.mod h1:BfhG/m4TM39nKlcW6myqsoUjsJhOPpSLBCo4OtHLweI=
 github.com/libp2p/go-libp2p-testing v0.12.0 h1:EPvBb4kKMWO29qP4mZGyhVzUyR25dvfUIK5WDu6iPUA=
 github.com/libp2p/go-libp2p-testing v0.12.0/go.mod h1:KcGDRXyN7sQCllucn1cOOS+Dmm7ujhfEyXQL5lvkcPg=
 github.com/libp2p/go-mplex v0.7.0 h1:BDhFZdlk5tbr0oyFq/xv/NPGfjbnrsDam1EvutpBDbY=

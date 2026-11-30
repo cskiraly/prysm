@@ -175,6 +175,9 @@ func (s *Service) pubsubOptions() ([]pubsub.Option, error) {
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithRawTracer(&gossipTracer{host: s.host, allowedTopics: filt}),
 	}
+	if s.upload != nil {
+		psOpts = append(psOpts, pubsub.WithRawTracer(s.upload))
+	}
 
 	if len(s.cfg.StaticPeers) > 0 {
 		directPeersAddrInfos, err := parsePeersEnr(s.cfg.StaticPeers)
@@ -192,45 +195,26 @@ func (s *Service) pubsubOptions() ([]pubsub.Option, error) {
 		psOpts = s.partialColumnBroadcaster.AppendPubSubOpts(psOpts)
 	}
 	if features.Get().SeacastWaggle {
-		if err := s.seacastWaggleTypes(); err != nil {
+		if err := s.seacastTypes(); err != nil {
 			return nil, err
 		}
 	} else if features.Get().EnableSegmentedPayloadGossip {
-		seacastOpts, err := s.seacastOptions(filt)
-		if err != nil {
+		if err := s.seacastGossipRule(); err != nil {
 			return nil, err
 		}
-		psOpts = append(psOpts, seacastOpts...)
+		if err := s.seacastTypes(); err != nil {
+			return nil, err
+		}
+		s.segmentDriver = newSegmentDriver(s.segmentAggregateType != nil)
+		psOpts = append(psOpts, pubsub.WithRouterHooks(s.segmentDriver.mux))
 	}
 
 	return psOpts, nil
 }
 
-// seacastOptions are the router's options for SEACAST's payload path on the segment topic. They
-// are built only from a setting that segmentgossip.CheckSetting passes, so a node whose setting
-// breaks one of the path's conditions does not start.
-func (s *Service) seacastOptions(filt pubsub.SubscriptionFilter) ([]pubsub.Option, error) {
-	setting, typ := s.seacastSetting(filt)
-	agg, err := s.seacastAggregateType()
-	if err != nil {
-		return nil, err
-	}
-	if agg != nil {
-		setting.SegmentTopics = append(setting.SegmentTopics, agg.Topics()...)
-		setting.TypeTopics = append(setting.TypeTopics, agg.Topics()...)
-		setting.Aggregate = agg
-	}
-	if err := segmentgossip.CheckSetting(setting); err != nil {
-		return nil, err
-	}
-	s.segmentPayloadType = typ
-	s.segmentAggregateType = agg
-	s.seacastMetrics = &segmentgossip.PathMetrics{Payload: typ.Counts()} // exported once the router is built (NewService)
-	return segmentgossip.RouterOptions(setting, typ, gossipSubHeartbeatInterval, s.seacastMetrics), nil
-}
-
-// seacastWaggleTypes makes the types that carry their chunks over Waggle.
-func (s *Service) seacastWaggleTypes() error {
+// seacastTypes makes the types whose chunks the node carries, on either binding. The node decodes
+// nothing, so the aggregates run under the forward-all rule.
+func (s *Service) seacastTypes() error {
 	uplink := features.Get().SeacastUplinkMbps
 	if err := segmentgossip.CheckWaggleUplink(uplink); err != nil {
 		return err
@@ -250,58 +234,22 @@ func (s *Service) seacastWaggleTypes() error {
 	return nil
 }
 
-// seacastSetting is the node's setting for the segment path, and the payload type it runs: the
-// segment topic at every fork digest of the schedule, the subscription filter that must admit them,
-// cancel on, and the fork's default limits, which bound no group a peer names.
-func (s *Service) seacastSetting(filt pubsub.SubscriptionFilter) (segmentgossip.Setting, *segmentgossip.PayloadType) {
-	var topics []string
-	for _, t := range s.allTopicStrings() {
-		if isSegmentTopic(t) {
-			topics = append(topics, t)
-		}
-	}
-	uplink := features.Get().SeacastUplinkMbps
-	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
-		Topics:       topics,
-		CurrentTopic: s.currentSegmentTopic,
-		CurrentSlot:  s.seacastCurrentSlot,
-		UplinkMbps:   uplink,
-	})
-	return segmentgossip.Setting{
-		SegmentTopics: topics,
-		Allowed:       filt.CanSubscribe,
-		TypeTopics:    typ.Topics(),
-		Params:        typ.Params(),
-		Limits:        pubsub.DefaultSeacastLimits,
-		Cancel:        true,
-		UplinkMbps:    uplink,
-	}, typ
-}
-
-// seacastAggregateType is the PQ aggregates' type on the segment path, nil with their flag off: the
-// aggregate segment topic at every fork digest of the schedule from the PQ fork on, under the rule
-// --seacast-aggregate-rule names. A rule the node does not know is an error, and the node does not
-// start.
-func (s *Service) seacastAggregateType() (*segmentgossip.AggregateType, error) {
+// seacastGossipRule checks --seacast-aggregate-rule where the aggregates run on gossipsub: a rule the
+// node does not know is an error, and the node does not start. Any rule but forward-all is warned
+// of, since the node runs forward-all: Silver's rule (the default) needs a level 2 that the node does
+// not run.
+func (s *Service) seacastGossipRule() error {
 	if !features.Get().EnableSegmentedAggregateGossip {
-		return nil, nil
+		return nil
 	}
 	rule, err := segmentgossip.ParseAggregateRule(features.Get().SeacastAggregateRule)
 	if err != nil {
-		return nil, errors.Wrap(err, "seacast")
+		return errors.Wrap(err, "seacast")
 	}
-	var topics []string
-	for _, t := range s.allTopicStrings() {
-		if isAggregateSegmentTopic(t) {
-			topics = append(topics, t)
-		}
+	if rule != segmentgossip.AggregateRuleForwardAll {
+		log.WithField("rule", rule).Warn("The aggregates' chunks run under the forward-all rule: the rule named needs a decode the SEACAST node does not run")
 	}
-	return segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{
-		Topics:      topics,
-		UplinkMbps:  features.Get().SeacastUplinkMbps,
-		Rule:        rule,
-		CurrentSlot: s.seacastCurrentSlot,
-	}), nil
+	return nil
 }
 
 // currentSegmentTopic is the segment topic at the current fork digest, empty before the node knows

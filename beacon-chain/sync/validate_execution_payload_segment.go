@@ -135,14 +135,30 @@ func (s *Service) validateExecutionPayloadSegment(ctx context.Context, pid peer.
 }
 
 // joinSegmentWaggle has the p2p service carry the payload's segments at nse's fork digest over Waggle
-// (--seacast-waggle), with the accept path as its node's level 1: the Waggle binding's side of the
-// accept path, as validateExecutionPayloadSegment is gossipsub's. The node's level 1 is not told the
+// (--seacast-waggle). See joinSegmentNode.
+func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
+	s.joinSegmentNode(nse, "Waggle", s.cfg.p2p.JoinSegmentWaggle)
+}
+
+// joinSegmentGossip has the p2p service carry the payload's segments at nse's fork digest over
+// gossipsub's router, whose hooks hand the segment topics to the SEACAST node. See joinSegmentNode.
+func (s *Service) joinSegmentGossip(nse params.NetworkScheduleEntry) {
+	s.joinSegmentNode(nse, "gossipsub", s.cfg.p2p.JoinSegmentGossip)
+}
+
+// joinSegmentNode has the p2p service run the SEACAST node of binding at nse's fork digest through
+// join, with the accept path as the node's level 1: the node's side of the accept path, as
+// validateExecutionPayloadSegment is a plain gossipsub topic's. The node's level 1 is not told the
 // sender, so the per-peer budget on opening groups does not apply there. The place the path notes a
 // group under is the segment topic's gossip name at the digest.
-func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
+func (s *Service) joinSegmentNode(
+	nse params.NetworkScheduleEntry,
+	binding string,
+	join func([4]byte, func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, pubsub.ValidatorEx) error,
+) {
 	place := s.addDigestToTopic(p2p.ExecutionPayloadSegmentTopicFormat, nse.ForkDigest) + s.cfg.p2p.Encoding().ProtocolSuffix()
 	if s.subscriptionRequestExpired(nse) {
-		log.WithFields(s.subscribeLogFields(place, nse)).Debug("Not carrying payload segments over Waggle as we are already past the next fork epoch")
+		log.WithFields(s.subscribeLogFields(place, nse)).Debugf("Not carrying payload segments over %s as we are already past the next fork epoch", binding)
 		return
 	}
 	digest := nse.ForkDigest
@@ -152,7 +168,8 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 		defer func() {
 			if r := recover(); r != nil {
 				log.WithField("error", r).
-					WithField("recoveredAt", "joinSegmentWaggle").
+					WithField("recoveredAt", "joinSegmentNode").
+					WithField("binding", binding).
 					WithField("stack", string(debug.Stack())).
 					Error("Panic occurred")
 				res = pubsub.ValidationIgnore
@@ -167,7 +184,7 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 		defer context.AfterFunc(s.ctx, cancel)()
 		v, err := s.acceptSegment(ctx, segmentArrival{place: place, digest: digest, chunk: chunk})
 		if err != nil {
-			log.WithError(err).WithField("verdict", v.gossip()).Debug("Payload segment from Waggle not accepted")
+			log.WithError(err).WithField("verdict", v.gossip()).Debugf("Payload segment from %s not accepted", binding)
 		}
 		res = v.gossip()
 		// A peer is not held to a rejection reached as the validation timed out, as in the wrapper, or
@@ -195,8 +212,8 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 			return res
 		}
 	}
-	if err := s.cfg.p2p.JoinSegmentWaggle(digest, accept, acceptAggregate); err != nil {
-		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Error("Could not carry segments over Waggle")
+	if err := join(digest, accept, acceptAggregate); err != nil {
+		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Errorf("Could not carry segments over %s", binding)
 	}
 }
 
@@ -225,9 +242,8 @@ type segmentArrival struct {
 //
 // The chunk that completes a group is followed by the group's recovery, the payload's decompression
 // when the descriptor says it was compressed, the envelope's decode, and the envelope topic's checks.
-// The binding has read the chunk from its wire form by then. The path tells the binding's path what it
-// learns of the group: its shape (SegmentGroupSeen) and, once recovered and its completing chunk
-// accepted, its bytes (SegmentGroupCommitted).
+// The binding has read the chunk from its wire form by then. The path tells the binding's path the
+// group's shape (SegmentGroupSeen).
 //
 // It checks first that the node takes chunks (segmentPathOpen). A binding that checks that itself before
 // it reads the chunk from its wire form, as the gossipsub validator does, calls acceptOpenSegment.
@@ -315,12 +331,7 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 		log.WithFields(logrus.Fields{"groupSlot": seg.Slot, "payloadSlot": slot}).Debug("Reassembled payload envelope is not of its group's slot")
 		return segmentIgnore, nil
 	}
-	// From here on the segment is accepted, so it reaches the binding's path. That path's decode of the
-	// group cuts it again for its missing segments, and takes these bytes rather than recover them a
-	// second time. They are handed over only now: a segment refused above never reaches the path, which
-	// then may never decode the group, and the bytes would wait for the window to pass it. Nothing below
-	// writes to them.
-	s.cfg.p2p.SegmentGroupCommitted(bytesutil.ToBytes32(seg.Group), complete)
+	// From here on the segment is accepted, so it reaches the binding's path.
 
 	// The envelope gets the envelope topic's checks, branch by branch. Their verdict is the
 	// envelope's, not this segment's: the segment verified against its root, and the peer that sent
@@ -478,16 +489,6 @@ func (s *Service) spendSegmentAuthBudget(pid peer.ID) bool {
 	// One step: Add reports how much fitted under the cap, so a full bucket admits nothing
 	// and two concurrent validators cannot both pass a check-then-charge.
 	return s.segmentAuthLimiter.Add(pid.String(), 1) == 1
-}
-
-// executionPayloadSegmentSubscriber handles the output of segment validation. Segments need no
-// work here: the reassembler already holds them, and the validator itself hands a completed
-// group's envelope to the import or the pending queue.
-func (s *Service) executionPayloadSegmentSubscriber(_ context.Context, msg proto.Message) error {
-	if _, ok := msg.(*ethpb.ExecutionPayloadSegment); !ok {
-		return errWrongMessage
-	}
-	return nil
 }
 
 // envelopeSlot is a decoded envelope's slot, its payload's slot number, as the envelope handlers read

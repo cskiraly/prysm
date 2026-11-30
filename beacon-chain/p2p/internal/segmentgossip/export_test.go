@@ -3,6 +3,7 @@ package segmentgossip
 import (
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/bindings/gossipsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -45,3 +46,15 @@ func WaggleAggregateTypeOf(t *AggregateType, verify func(peer.ID, []byte) ChunkV
 }
 
 var ChunkOfAggregateSegment = chunkOfAggregateSegment
+
+// GossipAggregateOf is the aggregates over t as a node on gossipsub runs them, with no level 1. For
+// tests.
+func GossipAggregateOf(t *AggregateType) gossipsub.Attached {
+	return gossipAggregate{&waggleAggregateType{t: t}}
+}
+
+// RebuildAttached is the aggregates' level 2. For tests.
+var RebuildAttached = rebuildAttached
+
+// ErrAggregateMessage is the error of a message on the aggregate topic that is no chunk. For tests.
+var ErrAggregateMessage = errAggregateMessage

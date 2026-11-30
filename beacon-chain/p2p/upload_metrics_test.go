@@ -9,8 +9,11 @@ import (
 	"github.com/OffchainLabs/prysm/v7/config/features"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 )
 
 // uploadSeries returns the exported series of the metric name, keyed by their label values joined
@@ -72,44 +75,85 @@ func TestUploadSeriesExported(t *testing.T) {
 	}
 }
 
-// uploadStub is a router's written bytes, given.
-type uploadStub struct {
-	stat    pubsub.UploadStat
-	byTopic map[string]pubsub.TopicUpload
+// TestUploadTracerCountsAWrite: the tracer splits a written RPC into its message frames by topic, its
+// control by kind and the rest, each field with its tag and length, and the parts add up to the RPC's
+// bytes with their length prefix.
+func TestUploadTracerCountsAWrite(t *testing.T) {
+	topicA, topicB := "/eth2/a", "/eth2/b"
+	msgA1 := &pubsubpb.Message{Topic: &topicA, Data: make([]byte, 300)}
+	msgA2 := &pubsubpb.Message{Topic: &topicA, Data: make([]byte, 10)}
+	msgB := &pubsubpb.Message{Topic: &topicB, Data: make([]byte, 200)}
+	ihave := &pubsubpb.ControlIHave{TopicID: &topicA, MessageIDs: []string{"one", "two"}}
+	iwant := &pubsubpb.ControlIWant{MessageIDs: []string{"three"}}
+	graft := &pubsubpb.ControlGraft{TopicID: &topicB}
+	prune := &pubsubpb.ControlPrune{TopicID: &topicA}
+	dontwant := &pubsubpb.ControlIDontWant{MessageIDs: []string{"four", "five"}}
+	sub := true
+	rpc := &pubsub.RPC{}
+	rpc.Subscriptions = []*pubsubpb.RPC_SubOpts{{Subscribe: &sub, Topicid: &topicB}}
+	rpc.Publish = []*pubsubpb.Message{msgA1, msgB, msgA2}
+	rpc.Control = &pubsubpb.ControlMessage{
+		Ihave: []*pubsubpb.ControlIHave{ihave}, Iwant: []*pubsubpb.ControlIWant{iwant},
+		Graft: []*pubsubpb.ControlGraft{graft}, Prune: []*pubsubpb.ControlPrune{prune},
+		Idontwant: []*pubsubpb.ControlIDontWant{dontwant},
+	}
+	field := func(m proto.Message) int64 { return int64(1 + protowire.SizeBytes(proto.Size(m))) }
+
+	u := newUploadTracer()
+	u.SendRPCCompleted(rpc, "", 0)
+	u.SendRPCCompleted(&pubsub.RPC{RPC: pubsubpb.RPC{Publish: []*pubsubpb.Message{msgB}}}, "", 0)
+	s, byTopic := u.uploadSnapshot()
+
+	require.DeepEqual(t, map[string]topicUpload{
+		topicA: {frames: 2, bytes: field(msgA1) + field(msgA2)},
+		topicB: {frames: 2, bytes: 2 * field(msgB)},
+	}, byTopic)
+	require.Equal(t, field(ihave), s.ihave)
+	require.Equal(t, field(iwant), s.iwant)
+	require.Equal(t, field(dontwant), s.idontwant)
+	require.Equal(t, field(graft)+field(prune), s.graftPrune)
+	require.Equal(t, int64(2), s.writes)
+	want := int64(protowire.SizeBytes(proto.Size(&rpc.RPC))) + int64(protowire.SizeBytes(1+protowire.SizeBytes(proto.Size(msgB))))
+	require.Equal(t, want, s.all)
+	var frames int64
+	for _, tu := range byTopic {
+		frames += tu.bytes
+	}
+	require.Equal(t, s.all, frames+s.ihave+s.iwant+s.idontwant+s.graftPrune+s.other, "the parts don't add up to the bytes written")
+	require.Equal(t, true, s.other > 0, "the subscription and the framing not counted as the rest")
 }
 
-func (u *uploadStub) UploadStats() pubsub.UploadStat               { return u.stat }
-func (u *uploadStub) UploadByTopic() map[string]pubsub.TopicUpload { return u.byTopic }
-func (u *uploadStub) UploadSnapshot() (pubsub.UploadStat, map[string]pubsub.TopicUpload) {
+// uploadStub is a router's written bytes, given.
+type uploadStub struct {
+	stat    uploadStat
+	byTopic map[string]topicUpload
+}
+
+func (u *uploadStub) uploadSnapshot() (uploadStat, map[string]topicUpload) {
 	return u.stat, u.byTopic
 }
 
-// TestUploadCollectorExportsTheRouters: every count the router keeps of its written bytes is
-// exported under its series, frames by topic and class, control by kind.
+// TestUploadCollectorExportsTheRouters: every count the tracer keeps of the written bytes is exported
+// under its series, frames by topic under the one class, control by kind.
 func TestUploadCollectorExportsTheRouters(t *testing.T) {
 	prev := uploadBytesCollector.source()
 	t.Cleanup(func() { uploadBytesCollector.set(prev) })
 	stub := &uploadStub{
-		stat: pubsub.UploadStat{
-			PushBytes: 1100, AnswerBytes: 70, PushFrames: 11, AnswerFrames: 1,
-			IHaveBytes: 21, IWantBytes: 22, IDontWantBytes: 23, GraftPruneBytes: 24, OtherBytes: 25,
-			Writes: 9, AllBytes: 1100 + 70 + 21 + 22 + 23 + 24 + 25,
+		stat: uploadStat{
+			ihave: 21, iwant: 22, idontwant: 23, graftPrune: 24, other: 25,
+			writes: 9, all: 1100 + 70 + 21 + 22 + 23 + 24 + 25,
 		},
-		byTopic: map[string]pubsub.TopicUpload{
-			"/eth2/t": {PushBytes: 1000, PushFrames: 10, AnswerBytes: 70, AnswerFrames: 1},
-			"/eth2/u": {PushBytes: 100, PushFrames: 1},
+		byTopic: map[string]topicUpload{
+			"/eth2/t": {bytes: 1070, frames: 11},
+			"/eth2/u": {bytes: 100, frames: 1},
 		},
 	}
 	uploadBytesCollector.set(stub)
 
 	frameBytes, _ := uploadSeries(t, "p2p_pubsub_written_frame_bytes_total")
-	require.DeepEqual(t, map[string]float64{
-		"push/" + "/eth2/t": 1000, "answer/" + "/eth2/t": 70, "push/" + "/eth2/u": 100, "answer/" + "/eth2/u": 0,
-	}, frameBytes)
+	require.DeepEqual(t, map[string]float64{"all/" + "/eth2/t": 1070, "all/" + "/eth2/u": 100}, frameBytes)
 	frames, _ := uploadSeries(t, "p2p_pubsub_written_frames_total")
-	require.DeepEqual(t, map[string]float64{
-		"push/" + "/eth2/t": 10, "answer/" + "/eth2/t": 1, "push/" + "/eth2/u": 1, "answer/" + "/eth2/u": 0,
-	}, frames)
+	require.DeepEqual(t, map[string]float64{"all/" + "/eth2/t": 11, "all/" + "/eth2/u": 1}, frames)
 	control, _ := uploadSeries(t, "p2p_pubsub_written_control_bytes_total")
 	require.DeepEqual(t, map[string]float64{"ihave": 21, "iwant": 22, "idontwant": 23, "graft_prune": 24}, control)
 	framing, _ := uploadSeries(t, "p2p_pubsub_written_framing_bytes_total")
@@ -117,31 +161,17 @@ func TestUploadCollectorExportsTheRouters(t *testing.T) {
 	writes, _ := uploadSeries(t, "p2p_pubsub_writes_total")
 	require.DeepEqual(t, map[string]float64{"": 9}, writes)
 	all, _ := uploadSeries(t, "p2p_pubsub_written_bytes_total")
-	require.DeepEqual(t, map[string]float64{"": float64(stub.stat.AllBytes)}, all)
+	require.DeepEqual(t, map[string]float64{"": float64(stub.stat.all)}, all)
 }
 
 // writingStub is a router that writes a 100-byte frame on topic t right after each read of its counts.
 type writingStub struct{ n int64 }
 
-func (w *writingStub) counts() (pubsub.UploadStat, map[string]pubsub.TopicUpload) {
-	s := pubsub.UploadStat{PushBytes: w.n, PushFrames: w.n / 100, AllBytes: w.n}
-	m := map[string]pubsub.TopicUpload{"t": {PushBytes: w.n, PushFrames: w.n / 100}}
+func (w *writingStub) uploadSnapshot() (uploadStat, map[string]topicUpload) {
+	s := uploadStat{all: w.n}
+	m := map[string]topicUpload{"t": {bytes: w.n, frames: w.n / 100}}
 	w.n += 100
 	return s, m
-}
-
-func (w *writingStub) UploadStats() pubsub.UploadStat {
-	s, _ := w.counts()
-	return s
-}
-
-func (w *writingStub) UploadByTopic() map[string]pubsub.TopicUpload {
-	_, m := w.counts()
-	return m
-}
-
-func (w *writingStub) UploadSnapshot() (pubsub.UploadStat, map[string]pubsub.TopicUpload) {
-	return w.counts()
 }
 
 // TestUploadCollectorOneSnapshot: a scrape's frame bytes add up to its total even when the router
@@ -183,11 +213,11 @@ func TestUploadCollectorFollowsTheService(t *testing.T) {
 		return s
 	}
 	a := service()
-	require.Equal(t, uploadSource(a.pubsub), uploadBytesCollector.source(), "the service's router not exported")
+	require.Equal(t, uploadSource(a.upload), uploadBytesCollector.source(), "the service's router not exported")
 	b := service()
-	require.Equal(t, uploadSource(b.pubsub), uploadBytesCollector.source(), "the second service's router not exported")
+	require.Equal(t, uploadSource(b.upload), uploadBytesCollector.source(), "the second service's router not exported")
 	require.NoError(t, a.Stop())
-	require.Equal(t, uploadSource(b.pubsub), uploadBytesCollector.source(), "the first service's stop took the second's router")
+	require.Equal(t, uploadSource(b.upload), uploadBytesCollector.source(), "the first service's stop took the second's router")
 	require.NoError(t, b.Stop())
 	require.Equal(t, nil, uploadBytesCollector.source(), "a stopped service's router still exported")
 	_, found := uploadSeries(t, "p2p_pubsub_writes_total")

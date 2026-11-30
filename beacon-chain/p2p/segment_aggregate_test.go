@@ -4,23 +4,19 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
-	p2ptest "github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/testing"
 	"github.com/OffchainLabs/prysm/v7/config/features"
 	fieldparams "github.com/OffchainLabs/prysm/v7/config/fieldparams"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/consensus-types/primitives"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
-	"github.com/golang/snappy"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/sirupsen/logrus"
 	logTest "github.com/sirupsen/logrus/hooks/test"
@@ -63,10 +59,10 @@ func TestAggregateSegmentTopicMapping(t *testing.T) {
 }
 
 // TestSeacastRouterOptionsAggregate: with the aggregates' segments on, the node runs the aggregate
-// type beside the payload's, on the aggregate segment topic at every digest from the PQ fork on and
-// on no other, under the rule the flag names, and its options build a router. Without the flag
-// there is no aggregate type, and its topic is not allowed. A rule the node does not know stops
-// startup.
+// type beside the payload's, its topic allowed at every digest from the PQ fork on and at no other,
+// under the forward-all rule whatever rule the flag names, since the node runs no level 2; its
+// options build a router. Without the flag there is no aggregate type, and its topic is not allowed.
+// A rule the node does not know stops startup.
 func TestSeacastRouterOptionsAggregate(t *testing.T) {
 	seacastPQConfig(t)
 	for _, on := range []bool{false, true} {
@@ -81,9 +77,7 @@ func TestSeacastRouterOptionsAggregate(t *testing.T) {
 			opts, err := s.pubsubOptions()
 			require.NoError(t, err)
 			require.NoError(t, newRouter(t, opts))
-			for _, topic := range s.segmentPayloadType.Topics() {
-				require.Equal(t, false, isAggregateSegmentTopic(topic), topic)
-			}
+			require.NotNil(t, s.segmentDriver)
 			allowed := pubsub.NewAllowlistSubscriptionFilter(s.allTopicStrings()...)
 			pqTopic := fmt.Sprintf(AggregateAndProofSegmentTopicFormat, params.ForkDigest(params.BeaconConfig().PQForkEpoch)) +
 				s.Encoding().ProtocolSuffix()
@@ -96,11 +90,7 @@ func TestSeacastRouterOptionsAggregate(t *testing.T) {
 				return
 			}
 			require.NotNil(t, s.segmentAggregateType)
-			require.Equal(t, segmentgossip.AggregateRuleSilver, s.segmentAggregateType.Rule())
-			require.Equal(t, true, slices.Contains(s.segmentAggregateType.Topics(), pqTopic), "the type's topics")
-			for _, topic := range s.segmentAggregateType.Topics() {
-				require.Equal(t, true, isAggregateSegmentTopic(topic), topic)
-			}
+			require.Equal(t, segmentgossip.AggregateRuleForwardAll, s.segmentAggregateType.Rule(), "Silver's rule, the flag's default")
 		})
 	}
 
@@ -164,11 +154,11 @@ func aggregateNoted(t *testing.T, hook *logTest.Hook) []*logrus.Entry {
 }
 
 // TestAggregateGroupSeen: what the sync layer tells the aggregate type. A chunk of a group without a
-// record may open it only with a claim, its own or one noted at its admission, and never once the
-// group was freed. The group's first noting opens its record with its claim, count and threshold on
-// its topic, ranks it, and logs one line; a second noting logs none. Of two groups of a slot and
-// committee, the one with fewer votes is held. With the aggregates' path off, no chunk may open a group
-// and nothing is noted.
+// record may open it only with a claim, and never once the group was freed. The group's first noting
+// opens its record with its claim, count and threshold on its topic, ranks it, and logs one line; a
+// second noting logs none. Of two groups of a slot and committee, the one with fewer votes is held.
+// With the aggregates' path off, no chunk may open a group and nothing is noted. (A claim noted at a
+// copy's admission is the type's own: segmentgossip's admission tests read it through the binding.)
 func TestAggregateGroupSeen(t *testing.T) {
 	const topic = "/eth2/ffffffff/beacon_aggregate_and_proof_segment/ssz_snappy"
 	best, fewer := testAggregatePQ(0b1111, 1), testAggregatePQ(0b0111, 2)
@@ -176,7 +166,7 @@ func TestAggregateGroupSeen(t *testing.T) {
 	require.Equal(t, true, ok)
 	claimFewer, ok := segmentgossip.AggregateClaim(fewer)
 	require.Equal(t, true, ok)
-	g1, g2, g3 := [32]byte{0xa1}, [32]byte{0xa2}, [32]byte{0xa3}
+	g1, g2 := [32]byte{0xa1}, [32]byte{0xa2}
 	from := peer.ID("t-from")
 
 	off := &Service{}
@@ -185,9 +175,8 @@ func TestAggregateGroupSeen(t *testing.T) {
 
 	hook := logTest.NewGlobal()
 	svc := &Service{
-		pubsub: p2ptest.NewTestP2P(t).PubSub(),
 		segmentAggregateType: segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{
-			Topics: []string{topic}, UplinkMbps: 100, CurrentSlot: func() uint64 { return 40 },
+			UplinkMbps: 100, CurrentSlot: func() uint64 { return 40 },
 		}),
 	}
 	agg := svc.segmentAggregateType
@@ -221,25 +210,15 @@ func TestAggregateGroupSeen(t *testing.T) {
 	held, _ = agg.Held(string(g1[:]))
 	require.Equal(t, false, held, "the group with the most votes")
 
-	// A claim noted at a copy's admission opens the record of a group whose chunk came without one.
-	topicCopy := topic
-	noted := &pubsub.Message{Message: &pubsubpb.Message{Topic: &topicCopy,
-		Data: snappy.Encode(nil, segmentgossip.Attach(claimBest, make([]byte, 120)))}}
-	require.Equal(t, true, agg.SeacastAdmit(string(g3[:]), noted))
-	require.Equal(t, true, svc.AggregateGroupOpenable(g3, nil), "a claimless chunk of a noted group")
-	svc.AggregateGroupSeen(g3, topic, nil, 26, 13, from)
-	_, ok = agg.Held(string(g3[:]))
-	require.Equal(t, true, ok, "the noted group's record")
-
 	agg.Advance(41, agg.Ending(41))
 	require.Equal(t, false, svc.AggregateGroupOpenable(g1, claimBest), "a freed group's chunk with the claim")
 	require.Equal(t, false, svc.AggregateGroupOpenable(g1, nil), "a freed group's claimless chunk")
 }
 
 // TestSeacastAdvanceFreesAggregates (the expiry's order, on the node): the node's advance to a slot ends the
-// lifetime of the aggregate groups of the slots before it in the router, then frees them in the type,
+// lifetime of the aggregate groups of the slots before it in the nodes, then frees them in the type,
 // while the payload's window moves as before. A group of slot 10 stands through the advance to 10 and
-// is freed at the advance to 11, and the router learns the slot.
+// is freed at the advance to 11, and the payload's type learns the slot.
 func TestSeacastAdvanceFreesAggregates(t *testing.T) {
 	seacastPQConfig(t)
 	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, EnableSegmentedAggregateGossip: true,
@@ -262,7 +241,7 @@ func TestSeacastAdvanceFreesAggregates(t *testing.T) {
 	claim, ok := segmentgossip.AggregateClaim(testAggregatePQ(0b1111, 1))
 	require.Equal(t, true, ok)
 	group := [32]byte{0xb7}
-	s.AggregateGroupSeen(group, agg.Topics()[0], claim, 26, 13, peer.ID("t-from"))
+	s.AggregateGroupSeen(group, s.aggregateSegmentTopic(params.ForkDigest(params.BeaconConfig().PQForkEpoch)), claim, 26, 13, peer.ID("t-from"))
 	at, ok := agg.SlotOf(string(group[:]))
 	require.Equal(t, true, ok)
 	require.Equal(t, uint64(10), at)
@@ -270,9 +249,10 @@ func TestSeacastAdvanceFreesAggregates(t *testing.T) {
 	s.seacastAdvance(10)
 	require.Equal(t, false, agg.Freed(string(group[:])), "freed within its slot")
 	s.seacastAdvance(11)
-	now, known := s.pubsub.SeacastSlot()
-	require.Equal(t, true, known)
-	require.Equal(t, uint64(11), now)
+	payloadTopic, ok := s.segmentPayloadType.TopicOf(string(group[:]))
+	require.Equal(t, true, ok)
+	now, _ := s.segmentPayloadType.NoteGroupSlot(string(bytes.Repeat([]byte{0xb8}, 32)), payloadTopic, 4, 2)
+	require.Equal(t, uint64(11), now, "a payload group noted after the advance")
 	require.Equal(t, true, agg.Freed(string(group[:])), "not freed at its slot's end")
 	_, ok = agg.Held(string(group[:]))
 	require.Equal(t, false, ok, "a freed group's record stands")

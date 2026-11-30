@@ -60,8 +60,8 @@ jobs:
 
       - name: The p2p and sync packages' SEACAST tests
         run: |
-          go test -count=1 -timeout 10m ./beacon-chain/p2p/ -run 'Seacast|Segment|PayloadType'
+          go test -count=1 -timeout 10m ./beacon-chain/p2p/ -run 'Seacast|Segment|PayloadType|Upload'
           go test -count=1 -timeout 10m ./beacon-chain/sync/ -run 'Segment|Envelope'
 
-      - name: The payload path, five runs
-        run: go test -count=5 -timeout 10m ./beacon-chain/p2p/segmentintegrationtest/ -run '^TestSeacastPayloadPath$'
+      - name: The payload path on gossipsub's router, five runs
+        run: go test -count=5 -timeout 10m ./beacon-chain/p2p/ -run '^TestBroadcastSegmentsOverGossip$'

@@ -49,7 +49,7 @@ func TestSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	opts, err := s.pubsubOptions()
 	require.NoError(t, err)
 	require.NotNil(t, s.segmentPayloadType)
-	require.Equal(t, true, s.seacastMetrics == nil, "the router got the SEACAST path")
+	require.Equal(t, true, s.segmentDriver == nil, "the router got the SEACAST hooks")
 	require.NoError(t, newRouter(t, opts))
 	require.Equal(t, pubsub.DefaultGossipSubParams().MaxIHaveMessages, pubsubGossipParam().MaxIHaveMessages)
 
@@ -87,7 +87,7 @@ func TestAggregateSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, s.segmentAggregateType)
 	require.Equal(t, segmentgossip.AggregateRuleForwardAll, s.segmentAggregateType.Rule())
-	require.Equal(t, true, s.seacastMetrics == nil, "the router runs without SEACAST")
+	require.Equal(t, true, s.segmentDriver == nil, "the router runs with the SEACAST hooks")
 }
 
 // TestWagglePublishPlacePerType: a node on Waggle that runs both types keeps one publish place per
@@ -124,9 +124,9 @@ func TestWagglePublishPlacePerType(t *testing.T) {
 	require.Equal(t, true, ok, "the payload's place")
 	_, ok = n.Reserve(seacast.TypePayload)
 	require.Equal(t, false, ok, "a second payload while the first holds the place")
-	releaseAggregate, ok := n.Reserve(pubsub.SeacastTypeAggregate)
+	releaseAggregate, ok := n.Reserve(segmentgossip.TypeAggregate)
 	require.Equal(t, true, ok, "the aggregate's place while a payload holds the payload's")
-	_, ok = n.Reserve(pubsub.SeacastTypeAggregate)
+	_, ok = n.Reserve(segmentgossip.TypeAggregate)
 	require.Equal(t, false, ok, "a second aggregate while the first holds the place")
 	releasePayload()
 	releasePayload, ok = n.Reserve(seacast.TypePayload)
@@ -134,7 +134,7 @@ func TestWagglePublishPlacePerType(t *testing.T) {
 	releasePayload()
 	releaseAggregate()
 
-	_, ok = s.segmentWaggle.node(payloadAlone).Reserve(pubsub.SeacastTypeAggregate)
+	_, ok = s.segmentWaggle.node(payloadAlone).Reserve(segmentgossip.TypeAggregate)
 	require.Equal(t, false, ok, "an aggregate on a node that runs the payload alone")
 }
 
@@ -350,7 +350,7 @@ func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 func waggleEvents(t *testing.T, counter string) float64 {
 	t.Helper()
 	m := &dto.Metric{}
-	require.NoError(t, segmentWaggleEvents.WithLabelValues(counter).Write(m))
+	require.NoError(t, segmentWaggleMetrics.events.WithLabelValues(counter).Write(m))
 	return m.GetCounter().GetValue()
 }
 

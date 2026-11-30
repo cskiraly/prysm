@@ -3,10 +3,10 @@ package p2p
 import (
 	"fmt"
 
+	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/time/slots"
 	seacast "github.com/cskiraly/seacast-go"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/sirupsen/logrus"
 )
 
@@ -14,11 +14,8 @@ import (
 // on, once a segment of it passed validation or this node is about to publish it. The first time
 // while the path's record of the group stands, the group is logged with its key (seacast-lite.md §1's
 // group_key, which every chunk of the group carries; neither the segments' root nor the block's),
-// the slot the path keyed it by, its threshold and its count, and then the
-// router learns that the group's count is known, and drops what named an index beyond it. The line
-// comes first because the router's hand-off waits until the router's loop takes it, so the line's
-// time is the noting's. At the publisher, the line comes before its segments are queued. A no-op
-// while segmented payload gossip is off.
+// the slot the path keyed it by, its threshold and its count. At the publisher, the line comes before
+// its segments are queued. A no-op while segmented payload gossip is off.
 func (s *Service) SegmentGroupSeen(group [32]byte, topic string, count, threshold int) {
 	if s.segmentPayloadType == nil {
 		return
@@ -34,23 +31,6 @@ func (s *Service) SegmentGroupSeen(group [32]byte, topic string, count, threshol
 		"n":     count,
 		"topic": topic,
 	}).Info("Payload segment group noted")
-	if s.segmentWaggle != nil {
-		return // the router carries no segments
-	}
-	s.pubsub.SeacastHeaderValidated([]string{string(group[:])})
-}
-
-// SegmentGroupCommitted hands the payload's path the bytes a coded group's root commits to, once the
-// node's reassembler recovered them, so that the router's decode of the group cuts them again for the
-// missing segments without recovering them a second time. The path keeps the slice until the decode
-// takes it or the live window passes the group, so the caller must not write to it. A no-op while
-// segmented payload gossip is off.
-func (s *Service) SegmentGroupCommitted(group [32]byte, committed []byte) {
-	if s.segmentPayloadType == nil || s.segmentWaggle != nil {
-		// No router decode to take them: the node on Waggle decodes nothing.
-		return
-	}
-	s.segmentPayloadType.NoteCommitted(string(group[:]), committed)
 }
 
 // seacastWindow moves SEACAST's live window with the beacon slot, from now and then at the start of
@@ -72,54 +52,35 @@ func (s *Service) seacastWindow() {
 	}
 }
 
-// seacastAdvance tells the router the node's slot, and has the payload type drop the segments of the
-// groups whose slot the live window has passed. The type keeps such a group's record, which places
-// its root in a slot, for RecordSlots slots after the group's slot. The type advances on the router's
-// goroutine right after the router, in the same router event, so the router's expiry reads every
-// record it needs, and every later router event sees both clocks moved. A group a validator or the
-// publisher notes between the two (NoteGroup runs on their goroutines) takes the type's earlier slot:
-// after an advance by one slot, it leaves the window one slot early. Before the type's first advance,
-// NoteGroup takes the clock's slot instead.
+// seacastAdvance tells each node its slot, and has the types drop their records of the groups the
+// slot leaves behind.
 //
 // Where the node runs the PQ aggregates, the aggregate groups of the slots before slot end with their
-// slot, as Silver's expire has it: the router ends their lifetime first, while the aggregates' type
-// still places them, and the type frees them in the advance's router event, after the router's. A
-// group opened between the two stays until the next advance.
+// slot, as Silver's expire has it: each node that carried one expires it first, while the aggregates'
+// type still places it, and the type frees them after. A group opened between the two stays until the
+// next advance.
 func (s *Service) seacastAdvance(slot uint64) {
 	agg := s.segmentAggregateType
 	var ended []string
 	if agg != nil {
 		ended = agg.Ending(slot)
 	}
-	if sw := s.segmentWaggle; sw != nil {
-		// Expire each aggregate on the node that carried it before dropping its type record.
-		for digest, n := range sw.running() {
-			var groups []seacast.GroupID
-			if len(ended) > 0 {
-				topic := s.aggregateSegmentTopic(digest)
-				for _, root := range ended {
-					if groupTopic, ok := agg.TopicOf(root); ok && groupTopic == topic {
-						groups = append(groups, seacast.NewGroupID(pubsub.SeacastTypeAggregate, [32]byte([]byte(root)), 0))
-					}
+	for digest, n := range s.segmentNodesRunning() {
+		var groups []seacast.GroupID
+		if len(ended) > 0 {
+			topic := s.aggregateSegmentTopic(digest)
+			for _, root := range ended {
+				if groupTopic, ok := agg.TopicOf(root); ok && groupTopic == topic {
+					groups = append(groups, seacast.NewGroupID(segmentgossip.TypeAggregate, [32]byte([]byte(root)), 0))
 				}
 			}
-			if err := n.AdvanceSlot(slot, groups...); err != nil {
-				log.WithError(err).Debug("Could not give the SEACAST node on Waggle its slot")
-			}
 		}
-		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)
-		if agg != nil {
-			agg.Advance(slot, ended)
+		if err := n.AdvanceSlot(slot, groups...); err != nil {
+			log.WithError(err).Debug("Could not give the SEACAST node its slot")
 		}
-		return
 	}
-	if len(ended) > 0 {
-		s.pubsub.SeacastExpire(ended)
+	s.segmentPayloadType.Advance(slot)
+	if agg != nil {
+		agg.Advance(slot, ended)
 	}
-	s.pubsub.SeacastAdvanceSlotWith(slot, func(slot uint64) {
-		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)
-		if agg != nil {
-			agg.Advance(slot, ended)
-		}
-	})
 }

@@ -137,7 +137,7 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 			Digest:     digest,
 			TopicName:  string(digest[:]) + waggleTopicID,
 			Gossip:     waggleGossip(),
-			Limits:     pubsub.DefaultSeacastLimits,
+			Limits:     seacast.DefaultLimits,
 			UplinkMbps: pathUpMbps,
 			Verify:     wn.verify,
 			Events: func(e seacast.NodeEvent) {

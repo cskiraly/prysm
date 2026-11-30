@@ -19,7 +19,6 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/sirupsen/logrus"
-	"google.golang.org/protobuf/proto"
 )
 
 // The bounds of the PQ aggregates' chunk path. Nothing commits to an aggregate's group: the node admits
@@ -218,15 +217,6 @@ func (s *Service) deliverRebuiltAggregate(aggregate ethpb.SignedAggregateAttAndP
 			log.WithError(err).WithField("slot", slot).Debug("Could not relay a rebuilt aggregate")
 		}
 	})
-}
-
-// aggregateSegmentSubscriber is the aggregate segment topic's subscriber: an accepted chunk needs no
-// handling of its own, its group's aggregate having been delivered by the validator.
-func (*Service) aggregateSegmentSubscriber(_ context.Context, msg proto.Message) error {
-	if _, ok := msg.(*ethpb.ExecutionPayloadSegment); !ok {
-		return errWrongMessage
-	}
-	return nil
 }
 
 // recordSegmentedAggregateReceipt records, for the PQ timing records, an aggregate rebuilt from its

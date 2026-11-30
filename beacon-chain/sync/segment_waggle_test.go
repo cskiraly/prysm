@@ -26,6 +26,26 @@ import (
 // sync has stopped. As on gossipsub, a chunk is ignored before chain start, and at a digest other
 // than the current one, without reaching the path.
 func TestSegmentAcceptPathOverWaggle(t *testing.T) {
+	testSegmentAcceptPathOverNode(t,
+		func(s *Service, nse params.NetworkScheduleEntry) { s.joinSegmentWaggle(nse) },
+		(*p2ptest.TestP2P).SegmentWaggleAccept)
+}
+
+// TestSegmentAcceptPathOverGossip: the same as TestSegmentAcceptPathOverWaggle, with the segments on
+// the SEACAST node over gossipsub's router, whose level 1 is not told the sender either.
+func TestSegmentAcceptPathOverGossip(t *testing.T) {
+	testSegmentAcceptPathOverNode(t,
+		func(s *Service, nse params.NetworkScheduleEntry) { s.joinSegmentGossip(nse) },
+		(*p2ptest.TestP2P).SegmentGossipAccept)
+}
+
+// testSegmentAcceptPathOverNode runs the accept path's checks on the node that join starts at a
+// digest, whose level 1 lookup returns.
+func testSegmentAcceptPathOverNode(
+	t *testing.T,
+	join func(*Service, params.NetworkScheduleEntry),
+	lookup func(*p2ptest.TestP2P, [4]byte) func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult,
+) {
 	params.SetupTestConfigCleanup(t)
 	n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})
 	s := n.s
@@ -40,14 +60,14 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	s.slotToPendingBlocks = gcache.New(time.Second, 2*time.Second)
 
 	nse := params.GetNetworkScheduleEntry(s.cfg.clock.CurrentEpoch())
-	s.joinSegmentWaggle(nse)
-	join := p.SegmentWaggleAccept(nse.ForkDigest)
-	require.NotNil(t, join)
-	accept := func(chunk *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult { return join(t.Context(), chunk) }
+	join(s, nse)
+	level1 := lookup(p, nse.ForkDigest)
+	require.NotNil(t, level1)
+	accept := func(chunk *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult { return level1(t.Context(), chunk) }
 	other := nse
 	other.ForkDigest = [4]byte{0x01, 0x02, 0x03, 0x04}
-	s.joinSegmentWaggle(other)
-	acceptOther := p.SegmentWaggleAccept(other.ForkDigest)
+	join(s, other)
+	acceptOther := lookup(p, other.ForkDigest)
 	require.NotNil(t, acceptOther)
 
 	env, _ := n.block(t, 1)
@@ -68,7 +88,7 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	bad.Slot++ // the key binds the slot
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.Equal(t, pubsub.ValidationIgnore, join(ended, bad), "a rejection as the context ended")
+	require.Equal(t, pubsub.ValidationIgnore, level1(ended, bad), "a rejection as the context ended")
 	require.Equal(t, pubsub.ValidationReject, accept(bad))
 
 	first, err := msgs[k].ToProto()

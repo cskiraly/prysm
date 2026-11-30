@@ -12,21 +12,18 @@ import (
 	"github.com/OffchainLabs/prysm/v7/consensus-types/primitives"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
+	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/bindings/gossipsub"
 	"github.com/golang/snappy"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
-)
-
-var (
-	_ pubsub.Decoder          = (*segmentgossip.AggregateType)(nil)
-	_ pubsub.SeacastReleasing = (*segmentgossip.AggregateType)(nil)
 )
 
 // The aggregates' rule (aggregaterule.go): pq-silver f06eaec1c2's scenario tests of its rule
 // (crates/gossip/src/handler/seacast/tests.rs:578-760), ported to the type with the same bits. A
-// group is opened as its first chunk from a peer passes validation, and its level 2 is the type's
-// Decode over the chunks the node holds.
+// group's chunks come as gossipsub messages that the aggregates on gossipsub read (gossipAggregate),
+// and go out as the messages they write. A group is opened as its first chunk from a peer passes
+// validation, and its level 2 is the aggregates' rebuild (rebuildAttached) over the messages the node
+// holds, whose verdict settles the group (Settle).
 
 // ruleGroup is an aggregate's group as a node meets it: its group key (the root), the aggregator's
 // claim, its count and threshold, and each chunk's frame.
@@ -85,6 +82,24 @@ func newRuleGroup(t *testing.T, v *aggregateVectors, bits, salt byte, spoil bool
 	return g
 }
 
+// aggregateGroupID is the node's id of root's group.
+func aggregateGroupID(root string) seacast.GroupID {
+	return seacast.NewGroupID(segmentgossip.TypeAggregate, [32]byte([]byte(root)), 0)
+}
+
+// id is the group's id on the node.
+func (g *ruleGroup) id() seacast.GroupID { return aggregateGroupID(g.root) }
+
+// chunk is chunk i of g as the node holds it: its frame.
+func (g *ruleGroup) chunk(i int) seacast.Chunk {
+	return seacast.Chunk{Group: g.id(), Index: uint32(i), Data: g.frames[i]}
+}
+
+// message is chunk i of g as a peer sends it on gossipsub, with attachment.
+func (g *ruleGroup) message(i int, attachment []byte) []byte {
+	return snappy.Encode(nil, segmentgossip.Attach(attachment, g.frames[i]))
+}
+
 // claimWith is the claim of the vectors' aggregate with one byte of aggregation bits.
 func claimWith(t *testing.T, v *aggregateVectors, bits byte) []byte {
 	t.Helper()
@@ -96,32 +111,69 @@ func claimWith(t *testing.T, v *aggregateVectors, bits byte) []byte {
 // ruleSender is the peer every chunk of the tests comes from.
 const ruleSender = peer.ID("t-sender")
 
-func newRuleType(v *aggregateVectors, rule segmentgossip.AggregateRule) *segmentgossip.AggregateType {
-	return segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{Topics: []string{v.Topic}, UplinkMbps: 50, Rule: rule})
+// ruleNode is a node's aggregates on gossipsub: the type, the aggregates over it as the node's driver
+// calls them, and the messages of the chunks the node took, by group and index, which level 2
+// rebuilds from.
+type ruleNode struct {
+	v    *aggregateVectors
+	t    *segmentgossip.AggregateType
+	a    gossipsub.Attached
+	held map[string]map[uint32][]byte
 }
 
-// stored is chunk i of g as the node stores it: the message as it came, with the claim when it is the
-// first chunk of the group to come.
-func stored(v *aggregateVectors, g *ruleGroup, i int, claimed bool) *pubsub.Message {
-	var attachment []byte
-	if claimed {
-		attachment = g.claim
+// newRuleNode is a node whose type takes cfg, with a 50 Mbps uplink.
+func newRuleNode(v *aggregateVectors, cfg segmentgossip.AggregateConfig) *ruleNode {
+	cfg.UplinkMbps = 50
+	typ := segmentgossip.NewAggregateType(cfg)
+	return &ruleNode{v: v, t: typ, a: segmentgossip.GossipAggregateOf(typ), held: map[string]map[uint32][]byte{}}
+}
+
+// newRuleType is a node under rule.
+func newRuleType(v *aggregateVectors, rule segmentgossip.AggregateRule) *ruleNode {
+	return newRuleNode(v, segmentgossip.AggregateConfig{Rule: rule})
+}
+
+// read is a message from p as the driver takes it: the aggregates read it, and the driver tells them
+// that p has the group the message names.
+func (n *ruleNode) read(p peer.ID, data []byte) (seacast.Chunk, bool, error) {
+	c, admit, err := n.a.Read(p, data)
+	if err == nil && c.Group.Valid() {
+		n.a.Told(c.Group, p)
 	}
-	topic := v.Topic
-	return &pubsub.Message{Message: &pubsubpb.Message{Data: snappy.Encode(nil, segmentgossip.Attach(attachment, g.frames[i])), Topic: &topic}}
+	return c, admit, err
 }
 
-// receive is chunks idx of g coming from ruleSender and passing validation: the first opens the
-// group's record (and ranks it) unless the record stands; each is stored.
-func receive(t *testing.T, typ *segmentgossip.AggregateType, v *aggregateVectors, g *ruleGroup, idx ...int) {
+// receive is chunks idx of g coming from ruleSender and passing validation: each is read, with the
+// claim when it is the first chunk of the group to come; the first opens the group's record (and
+// ranks it) unless the record stands; each is held.
+func receive(t *testing.T, n *ruleNode, g *ruleGroup, idx ...int) {
 	t.Helper()
 	for _, i := range idx {
-		_, open := typ.Held(g.root)
+		_, open := n.t.Held(g.root)
+		var attachment []byte
 		if !open {
-			typ.Open(g.root, v.Topic, g.claim, g.n, g.k, ruleSender)
+			attachment = g.claim
 		}
-		typ.Store().Put(g.root, uint32(i), stored(v, g, i, !open))
+		data := g.message(i, attachment)
+		c, admit, err := n.read(ruleSender, data)
+		require.NoError(t, err)
+		require.Equal(t, true, admit, "chunk %d not admitted", i)
+		require.Equal(t, g.id(), c.Group)
+		require.Equal(t, uint32(i), c.Index)
+		if !open {
+			require.Equal(t, true, n.t.Openable(g.root, attachment))
+			n.t.Open(g.root, n.v.Topic, attachment, g.n, g.k, ruleSender)
+		}
+		if n.held[g.root] == nil {
+			n.held[g.root] = map[uint32][]byte{}
+		}
+		n.held[g.root][uint32(i)] = data
 	}
+}
+
+// write is chunk i of g written to p: the message's data, and false when the write is not made.
+func (n *ruleNode) write(g *ruleGroup, i int, p peer.ID) ([]byte, bool) {
+	return n.a.Write(p, g.chunk(i))
 }
 
 // from is the indices lo to hi-1.
@@ -133,26 +185,23 @@ func from(lo, hi int) []int {
 	return out
 }
 
-// level2 is the type's level 2 over the chunks of g the node holds, as the node runs it at K: it
-// reports whether the group passed.
-func level2(t *testing.T, typ *segmentgossip.AggregateType, g *ruleGroup) bool {
+// level2 is the aggregates' level 2 over the chunks of g the node holds, as the node runs it at K,
+// and the group settled by its verdict: it reports whether the group passed.
+func level2(t *testing.T, n *ruleNode, g *ruleGroup) bool {
 	t.Helper()
-	var held []uint32
-	for i := range g.n {
-		if _, ok := typ.Store().Get(g.root, uint32(i)); ok {
-			held = append(held, uint32(i))
-		}
-	}
-	_, ok := typ.Decode(g.root, held)()
-	return ok
+	topic, ok := n.t.TopicOf(g.root)
+	require.Equal(t, true, ok, "the group has no record")
+	_, err := segmentgossip.RebuildAttached(g.root, topic, n.held[g.root])
+	n.t.Settle(g.root, err == nil)
+	return err == nil
 }
 
 // heldStates is each group's held state; every group must have a record.
-func heldStates(t *testing.T, typ *segmentgossip.AggregateType, gs ...*ruleGroup) []bool {
+func heldStates(t *testing.T, n *ruleNode, gs ...*ruleGroup) []bool {
 	t.Helper()
 	out := make([]bool, len(gs))
 	for i, g := range gs {
-		held, ok := typ.Held(g.root)
+		held, ok := n.t.Held(g.root)
 		require.Equal(t, true, ok, "group %d has no record", i)
 		out[i] = held
 	}
@@ -165,17 +214,17 @@ func heldStates(t *testing.T, typ *segmentgossip.AggregateType, gs ...*ruleGroup
 // [true, true, false, true] after all four.
 func TestAggregateRuleMostVotesForwarded(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	gs := []*ruleGroup{
 		newRuleGroup(t, v, 0b011, 0, false), newRuleGroup(t, v, 0b110, 1, false),
 		newRuleGroup(t, v, 0b111, 2, false), newRuleGroup(t, v, 0b111, 3, false),
 	}
-	receive(t, typ, v, gs[0], 0)
-	receive(t, typ, v, gs[1], 0)
-	require.DeepEqual(t, []bool{false, true}, heldStates(t, typ, gs[:2]...))
-	receive(t, typ, v, gs[2], 0)
-	receive(t, typ, v, gs[3], 0)
-	require.DeepEqual(t, []bool{true, true, false, true}, heldStates(t, typ, gs...))
+	receive(t, n, gs[0], 0)
+	receive(t, n, gs[1], 0)
+	require.DeepEqual(t, []bool{false, true}, heldStates(t, n, gs[:2]...))
+	receive(t, n, gs[2], 0)
+	receive(t, n, gs[3], 0)
+	require.DeepEqual(t, []bool{true, true, false, true}, heldStates(t, n, gs...))
 }
 
 // Silver's the_next_best_aggregate_is_forwarded_when_the_best_fails: when the aggregate
@@ -185,18 +234,18 @@ func TestAggregateRuleMostVotesForwarded(t *testing.T) {
 // best then passes its own level 2.
 func TestAggregateRuleNextBestWhenBestFails(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	best, least, next := newRuleGroup(t, v, 0b111, 0, true), newRuleGroup(t, v, 0b001, 1, false), newRuleGroup(t, v, 0b011, 2, false)
-	receive(t, typ, v, best, 1)
-	receive(t, typ, v, least, 0)
-	receive(t, typ, v, next, 0)
-	require.DeepEqual(t, []bool{false, true, true}, heldStates(t, typ, best, least, next))
-	receive(t, typ, v, best, from(2, best.n)...)
-	require.Equal(t, false, level2(t, typ, best), "the spoiled group passed")
-	require.DeepEqual(t, []bool{true, true, false}, heldStates(t, typ, best, least, next))
-	receive(t, typ, v, next, from(1, next.n)...)
-	require.Equal(t, true, level2(t, typ, next))
-	require.DeepEqual(t, []bool{true, true, false}, heldStates(t, typ, best, least, next))
+	receive(t, n, best, 1)
+	receive(t, n, least, 0)
+	receive(t, n, next, 0)
+	require.DeepEqual(t, []bool{false, true, true}, heldStates(t, n, best, least, next))
+	receive(t, n, best, from(2, best.n)...)
+	require.Equal(t, false, level2(t, n, best), "the spoiled group passed")
+	require.DeepEqual(t, []bool{true, true, false}, heldStates(t, n, best, least, next))
+	receive(t, n, next, from(1, next.n)...)
+	require.Equal(t, true, level2(t, n, next))
+	require.DeepEqual(t, []bool{true, true, false}, heldStates(t, n, best, least, next))
 }
 
 // Silver's no_aggregate_takes_the_place_of_one_that_passed: when the aggregate forwarded
@@ -204,13 +253,13 @@ func TestAggregateRuleNextBestWhenBestFails(t *testing.T) {
 // before its own level 2: [false, true].
 func TestAggregateRuleNoneTakesThePlaceOfOneThatPassed(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	first, other := newRuleGroup(t, v, 0b011, 0, false), newRuleGroup(t, v, 0b110, 1, false)
-	receive(t, typ, v, first, 0)
-	receive(t, typ, v, other, 0)
-	receive(t, typ, v, first, from(1, first.n)...)
-	require.Equal(t, true, level2(t, typ, first))
-	require.DeepEqual(t, []bool{false, true}, heldStates(t, typ, first, other))
+	receive(t, n, first, 0)
+	receive(t, n, other, 0)
+	receive(t, n, first, from(1, first.n)...)
+	require.Equal(t, true, level2(t, n, first))
+	require.DeepEqual(t, []bool{false, true}, heldStates(t, n, first, other))
 }
 
 // Silver's the_writes_of_a_held_group_wait_for_its_level_2: a chunk's write is put off while
@@ -222,29 +271,29 @@ func TestAggregateRuleWritesWaitForLevel2(t *testing.T) {
 	p := peer.ID("t-peer")
 	for _, passed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("passed %v", passed), func(t *testing.T) {
-			typ := newRuleType(v, "")
+			n := newRuleType(v, "")
 			best, covered := newRuleGroup(t, v, 0b111, 0, false), newRuleGroup(t, v, 0b011, 1, false)
-			receive(t, typ, v, best, 0)
-			receive(t, typ, v, covered, 3)
-			require.DeepEqual(t, []bool{false, true}, heldStates(t, typ, best, covered))
-			m := stored(v, covered, 3, true)
-			require.Equal(t, true, typ.SeacastWrite(covered.root, 3, m, p) == nil, "a held group's chunk written")
-			require.Equal(t, 0, len(typ.SeacastReleased()))
-			typ.Settle(covered.root, passed)
-			var want []pubsub.SeacastPutOff
+			receive(t, n, best, 0)
+			receive(t, n, covered, 3)
+			require.DeepEqual(t, []bool{false, true}, heldStates(t, n, best, covered))
+			_, ok := n.write(covered, 3, p)
+			require.Equal(t, false, ok, "a held group's chunk written")
+			require.Equal(t, 0, len(n.t.Released()))
+			n.t.Settle(covered.root, passed)
+			var want []segmentgossip.PutOff
 			if passed {
-				want = []pubsub.SeacastPutOff{{Root: covered.root, Index: 3, Peer: p}}
+				want = []segmentgossip.PutOff{{Root: covered.root, Index: 3, Peer: p}}
 			}
-			require.DeepEqual(t, want, typ.SeacastReleased())
-			require.Equal(t, 0, len(typ.SeacastReleased()), "a write given back twice")
-			w := typ.SeacastWrite(covered.root, 3, m, p)
+			require.DeepEqual(t, want, n.t.Released())
+			require.Equal(t, 0, len(n.t.Released()), "a write given back twice")
+			data, ok := n.write(covered, 3, p)
 			if !passed {
-				require.Equal(t, true, w == nil, "a failed group's chunk written")
-				require.Equal(t, 0, len(typ.SeacastReleased()), "a failed group's write put off")
+				require.Equal(t, false, ok, "a failed group's chunk written")
+				require.Equal(t, 0, len(n.t.Released()), "a failed group's write put off")
 				return
 			}
-			require.NotNil(t, w)
-			dec, err := snappy.Decode(nil, w.GetData())
+			require.Equal(t, true, ok)
+			dec, err := snappy.Decode(nil, data)
 			require.NoError(t, err)
 			require.DeepEqual(t, segmentgossip.Attach(covered.claim, covered.frames[3]), dec)
 		})
@@ -259,13 +308,13 @@ func TestAggregateRuleWritesWaitForLevel2(t *testing.T) {
 // our_aggregate_is_not_sent_under_one_that_has_its_votes, the type's part).
 func TestAggregateRuleCoveredNeverForwarded(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	var forwarded []bool
 	for i, bits := range []byte{0b0111, 0b0011, 0b0111, 0b1001} {
 		g := newRuleGroup(t, v, bits, byte(i), false)
-		receive(t, typ, v, g, from(1, g.n)...)
-		require.Equal(t, true, level2(t, typ, g), "%04b did not pass", bits)
-		held, ok := typ.Held(g.root)
+		receive(t, n, g, from(1, g.n)...)
+		require.Equal(t, true, level2(t, n, g), "%04b did not pass", bits)
+		held, ok := n.t.Held(g.root)
 		require.Equal(t, true, ok)
 		forwarded = append(forwarded, !held)
 		if i == 0 {
@@ -273,7 +322,7 @@ func TestAggregateRuleCoveredNeverForwarded(t *testing.T) {
 				bits    byte
 				covered bool
 			}{{0b0011, true}, {0b0111, true}, {0b1111, false}} {
-				require.Equal(t, c.covered, typ.Covered(claimWith(t, v, c.bits)), "covered %04b", c.bits)
+				require.Equal(t, c.covered, n.t.Covered(claimWith(t, v, c.bits)), "covered %04b", c.bits)
 			}
 		}
 	}
@@ -285,25 +334,24 @@ func TestAggregateRuleCoveredNeverForwarded(t *testing.T) {
 // first 1,024 are given back, in the order they were put off, once the group passes.
 func TestAggregateRuleHeldIsNotWrittenOrOffered(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	best, covered := newRuleGroup(t, v, 0b111, 0, false), newRuleGroup(t, v, 0b011, 1, false)
-	receive(t, typ, v, best, 0)
-	receive(t, typ, v, covered, 0)
-	require.Equal(t, true, typ.SeacastOfferable(best.root))
-	require.Equal(t, false, typ.SeacastOfferable(covered.root))
-	require.Equal(t, true, typ.SeacastOfferable(string(bytes.Repeat([]byte{0xEE}, 32))))
-	m := stored(v, covered, 0, true)
+	receive(t, n, best, 0)
+	receive(t, n, covered, 0)
+	require.Equal(t, true, n.a.Offerable(best.id()))
+	require.Equal(t, false, n.a.Offerable(covered.id()))
+	require.Equal(t, true, n.a.Offerable(aggregateGroupID(string(bytes.Repeat([]byte{0xEE}, 32)))))
 	for i := range 1100 {
-		w := typ.SeacastWrite(covered.root, uint32(i%covered.n), m, peer.ID(fmt.Sprintf("t-%d", i)))
-		require.Equal(t, true, w == nil, "write %d of a held group made", i)
+		_, ok := n.write(covered, i%covered.n, peer.ID(fmt.Sprintf("t-%d", i)))
+		require.Equal(t, false, ok, "write %d of a held group made", i)
 	}
-	typ.Settle(covered.root, true)
-	got := typ.SeacastReleased()
+	n.t.Settle(covered.root, true)
+	got := n.t.Released()
 	require.Equal(t, 1024, len(got))
 	for i, w := range got {
-		require.DeepEqual(t, pubsub.SeacastPutOff{Root: covered.root, Index: uint32(i % covered.n), Peer: peer.ID(fmt.Sprintf("t-%d", i))}, w)
+		require.DeepEqual(t, segmentgossip.PutOff{Root: covered.root, Index: uint32(i % covered.n), Peer: peer.ID(fmt.Sprintf("t-%d", i))}, w)
 	}
-	require.Equal(t, true, typ.SeacastOfferable(covered.root))
+	require.Equal(t, true, n.a.Offerable(covered.id()))
 }
 
 // Added because a mutation of the rule passed the earlier tests: a group that settles held keeps no put-off write,
@@ -316,34 +364,35 @@ func TestAggregateRuleHeldIsNotWrittenOrOffered(t *testing.T) {
 // its writes put off.
 func TestAggregateRuleFailedGroupKeepsNoPutOff(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	best, failed, later := newRuleGroup(t, v, 0b111, 0, false), newRuleGroup(t, v, 0b011, 1, true), newRuleGroup(t, v, 0b001, 2, false)
-	receive(t, typ, v, best, 0)
-	receive(t, typ, v, failed, from(1, failed.n)...)
-	require.DeepEqual(t, []bool{false, true}, heldStates(t, typ, best, failed))
-	m := stored(v, failed, 1, true)
+	receive(t, n, best, 0)
+	receive(t, n, failed, from(1, failed.n)...)
+	require.DeepEqual(t, []bool{false, true}, heldStates(t, n, best, failed))
 	for i := range 10 {
-		require.Equal(t, true, typ.SeacastWrite(failed.root, 1, m, peer.ID(fmt.Sprintf("t-%d", i))) == nil)
+		_, ok := n.write(failed, 1, peer.ID(fmt.Sprintf("t-%d", i)))
+		require.Equal(t, false, ok)
 	}
-	require.Equal(t, 10, typ.PutOffCount(failed.root))
-	require.Equal(t, false, level2(t, typ, failed), "the spoiled group passed")
-	require.DeepEqual(t, []bool{false, true}, heldStates(t, typ, best, failed))
-	require.Equal(t, 0, typ.PutOffCount(failed.root), "a group settled held keeps its put-off writes")
+	require.Equal(t, 10, n.t.PutOffCount(failed.root))
+	require.Equal(t, false, level2(t, n, failed), "the spoiled group passed")
+	require.DeepEqual(t, []bool{false, true}, heldStates(t, n, best, failed))
+	require.Equal(t, 0, n.t.PutOffCount(failed.root), "a group settled held keeps its put-off writes")
 	for i := range 1100 {
-		require.Equal(t, true, typ.SeacastWrite(failed.root, uint32(i%failed.n), m, peer.ID(fmt.Sprintf("t-%d", i))) == nil, "write %d of a failed group made", i)
+		_, ok := n.write(failed, i%failed.n, peer.ID(fmt.Sprintf("t-%d", i)))
+		require.Equal(t, false, ok, "write %d of a failed group made", i)
 	}
-	require.Equal(t, 0, typ.PutOffCount(failed.root), "a group settled held puts writes off")
-	require.Equal(t, 0, len(typ.SeacastReleased()))
+	require.Equal(t, 0, n.t.PutOffCount(failed.root), "a group settled held puts writes off")
+	require.Equal(t, 0, len(n.t.Released()))
 
-	receive(t, typ, v, later, 0)
-	require.DeepEqual(t, []bool{false, true, true}, heldStates(t, typ, best, failed, later))
-	lm := stored(v, later, 0, true)
+	receive(t, n, later, 0)
+	require.DeepEqual(t, []bool{false, true, true}, heldStates(t, n, best, failed, later))
 	for i := range 1100 {
-		require.Equal(t, true, typ.SeacastWrite(later.root, 0, lm, peer.ID(fmt.Sprintf("t-%d", i))) == nil)
+		_, ok := n.write(later, 0, peer.ID(fmt.Sprintf("t-%d", i)))
+		require.Equal(t, false, ok)
 	}
-	require.Equal(t, 1024, typ.PutOffCount(later.root))
-	typ.Settle(later.root, true)
-	got := typ.SeacastReleased()
+	require.Equal(t, 1024, n.t.PutOffCount(later.root))
+	n.t.Settle(later.root, true)
+	got := n.t.Released()
 	require.Equal(t, 1024, len(got))
 	for _, w := range got {
 		require.Equal(t, later.root, w.Root)
@@ -355,15 +404,16 @@ func TestAggregateRuleFailedGroupKeepsNoPutOff(t *testing.T) {
 // made. It counts as passed: a group it covers that comes later is held.
 func TestAggregateRuleOwnGroupGoesOut(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, "")
+	n := newRuleType(v, "")
 	best, own, later := newRuleGroup(t, v, 0b111, 0, false), newRuleGroup(t, v, 0b011, 1, false), newRuleGroup(t, v, 0b001, 2, false)
-	receive(t, typ, v, best, 0)
-	require.Equal(t, true, typ.Open(own.root, v.Topic, own.claim, own.n, own.k, ""))
-	require.DeepEqual(t, []bool{false, false}, heldStates(t, typ, best, own))
-	require.NotNil(t, typ.SeacastWrite(own.root, 0, stored(v, own, 0, false), peer.ID("t-peer")))
-	typ.Settle(best.root, false) // the forwarded group fails: none is promoted over our own
-	receive(t, typ, v, later, 0)
-	require.DeepEqual(t, []bool{true, false, true}, heldStates(t, typ, best, own, later))
+	receive(t, n, best, 0)
+	require.Equal(t, true, n.t.Open(own.root, v.Topic, own.claim, own.n, own.k, ""))
+	require.DeepEqual(t, []bool{false, false}, heldStates(t, n, best, own))
+	_, ok := n.write(own, 0, peer.ID("t-peer"))
+	require.Equal(t, true, ok)
+	n.t.Settle(best.root, false) // the forwarded group fails: none is promoted over our own
+	receive(t, n, later, 0)
+	require.DeepEqual(t, []bool{true, false, true}, heldStates(t, n, best, own, later))
 }
 
 // Under forward-all nothing is held or put off, and no claim is covered: the scenes of the
@@ -371,50 +421,50 @@ func TestAggregateRuleOwnGroupGoesOut(t *testing.T) {
 // spoiled group, which fails, forwarded too.
 func TestAggregateRuleForwardAll(t *testing.T) {
 	v := loadAggregateVectors(t)
-	typ := newRuleType(v, segmentgossip.AggregateRuleForwardAll)
+	n := newRuleType(v, segmentgossip.AggregateRuleForwardAll)
 	var gs []*ruleGroup
 	for i, bits := range []byte{0b011, 0b110, 0b111, 0b111} {
 		g := newRuleGroup(t, v, bits, byte(i), false)
-		receive(t, typ, v, g, 0)
+		receive(t, n, g, 0)
 		gs = append(gs, g)
 	}
-	require.DeepEqual(t, []bool{false, false, false, false}, heldStates(t, typ, gs...))
+	require.DeepEqual(t, []bool{false, false, false, false}, heldStates(t, n, gs...))
 	for i, bits := range []byte{0b0111, 0b0011, 0b0111, 0b1001} {
 		g := newRuleGroup(t, v, bits, byte(10+i), false)
-		receive(t, typ, v, g, from(1, g.n)...)
-		require.Equal(t, true, level2(t, typ, g))
+		receive(t, n, g, from(1, g.n)...)
+		require.Equal(t, true, level2(t, n, g))
 		gs = append(gs, g)
 	}
 	spoiled := newRuleGroup(t, v, 0b1111, 20, true)
-	receive(t, typ, v, spoiled, from(1, spoiled.n)...)
-	require.Equal(t, false, level2(t, typ, spoiled))
+	receive(t, n, spoiled, from(1, spoiled.n)...)
+	require.Equal(t, false, level2(t, n, spoiled))
 	gs = append(gs, spoiled)
-	require.DeepEqual(t, make([]bool, len(gs)), heldStates(t, typ, gs...))
+	require.DeepEqual(t, make([]bool, len(gs)), heldStates(t, n, gs...))
 	for _, g := range gs {
-		require.Equal(t, true, typ.SeacastOfferable(g.root))
-		require.NotNil(t, typ.SeacastWrite(g.root, 1, stored(v, g, 1, false), peer.ID("t-peer")))
+		require.Equal(t, true, n.a.Offerable(g.id()))
+		_, ok := n.write(g, 1, peer.ID("t-peer"))
+		require.Equal(t, true, ok)
 	}
-	require.Equal(t, false, typ.Covered(claimWith(t, v, 0b0011)))
-	require.Equal(t, 0, len(typ.SeacastReleased()))
+	require.Equal(t, false, n.t.Covered(claimWith(t, v, 0b0011)))
+	require.Equal(t, 0, len(n.t.Released()))
 }
 
-// Level 2: the type's level 2 is Silver's: it rebuilds the missing chunks from those held and
-// checks that the cut is the group's. From V2's chunks less the first two (the even ones stored with
-// the claim), the two rebuilt messages decompress to 0x0000 || frame with the vectors' ids, and the
-// group passes; a group whose parity is not the code's fails. The node decodes a recorded group at K,
-// and a root without a record not at all.
+// Level 2: the aggregates' level 2 is Silver's: it rebuilds the missing chunks from those held and
+// checks that the cut is the group's. From V2's chunks less the first two (the even ones received
+// with the claim), the two rebuilt messages are on the group's topic and decompress to
+// 0x0000 || frame with the vectors' ids, and the group passes and settles forwarded; a group whose
+// parity is not the code's fails.
 func TestAggregateTypeLevel2(t *testing.T) {
 	s := newAggregateTypeScene(t, true, "t-opener")
-	var held []uint32
+	held := map[uint32][]byte{}
 	for i := 2; i < len(s.frames); i++ {
-		s.t.Store().Put(s.root, uint32(i), s.stored[i])
-		held = append(held, uint32(i))
+		held[uint32(i)] = s.messages[i]
 	}
-	require.NotNil(t, s.t.Params().DecodeAtK)
-	require.Equal(t, true, s.t.Params().DecodeAtK(s.root))
-	require.Equal(t, false, s.t.Params().DecodeAtK(string(bytes.Repeat([]byte{0xEE}, 32))))
-	out, ok := s.t.Decode(s.root, held)()
+	topic, ok := s.t.TopicOf(s.root)
 	require.Equal(t, true, ok)
+	out, err := segmentgossip.RebuildAttached(s.root, topic, held)
+	require.NoError(t, err)
+	s.t.Settle(s.root, true)
 	var rebuilt []uint32
 	for i := range out {
 		rebuilt = append(rebuilt, i)
@@ -434,10 +484,10 @@ func TestAggregateTypeLevel2(t *testing.T) {
 	require.Equal(t, true, ok)
 	require.Equal(t, false, h)
 
-	typ := newRuleType(s.v, "")
+	n := newRuleType(s.v, "")
 	spoiled := newRuleGroup(t, s.v, 0b111, 0, true)
-	receive(t, typ, s.v, spoiled, from(1, spoiled.n)...)
-	require.Equal(t, false, level2(t, typ, spoiled))
+	receive(t, n, spoiled, from(1, spoiled.n)...)
+	require.Equal(t, false, level2(t, n, spoiled))
 }
 
 // The rule's names, as --seacast-aggregate-rule takes them: silver, the default, and forward-all.
