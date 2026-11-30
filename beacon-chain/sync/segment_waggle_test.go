@@ -21,13 +21,17 @@ import (
 // the accept path at the current fork digest, as the Waggle node's level 1. Through it, a coded group's
 // K chunks are each accepted, without a sender, and the K-th imports the envelope; the path notes the
 // group under the segment topic's gossip name. A chunk whose group key is not its descriptor's is
-// rejected, and ignored where the validation's context has ended, as gossipsub's wrapper does. As on
-// gossipsub, a chunk is ignored before chain start, and at a digest other than the current one,
-// without reaching the path.
+// rejected, and ignored where the validation's context or sync's has ended, as gossipsub's wrapper
+// does. As on gossipsub, a chunk is ignored before chain start, and at a digest other than the
+// current one, without reaching the path.
 func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})
 	s := n.s
+	// Sync's context, set before anything reads it, so that the test can stop sync at its end.
+	syncCtx, stopSync := context.WithCancel(s.ctx)
+	defer stopSync()
+	s.ctx = syncCtx
 	p, ok := s.cfg.p2p.(*p2ptest.TestP2P)
 	require.Equal(t, true, ok)
 	// Past chain start, as a node whose sync carries segments: an import then looks at the pending
@@ -91,4 +95,8 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	for _, g := range seen {
 		require.Equal(t, place, g.Topic)
 	}
+
+	// Sync stopped: a rejection reached then is not held against the peer either.
+	stopSync()
+	require.Equal(t, pubsub.ValidationIgnore, accept(bad), "a rejection as sync stopped")
 }

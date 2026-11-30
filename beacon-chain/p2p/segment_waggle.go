@@ -43,18 +43,17 @@ var (
 	}, []string{"counter"})
 )
 
-// waggleCounted counts a node's rules under segmentWaggleEvents. It runs on the node's goroutine
-// alone, which resolves each counter's series once.
+// waggleCounted counts a node's rules under segmentWaggleEvents. The node's goroutine and its link
+// writers call it, so every counter's series is resolved before it is handed out.
 func waggleCounted() func(seacast.Counter) {
 	var series [seacast.Counters]prometheus.Counter
+	for c := range series {
+		series[c] = segmentWaggleEvents.WithLabelValues(seacast.CounterName(seacast.Counter(c)))
+	}
 	return func(c seacast.Counter) {
-		if int(c) >= len(series) {
-			return
+		if int(c) < len(series) {
+			series[c].Inc()
 		}
-		if series[c] == nil {
-			series[c] = segmentWaggleEvents.WithLabelValues(seacast.CounterName(c))
-		}
-		series[c].Inc()
 	}
 }
 
@@ -268,6 +267,9 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	if n == nil || len(n.Peers()) == 0 {
 		return ErrSegmentsNoPeers
 	}
+	if ctx.Err() != nil {
+		return errors.Wrap(ErrSegmentsNotEnqueued, "the caller gave the group up before the node on Waggle took it")
+	}
 	pbs := make([]*ethpb.ExecutionPayloadSegment, 0, len(segs))
 	for _, seg := range segs {
 		pb, err := seg.ToProto()
@@ -292,6 +294,10 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	}()
 	select {
 	case p := <-out:
+		if p.err != nil && ctx.Err() != nil {
+			// The node passed the group over as its caller had given it up.
+			return errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
+		}
 		if p.err != nil {
 			return errors.Wrap(p.err, "could not publish payload segments on Waggle")
 		}

@@ -45,18 +45,18 @@ func TestChunkOfSegment(t *testing.T) {
 	require.NotNil(t, err)
 }
 
-// TestWaggleNodeConfig: the Waggle node runs the host's heartbeat with the gossipsub path's
-// settings, each as the router sets its node from gossipsub's parameters and RouterOptions: the
-// lifetimes, the offer, IHAVE and answer budgets, the paced gossip and the switches that apply to a
-// node with its own relations, but none of a host's mesh or of a decode. Its heartbeat's phases run
-// in the router's order. Its ask window stretches below 50 Mbps as the gossipsub path's does, its
-// room is the gossipsub path's window in bytes, and its writer has the router's cancel, rarest first
-// and projection.
+// TestWaggleNodeConfig checks the Waggle node's configuration: the host's heartbeat with the gossipsub
+// path's settings, each as the router sets its node from gossipsub's parameters (here not their
+// defaults) and RouterOptions: the lifetimes, the offer, IHAVE and answer budgets, the paced gossip
+// and the switches that apply to a node with its own relations, but none of a host's mesh or of a
+// decode. It checks the heartbeat's phase list against the router's order, the ask window's stretch
+// below 50 Mbps, the room's size in bytes, and the writer's cancel, rarest first and projection.
 func TestWaggleNodeConfig(t *testing.T) {
 	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{UplinkMbps: 50})
 	g := pubsub.DefaultGossipSubParams()
 	g.D, g.Dlo, g.Dhi = 8, 6, 12
 	g.HeartbeatInterval, g.HistoryLength, g.HistoryGossip = 700*time.Millisecond, 6, 3
+	g.IDontWantMessageTTL, g.Dlazy, g.GossipFactor, g.MaxIHaveLength, g.GossipRetransmission = 5, 7, 0.3, 4000, 4
 	at := func(mbps int) seacast.Config {
 		return segmentgossip.WaggleNodeConfig(typ.Params(), segmentgossip.WaggleConfig{Gossip: g, UplinkMbps: mbps})
 	}
@@ -67,16 +67,16 @@ func TestWaggleNodeConfig(t *testing.T) {
 	beat := []seacast.HeartbeatPhase{seacast.BeatLimits, seacast.BeatAge, seacast.BeatSweep, seacast.BeatRelations, seacast.BeatGossip}
 	require.Equal(t, true, slices.Equal(beat, segmentgossip.WaggleBeat), "the heartbeat's phases %v", segmentgossip.WaggleBeat)
 	require.Equal(t, true, slices.Equal([]seacast.HeartbeatPhase{seacast.BeatPace}, segmentgossip.WagglePace), "the pace tick's phases %v", segmentgossip.WagglePace)
-	require.Equal(t, g.IDontWantMessageTTL, c.HaveTTL)
+	require.Equal(t, 5, c.HaveTTL)
 	require.Equal(t, 6, c.PushTTL)
 	require.Equal(t, max(int(pubsub.TimeCacheDuration/g.HeartbeatInterval)+1, 7), c.HoldTTL)
 	require.Equal(t, 64, c.OfferGroupsPerPeer)
 	require.Equal(t, 30*time.Second, c.OfferTTL)
 	require.Equal(t, segmentgossip.MaxIHaveMessages, c.MaxIHaveMessages)
-	require.Equal(t, g.MaxIHaveLength, c.MaxIHaveLength)
-	require.Equal(t, g.GossipRetransmission, c.Retransmissions)
-	require.Equal(t, g.Dlazy, c.DLazy)
-	require.Equal(t, g.GossipFactor, c.GossipFactor)
+	require.Equal(t, 4000, c.MaxIHaveLength)
+	require.Equal(t, 4, c.Retransmissions)
+	require.Equal(t, 7, c.DLazy)
+	require.Equal(t, 0.3, c.GossipFactor)
 	require.Equal(t, 3, c.GossipWindows)
 	require.Equal(t, true, c.Gossip && c.PacedGossip && c.GossipOneEntry && c.PaceSkipHeld)
 	require.Equal(t, true, c.IHaveLimits && c.LastResort && c.DiscardHoldings && c.OwnFirst)

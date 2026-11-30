@@ -285,9 +285,10 @@ func waggleEvents(t *testing.T, counter string) float64 {
 // segment's accept hook, BroadcastSegments returns ErrSegmentsNotEnqueued at its caller's deadline,
 // so that the caller's fallback to the whole envelope is not held up. Once the node is free, it does
 // not publish the group its caller gave up on: in the second after, no segment of it reaches the
-// other service.
+// other service, and the node's Publish with an ended context publishes nothing. A caller whose
+// context has ended already gets ErrSegmentsNotEnqueued too.
 func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
-	svcs, _ := waggleServices(t, 2)
+	svcs, digest := waggleServices(t, 2)
 	src, other := svcs[0], svcs[1]
 	hold := make(chan struct{})
 	var once sync.Once
@@ -321,6 +322,18 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	got := other.groups[string(late[0].Group)]
 	other.mu.Unlock()
 	require.Equal(t, 0, got, "the group given up on was published later")
+
+	ended, end := context.WithCancel(t.Context())
+	end()
+	pbs := make([]*ethpb.ExecutionPayloadSegment, len(late))
+	for i, m := range late {
+		pbs[i], err = m.ToProto()
+		require.NoError(t, err)
+	}
+	res, err := src.s.segmentWaggle.node(digest).Publish(ended, pbs)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 0, res.PeersAdmitted, "a publish with an ended context")
+	require.ErrorIs(t, src.s.BroadcastSegments(ended, late), ErrSegmentsNotEnqueued)
 }
 
 // TestSegmentWaggleLeaveWhileBusy: while the node at a digest is busy with a received segment's accept
