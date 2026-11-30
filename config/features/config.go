@@ -45,6 +45,7 @@ type Flags struct {
 	SeacastUplinkMbps                   int    // SeacastUplinkMbps is the node's uplink, which sizes the segment path's send window and push budget.
 	SeacastWholeCopies                  bool   // SeacastWholeCopies sends envelopes whole beside their segments, for networks where some nodes do not reassemble them; and aggregates beside their chunks.
 	EnableSegmentedAggregateGossip      bool   // EnableSegmentedAggregateGossip sends and rebuilds signed PQ aggregates as chunks on their own topic, as pq-silver does.
+	SeacastWaggle                       bool   // SeacastWaggle carries the payload's segments over Waggle instead of gossipsub.
 	SeacastAggregateRule                string // SeacastAggregateRule names the rule the aggregates' path holds groups back by; empty is the default (segmentgossip.ParseAggregateRule).
 	WriteWalletPasswordOnWebOnboarding  bool   // WriteWalletPasswordOnWebOnboarding writes the password to disk after Prysm web signup.
 	EnableDoppelGanger                  bool   // EnableDoppelGanger enables doppelganger protection on startup for the validator.
@@ -293,6 +294,18 @@ func ConfigureBeaconChain(ctx *cli.Context) error {
 		}
 		logEnabled(EnableSegmentedAggregateGossip)
 		cfg.EnableSegmentedAggregateGossip = true
+	}
+	if ctx.Bool(SeacastWaggle.Name) {
+		if !cfg.EnableSegmentedPayloadGossip {
+			return fmt.Errorf("--%s requires --%s", SeacastWaggle.Name, EnableSegmentedPayloadGossip.Name)
+		}
+		// The Waggle binding runs the payload's type alone so far, and the aggregates' chunks would
+		// need a second node on gossipsub.
+		if cfg.EnableSegmentedAggregateGossip {
+			return fmt.Errorf("--%s cannot be combined with --%s yet", SeacastWaggle.Name, EnableSegmentedAggregateGossip.Name)
+		}
+		logEnabled(SeacastWaggle)
+		cfg.SeacastWaggle = true
 	}
 	if rule := ctx.String(SeacastAggregateRule.Name); rule != "" {
 		cfg.SeacastAggregateRule = rule

@@ -179,6 +179,12 @@ var (
 			"aggregates from the chunks received, as pq-silver does. Without --seacast-whole-copies, an " +
 			"aggregate sent as chunks is not also sent whole. Requires --enable-segmented-payload-gossip.",
 	}
+	SeacastWaggle = &cli.BoolFlag{
+		Name: "seacast-waggle",
+		Usage: "Carries the execution payload's segments over Waggle (/waggle/1.0) instead of gossipsub, with " +
+			"SEACAST's own relations; every other topic stays on gossipsub. Experimental. Requires " +
+			"--enable-segmented-payload-gossip, and cannot be combined with --enable-segmented-aggregate-gossip yet.",
+	}
 	// SeacastAggregateRule names the rule the aggregates' path holds groups back by: "silver" (the
 	// default) or "forward-all", a control that holds none. Hidden: it is for experiments.
 	SeacastAggregateRule = &cli.StringFlag{
@@ -341,6 +347,7 @@ var BeaconChainFlags = combinedFlags([]cli.Flag{
 	SeacastUplinkMbps,
 	SeacastWholeCopies,
 	EnableSegmentedAggregateGossip,
+	SeacastWaggle,
 	SeacastAggregateRule,
 	BlobSaveFsync,
 	DisableQUIC,
