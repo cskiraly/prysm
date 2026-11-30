@@ -115,8 +115,8 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // the claim to a peer not yet told of the group: through the router's write hook on gossipsub, through
 // the type's Write on Waggle. ErrSegmentsNoPeers reports a topic (or a Waggle node) without peers,
 // before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took. On Waggle,
-// ErrSegmentsNotEnqueued also reports a group the node did not take: ctx ended first, or an earlier
-// aggregate still held the node's publish place.
+// ErrSegmentsNotEnqueued also reports a group the node did not take: ctx ended first, an earlier
+// aggregate still held the node's publish place, or the node runs the payload alone.
 func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.SignedAggregateAttestationAndProofPQ) (bool, error) {
 	t := s.segmentAggregateType
 	if t == nil || signed == nil || signed.Message == nil || signed.Message.Aggregate == nil {
@@ -160,12 +160,12 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 	var sent bool
 	if s.segmentWaggle != nil {
 		sent, err = s.broadcastAggregateSegmentsWaggle(ctx, forkDigest, segs, open)
+		// A node without peers is no error of the publish: the span doesn't record it, as on gossipsub.
+		if err != nil && !errors.Is(err, ErrSegmentsNoPeers) {
+			tracing.AnnotateError(span, err)
+		}
 	} else {
 		sent, err = s.broadcastAggregateSegmentsGossip(ctx, fullTopic, claim, segs, open)
-	}
-	// A topic without peers is no error of the publish: the span doesn't record it.
-	if err != nil && !errors.Is(err, ErrSegmentsNoPeers) {
-		tracing.AnnotateError(span, err)
 	}
 	if !sent || err != nil {
 		return sent, err
@@ -189,9 +189,13 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 	return true, nil
 }
 
+// broadcastAggregateSegmentsGossip records each error on ctx's span as it comes, before its wrap, and
+// none for a topic without peers.
 func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic string, claim []byte, segs []*segments.SegmentMessage, open func() bool) (bool, error) {
+	span := trace.FromContext(ctx)
 	topicHandle, err := s.JoinTopic(topic)
 	if err != nil {
+		tracing.AnnotateError(span, err)
 		return false, fmt.Errorf("could not join aggregate segment topic: %w", err)
 	}
 	if len(topicHandle.ListPeers()) == 0 {
@@ -204,9 +208,11 @@ func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic st
 	for _, seg := range segs {
 		frame, err := seg.MarshalAttached()
 		if err != nil {
+			tracing.AnnotateError(span, err)
 			return false, fmt.Errorf("could not frame aggregate chunk: %w", err)
 		}
 		if err := s.addToBatch(ctx, &batch, topic, snappy.Encode(nil, segmentgossip.Attach(claim, frame))); err != nil {
+			tracing.AnnotateError(span, err)
 			return false, fmt.Errorf("could not batch aggregate chunk: %w", err)
 		}
 	}
@@ -214,9 +220,11 @@ func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic st
 	// The router reports once, from its event loop, after it has tried every peer's queue.
 	report := make(chan int, 1)
 	if err := s.pubsub.PublishBatch(&batch, pubsub.WithBatchEnqueued(func(peers int) { report <- peers })); err != nil {
+		tracing.AnnotateError(span, err)
 		return false, fmt.Errorf("could not publish aggregate chunk batch: %w", err)
 	}
 	if err := awaitEnqueued(ctx, report); err != nil {
+		tracing.AnnotateError(span, err)
 		return false, err
 	}
 	return true, nil

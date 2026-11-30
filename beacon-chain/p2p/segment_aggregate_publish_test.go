@@ -13,9 +13,14 @@ import (
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/verification/segmentauth"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/encoding/bytesutil"
+	"github.com/OffchainLabs/prysm/v7/monitoring/tracing/trace"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // Publishing our own aggregate, as pq-silver f06eaec1c2's publish has it
@@ -144,6 +149,31 @@ func TestBroadcastAggregateSegmentsNoPeers(t *testing.T) {
 	chunked, err := svc.BroadcastAggregateSegments(context.Background(), testAggregatePQ(0b1111, 7))
 	require.ErrorIs(t, err, ErrSegmentsNoPeers)
 	require.Equal(t, false, chunked)
+}
+
+// TestBroadcastAggregateSegmentsNoPeersUntraced: on gossipsub, a topic without peers leaves the
+// publish's span without an error, as before the aggregates ran on Waggle.
+func TestBroadcastAggregateSegmentsNoPeersUntraced(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	rec := tracetest.NewSpanRecorder()
+	provider, enabled := otel.GetTracerProvider(), trace.TracingEnabled
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	trace.TracingEnabled = true
+	t.Cleanup(func() { otel.SetTracerProvider(provider); trace.TracingEnabled = enabled })
+
+	svc, _, _ := aggregatePublisher(t, false)
+	_, err := svc.BroadcastAggregateSegments(context.Background(), testAggregatePQ(0b1111, 7))
+	require.ErrorIs(t, err, ErrSegmentsNoPeers)
+	var spans int
+	for _, s := range rec.Ended() {
+		if s.Name() != "p2p.BroadcastAggregateSegments" {
+			continue
+		}
+		spans++
+		require.Equal(t, codes.Unset, s.Status().Code, "the span's status")
+		require.Equal(t, 0, len(s.Events()), "the span's events")
+	}
+	require.Equal(t, 1, spans, "the publish's spans")
 }
 
 // TestBroadcastAggregateSegmentsOurs: our own group opens settled and goes out whatever its votes
