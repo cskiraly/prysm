@@ -72,7 +72,7 @@ type (
 		SegmentGroupCommitted(group [32]byte, committed []byte)
 		// JoinSegmentWaggle carries the payload's segments at a fork digest over Waggle
 		// (--seacast-waggle), with accept the payload's accept path, and LeaveSegmentWaggle stops it.
-		JoinSegmentWaggle(digest [4]byte, accept func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error
+		JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error
 		LeaveSegmentWaggle(digest [4]byte)
 	}
 

@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	mock "github.com/OffchainLabs/prysm/v7/beacon-chain/blockchain/testing"
+	"github.com/OffchainLabs/prysm/v7/beacon-chain/db"
 	testDB "github.com/OffchainLabs/prysm/v7/beacon-chain/db/testing"
+	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	"github.com/OffchainLabs/prysm/v7/config/features"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -20,6 +23,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	dto "github.com/prometheus/client_model/go"
 	wconn "github.com/sukunrt/go-waggle/conn"
 )
 
@@ -61,54 +65,77 @@ func TestSegmentWaggleTopic(t *testing.T) {
 	require.Equal(t, "\xaa\xbb\xcc\xddexecution_payload_segment", segmentWaggleTopic([4]byte{0xaa, 0xbb, 0xcc, 0xdd}))
 }
 
-// TestWaggleOnTheHostOnlyWithTheFlag: without --seacast-waggle the host serves no
-// /waggle/1.0; with it the host serves it until Stop.
+// TestWaggleOnTheHostOnlyWithTheFlag: with the payload's segments on, a service without
+// --seacast-waggle serves no /waggle/1.0; with it the host serves it until Stop.
 func TestWaggleOnTheHostOnlyWithTheFlag(t *testing.T) {
-	params.SetupTestConfigCleanup(t)
+	seacastGloasConfig(t)
 	serves := func(s *Service) bool {
 		return slices.Contains(s.host.Mux().Protocols(), protocol.ID(wconn.WaggleProtocolID))
 	}
+	newService := func(db db.ReadOnlyDatabaseWithSeqNum) *Service {
+		s, err := NewService(t.Context(), &Config{StateNotifier: &mock.MockStateNotifier{}, DB: db, QueueSize: 600})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, s.host.Close()) })
+		return s
+	}
 
 	db := testDB.SetupDB(t)
-	s, err := NewService(t.Context(), &Config{StateNotifier: &mock.MockStateNotifier{}, DB: db})
-	require.NoError(t, err)
+	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100})
+	s := newService(db)
+	reset()
 	require.Equal(t, true, s.segmentWaggle == nil)
 	require.Equal(t, false, serves(s), "/waggle/1.0 without the flag")
 	require.NoError(t, s.Stop())
 
-	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastWaggle: true, SeacastUplinkMbps: 100})
+	reset = features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastWaggle: true, SeacastUplinkMbps: 100})
 	defer reset()
-	s, err = NewService(t.Context(), &Config{StateNotifier: &mock.MockStateNotifier{}, DB: db})
-	require.NoError(t, err)
+	s = newService(db)
+	require.NotNil(t, s.segmentPayloadType)
 	require.Equal(t, true, serves(s), "/waggle/1.0 with the flag")
 	require.NoError(t, s.Stop())
 	require.Equal(t, false, serves(s), "/waggle/1.0 after Stop")
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll), errSegmentWaggleOff, "a join after Stop")
+}
+
+func acceptAll(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+	return pubsub.ValidationAccept
 }
 
 // TestJoinSegmentWaggleNeedsTheFlag: a service without --seacast-waggle runs no node on Waggle.
 func TestJoinSegmentWaggleNeedsTheFlag(t *testing.T) {
 	s := &Service{}
-	err := s.JoinSegmentWaggle([4]byte{1}, func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
-		return pubsub.ValidationAccept
-	})
-	require.ErrorIs(t, err, errSegmentWaggleOff)
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll), errSegmentWaggleOff)
 	s.LeaveSegmentWaggle([4]byte{1}) // a no-op
 }
 
 // waggleService is a p2p service with --seacast-waggle on a loopback host of its own, without a
 // gossipsub router, and the accept hook its sync service would give it: a reassembler, as the
-// payload's accept path verifies a segment, and the group noted when it opens.
+// payload's accept path verifies a segment, and the group noted when it opens. While hold is set,
+// the hook says so on entered and waits for hold to close.
 type waggleService struct {
 	s     *Service
 	reasm *segments.Reassembler
 
 	mu        sync.Mutex
 	calls     map[uint32]int // the hook's runs, by index
+	groups    map[string]int // the hook's runs, by group
 	rejected  int
 	completed int
+	hold      chan struct{}
+	entered   chan struct{}
 }
 
-func (w *waggleService) accept(pb *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+func (w *waggleService) accept(_ context.Context, pb *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+	w.mu.Lock()
+	hold, entered := w.hold, w.entered
+	w.mu.Unlock()
+	if hold != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-hold
+	}
 	seg, h, err := segments.FromProto(pb)
 	if err != nil {
 		return pubsub.ValidationReject
@@ -116,6 +143,7 @@ func (w *waggleService) accept(pb *ethpb.ExecutionPayloadSegment) pubsub.Validat
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls[seg.Index]++
+	w.groups[string(seg.Group)]++
 	complete, err := w.reasm.Add(h, seg)
 	if err != nil {
 		w.rejected++
@@ -138,41 +166,38 @@ func (w *waggleService) state() (completed, maxCalls, rejected int) {
 	return w.completed, maxCalls, w.rejected
 }
 
-// TestBroadcastSegmentsOverWaggle: five services with --seacast-waggle on loopback hosts,
-// fully connected, each running the payload's node at the current fork digest, with four links up
-// before the publish. One service publishes a coded group of 66 segments, 33 of them needed, through
-// BroadcastSegments. Every other service's accept hook completes the group once and runs on no index
-// twice. No service has a gossipsub router, so a publish or a receive that reached gossipsub would
-// panic.
-func TestBroadcastSegmentsOverWaggle(t *testing.T) {
+const waggleTestSlot = 7
+
+// waggleServices starts count services with --seacast-waggle at slot waggleTestSlot, each with its
+// node at the current fork digest, all connected to each other. It returns once each has a link up
+// with every other, after a setup delay of two heartbeats for the nodes' relations to form.
+func waggleServices(t *testing.T, count int) ([]*waggleService, [4]byte) {
+	t.Helper()
 	params.SetupTestConfigCleanup(t)
 	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastWaggle: true, SeacastUplinkMbps: 100})
 	t.Cleanup(reset)
-	const slot, count, threshold, size = 7, 66, 33, 1024
-	genesis := time.Now().Add(-slot * params.BeaconConfig().SlotDuration())
+	genesis := time.Now().Add(-waggleTestSlot * params.BeaconConfig().SlotDuration())
 	root := bytesutil.PadTo([]byte{'A'}, 32)
 
-	svcs := make([]*waggleService, 5)
+	svcs := make([]*waggleService, count)
 	var digest [4]byte
 	for i := range svcs {
 		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
 		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, h.Close()) })
 		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
 		s := &Service{cfg: &Config{QueueSize: 600}, ctx: ctx, cancel: cancel, host: h, genesisTime: genesis, genesisValidatorsRoot: root}
 		_, err = s.pubsubOptions()
 		require.NoError(t, err)
 		s.segmentWaggle, err = newSegmentWaggle(h)
 		require.NoError(t, err)
-		t.Cleanup(func() {
-			s.segmentWaggle.close()
-			cancel()
-			require.NoError(t, h.Close())
-		})
+		t.Cleanup(s.segmentWaggle.close)
 		digest, err = s.currentForkDigest()
 		require.NoError(t, err)
 		reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 		require.NoError(t, err)
-		svcs[i] = &waggleService{s: s, reasm: reasm, calls: map[uint32]int{}}
+		svcs[i] = &waggleService{s: s, reasm: reasm, calls: map[uint32]int{}, groups: map[string]int{}}
 		require.NoError(t, s.JoinSegmentWaggle(digest, svcs[i].accept))
 	}
 	for i, a := range svcs {
@@ -187,20 +212,42 @@ func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 			}
 		}
 		return true
-	}, 10*time.Second, 20*time.Millisecond, "the links did not come up to 4 each")
+	}, 10*time.Second, 20*time.Millisecond, "the links did not come up")
+	time.Sleep(2 * gossipSubHeartbeatInterval) // the setup delay
+	return svcs, digest
+}
 
+// waggleTestGroup is a coded group of count segments, threshold of them needed, for slot
+// waggleTestSlot; seed tells groups apart.
+func waggleTestGroup(t *testing.T, count, threshold int, seed byte) []*segments.SegmentMessage {
+	t.Helper()
+	const size = 1024
 	hasher, err := segments.HasherByID(segments.HashSHA256)
 	require.NoError(t, err)
 	msg := make([]byte, threshold*size)
 	for i := range msg {
-		msg[i] = byte(i * 7)
+		msg[i] = byte(i*7) ^ seed
 	}
 	segs, err := segments.BuildCodedSegmentMessages(msg, size, count-threshold, hasher)
 	require.NoError(t, err)
-	require.NoError(t, segments.WithContext(segs, hasher, slot, root))
+	require.NoError(t, segments.WithContext(segs, hasher, waggleTestSlot, bytes.Repeat([]byte{seed}, 32)))
 	require.Equal(t, count, len(segs))
 	require.Equal(t, threshold, int(segs[0].Descriptor.Required()))
+	return segs
+}
 
+// TestBroadcastSegmentsOverWaggle: five services with --seacast-waggle on loopback hosts,
+// fully connected, each running the payload's node at the current fork digest. One service publishes
+// a coded group of 66 segments, 33 of them needed, through BroadcastSegments. Every other service's
+// accept hook completes the group once, and in the half second after the last completion no hook
+// has run twice on an index. No service has a gossipsub router, so a publish or a receive that
+// reached gossipsub would panic.
+func TestBroadcastSegmentsOverWaggle(t *testing.T) {
+	const count, threshold = 66, 33
+	svcs, _ := waggleServices(t, 5)
+	segs := waggleTestGroup(t, count, threshold, 0xbb)
+
+	arrived := waggleEvents(t, "Accept")
 	require.NoError(t, svcs[0].s.BroadcastSegments(t.Context(), segs))
 	require.Equal(t, count, svcs[0].s.segmentPayloadType.IndexCount(string(segs[0].Group)), "the source noted its group")
 	require.Eventually(t, func() bool {
@@ -219,4 +266,141 @@ func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 		require.Equal(t, 1, maxCalls)
 		require.Equal(t, 0, rejected)
 	}
+	// The nodes' counters are exported: each receiver took in at least K chunks in frames, which
+	// the node's Accept counts.
+	got := waggleEvents(t, "Accept") - arrived
+	t.Logf("chunks taken in from frames, as exported: %.0f", got)
+	require.Equal(t, true, got >= float64((len(svcs)-1)*threshold), "%.0f chunks taken in, as exported", got)
+}
+
+// waggleEvents is the nodes' exported count of the rule named counter.
+func waggleEvents(t *testing.T, counter string) float64 {
+	t.Helper()
+	m := &dto.Metric{}
+	require.NoError(t, segmentWaggleEvents.WithLabelValues(counter).Write(m))
+	return m.GetCounter().GetValue()
+}
+
+// TestBroadcastSegmentsWaggleKeepsTheDeadline: while the source's node is busy with a received
+// segment's accept hook, BroadcastSegments returns ErrSegmentsNotEnqueued at its caller's deadline,
+// so that the caller's fallback to the whole envelope is not held up. Once the node is free, it does
+// not publish the group its caller gave up on: in the second after, no segment of it reaches the
+// other service.
+func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
+	svcs, _ := waggleServices(t, 2)
+	src, other := svcs[0], svcs[1]
+	hold := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	defer release()
+	time.AfterFunc(3*time.Second, release) // a publish that waits for the node returns, late
+	src.mu.Lock()
+	src.hold, src.entered = hold, make(chan struct{}, 1)
+	src.mu.Unlock()
+
+	require.NoError(t, other.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xcc)))
+	select {
+	case <-src.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the source's node never ran its accept hook")
+	}
+
+	const deadline = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+	start := time.Now()
+	late := waggleTestGroup(t, 8, 4, 0xdd)
+	err := src.s.BroadcastSegments(ctx, late)
+	took := time.Since(start)
+	t.Logf("BroadcastSegments returned %v after %v, the node busy", err, took)
+	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
+	require.Equal(t, true, took < deadline+500*time.Millisecond, "returned %v after the deadline", took-deadline)
+	release()
+	time.Sleep(time.Second)
+	other.mu.Lock()
+	got := other.groups[string(late[0].Group)]
+	other.mu.Unlock()
+	require.Equal(t, 0, got, "the group given up on was published later")
+}
+
+// TestSegmentWaggleLeaveWhileBusy: while the node at a digest is busy with a received segment's accept
+// hook, LeaveSegmentWaggle waits for it to stop, and meanwhile neither a lookup nor a publish at the
+// digest waits: the publish finds no node (ErrSegmentsNoPeers) at once. A join at the digest made
+// during the stop returns only once the old node has stopped, and its new node links to the peer.
+func TestSegmentWaggleLeaveWhileBusy(t *testing.T) {
+	svcs, digest := waggleServices(t, 2)
+	src, other := svcs[0], svcs[1]
+	hold := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	defer release()
+	time.AfterFunc(5*time.Second, release)
+	src.mu.Lock()
+	src.hold, src.entered = hold, make(chan struct{}, 1)
+	src.mu.Unlock()
+	require.NoError(t, other.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xee)))
+	select {
+	case <-src.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the node never ran its accept hook")
+	}
+	old := src.s.segmentWaggle.node(digest)
+	require.NotNil(t, old)
+
+	left := make(chan struct{})
+	go func() {
+		src.s.LeaveSegmentWaggle(digest)
+		close(left)
+	}()
+	// The lookup passes the stopping node over, without waiting for its stop.
+	for end := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
+		looked := make(chan *segmentgossip.WaggleNode, 1)
+		go func() { looked <- src.s.segmentWaggle.node(digest) }()
+		var n *segmentgossip.WaggleNode
+		select {
+		case n = <-looked:
+		case <-time.After(time.Second):
+			t.Fatal("a lookup waited for the node's stop")
+		}
+		if n == nil {
+			break
+		}
+		require.Equal(t, true, time.Now().Before(end), "the leave never marked the node")
+	}
+	const deadline = 300 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), deadline)
+	defer cancel()
+	start := time.Now()
+	err := src.s.BroadcastSegments(ctx, waggleTestGroup(t, 8, 4, 0xef))
+	require.ErrorIs(t, err, ErrSegmentsNoPeers)
+	require.Equal(t, true, time.Since(start) < deadline, "the publish waited %v", time.Since(start))
+
+	joined := make(chan error, 1)
+	go func() { joined <- src.s.JoinSegmentWaggle(digest, src.accept) }()
+	select {
+	case <-joined:
+		t.Fatal("the join returned while the old node was still stopping")
+	case <-left:
+		t.Fatal("the leave returned while the node was busy")
+	case <-time.After(200 * time.Millisecond):
+	}
+	src.mu.Lock()
+	src.hold = nil
+	src.mu.Unlock()
+	release()
+	select {
+	case <-left:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the leave never returned")
+	}
+	select {
+	case err := <-joined:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the join never returned")
+	}
+	require.Eventually(t, func() bool {
+		n := src.s.segmentWaggle.node(digest)
+		return n != nil && n != old && len(n.Peers()) == 1
+	}, 5*time.Second, 20*time.Millisecond, "the new node did not link to the peer")
 }

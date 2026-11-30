@@ -2,33 +2,49 @@ package sync
 
 import (
 	"bytes"
+	"context"
 	"testing"
+	"time"
 
 	p2ptest "github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/testing"
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/verification/segmentauth"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
 	enginev1 "github.com/OffchainLabs/prysm/v7/proto/engine/v1"
+	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	gcache "github.com/patrickmn/go-cache"
 )
 
 // TestSegmentAcceptPathOverWaggle: with the segments on Waggle, the sync service hands the p2p service
 // the accept path at the current fork digest, as the Waggle node's level 1. Through it, a coded group's
 // K chunks are each accepted, without a sender, and the K-th imports the envelope; the path notes the
 // group under the segment topic's gossip name. A chunk whose group key is not its descriptor's is
-// rejected. Leaving the digest takes the level 1 away.
+// rejected, and ignored where the validation's context has ended, as gossipsub's wrapper does. As on
+// gossipsub, a chunk is ignored before chain start, and at a digest other than the current one,
+// without reaching the path.
 func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})
 	s := n.s
 	p, ok := s.cfg.p2p.(*p2ptest.TestP2P)
 	require.Equal(t, true, ok)
+	// Past chain start, as a node whose sync carries segments: an import then looks at the pending
+	// blocks too.
+	s.chainStarted.Store(true)
+	s.slotToPendingBlocks = gcache.New(time.Second, 2*time.Second)
 
 	nse := params.GetNetworkScheduleEntry(s.cfg.clock.CurrentEpoch())
 	s.joinSegmentWaggle(nse)
-	accept := p.SegmentWaggleAccept(nse.ForkDigest)
-	require.NotNil(t, accept)
+	join := p.SegmentWaggleAccept(nse.ForkDigest)
+	require.NotNil(t, join)
+	accept := func(chunk *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult { return join(t.Context(), chunk) }
+	other := nse
+	other.ForkDigest = [4]byte{0x01, 0x02, 0x03, 0x04}
+	s.joinSegmentWaggle(other)
+	acceptOther := p.SegmentWaggleAccept(other.ForkDigest)
+	require.NotNil(t, acceptOther)
 
 	env, _ := n.block(t, 1)
 	txs := make([][]byte, 40)
@@ -46,7 +62,18 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	bad, err := msgs[0].ToProto()
 	require.NoError(t, err)
 	bad.Slot++ // the key binds the slot
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.Equal(t, pubsub.ValidationIgnore, join(ended, bad), "a rejection as the context ended")
 	require.Equal(t, pubsub.ValidationReject, accept(bad))
+
+	first, err := msgs[k].ToProto()
+	require.NoError(t, err)
+	require.Equal(t, pubsub.ValidationIgnore, acceptOther(t.Context(), first), "a chunk at another digest")
+	s.chainStarted.Store(false)
+	require.Equal(t, pubsub.ValidationIgnore, accept(first), "a chunk before chain start")
+	s.chainStarted.Store(true)
+	require.Equal(t, 0, len(p.SeenSegmentGroups()), "an ignored chunk reached the path")
 
 	for i, m := range msgs[k : 2*k] {
 		chunk, err := m.ToProto()
@@ -64,7 +91,4 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	for _, g := range seen {
 		require.Equal(t, place, g.Topic)
 	}
-
-	p.LeaveSegmentWaggle(nse.ForkDigest)
-	require.Equal(t, true, p.SegmentWaggleAccept(nse.ForkDigest) == nil)
 }

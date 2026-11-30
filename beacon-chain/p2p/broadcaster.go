@@ -148,7 +148,7 @@ func (s *Service) BroadcastSegments(ctx context.Context, segs []*segments.Segmen
 	fullTopic := topic + s.Encoding().ProtocolSuffix()
 	span.SetAttributes(trace.StringAttribute("topic", fullTopic))
 	if s.segmentWaggle != nil {
-		return s.broadcastSegmentsWaggle(forkDigest, fullTopic, segs)
+		return s.broadcastSegmentsWaggle(ctx, forkDigest, fullTopic, segs)
 	}
 
 	topicHandle, err := s.JoinTopic(fullTopic)

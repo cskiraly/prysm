@@ -146,14 +146,35 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 		return
 	}
 	digest := nse.ForkDigest
-	accept := func(chunk *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
-		ctx, cancel := context.WithTimeout(s.ctx, pubsubMessageTimeout)
+	accept := func(ctx context.Context, chunk *ethpb.ExecutionPayloadSegment) (res pubsub.ValidationResult) {
+		// As gossipsub's validator wrapper (wrapAndReportValidation): a panic, a segment before chain
+		// start and one at a digest other than the current one are ignored.
+		defer func() {
+			if r := recover(); r != nil {
+				log.WithField("error", r).
+					WithField("recoveredAt", "joinSegmentWaggle").
+					WithField("stack", string(debug.Stack())).
+					Error("Panic occurred")
+				res = pubsub.ValidationIgnore
+			}
+		}()
+		if !s.chainStarted.Load() || s.currentForkDigest() != digest {
+			return pubsub.ValidationIgnore
+		}
+		// The node's context ends when its digest is left, the service's when sync stops.
+		ctx, cancel := context.WithTimeout(ctx, pubsubMessageTimeout)
 		defer cancel()
+		defer context.AfterFunc(s.ctx, cancel)()
 		v, err := s.acceptSegment(ctx, segmentArrival{place: place, digest: digest, chunk: chunk})
 		if err != nil {
 			log.WithError(err).WithField("verdict", v.gossip()).Debug("Payload segment from Waggle not accepted")
 		}
-		return v.gossip()
+		res = v.gossip()
+		// As the wrapper: a peer is not held to a verdict reached as the validation timed out.
+		if res == pubsub.ValidationReject && ctx.Err() != nil {
+			res = pubsub.ValidationIgnore
+		}
+		return res
 	}
 	if err := s.cfg.p2p.JoinSegmentWaggle(digest, accept); err != nil {
 		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Error("Could not carry payload segments over Waggle")
@@ -289,9 +310,11 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 	res := pubsub.ValidationIgnore
 	ro, err := wrapSignedEnvelope(envelope)
 	if err == nil {
-		s.validateEnvelopeLock.Lock()
-		res, err = s.admitExecutionPayloadEnvelope(ctx, ro, prysmTime.Now(), envelopeFromSegments)
-		s.validateEnvelopeLock.Unlock()
+		res, err = func() (pubsub.ValidationResult, error) {
+			s.validateEnvelopeLock.Lock()
+			defer s.validateEnvelopeLock.Unlock() // also on a panic, which the binding's path recovers
+			return s.admitExecutionPayloadEnvelope(ctx, ro, prysmTime.Now(), envelopeFromSegments)
+		}()
 	}
 	if res != pubsub.ValidationAccept {
 		// Queued for its block, or refused.

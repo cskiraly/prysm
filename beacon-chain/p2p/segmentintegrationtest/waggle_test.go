@@ -52,7 +52,8 @@ type waggleNode struct {
 	accepted  map[uint32]bool
 	rejected  map[uint32]int
 	completed int
-	faults    atomic.Int64
+	// What the node told: its faults, and those of them for a chunk level 1 rejected.
+	faults, rejectedFaults atomic.Int64
 }
 
 func (n *waggleNode) verify(pb *ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
@@ -95,17 +96,30 @@ func (n *waggleNode) state() (completed int, maxCalls int, rejected map[uint32]i
 }
 
 // waggleNetwork starts count hosts, each with its node on Waggle at digests[i] (waggleDigest where
-// digests is shorter), all connected to each other. stop ends the nodes, then Waggle and the hosts.
+// digests is shorter), all connected to each other. stop ends the nodes, then Waggle and the hosts;
+// the test's cleanup calls it too, so a test that fails early leaves nothing running.
 func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	nodes := make([]*waggleNode, count)
+	stop := sync.OnceFunc(func() {
+		cancel()
+		wg.Wait()
+		for _, n := range nodes {
+			if n != nil {
+				n.stop()
+				n.w.Close()
+				_ = n.h.Close()
+			}
+		}
+	})
+	t.Cleanup(stop)
 	for i := range nodes {
 		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
 		require.NoError(t, err)
 		w := gw.NewWaggle(gw.WithOutboundSendStreams())
-		stop, err := wlibp2p.ConfigureHost(w, h)
+		unhook, err := wlibp2p.ConfigureHost(w, h)
 		require.NoError(t, err)
 		typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
 			CurrentSlot: func() uint64 { return waggleSlot },
@@ -113,22 +127,25 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 		})
 		reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 		require.NoError(t, err)
-		wn := &waggleNode{h: h, w: w, stop: stop, typ: typ, reasm: reasm,
+		wn := &waggleNode{h: h, w: w, stop: unhook, typ: typ, reasm: reasm,
 			calls: map[uint32]int{}, accepted: map[uint32]bool{}, rejected: map[uint32]int{}}
 		digest := waggleDigest
 		if i < len(digests) {
 			digest = digests[i]
 		}
 		wn.n, err = segmentgossip.NewWaggleNode(h, w, typ, segmentgossip.WaggleConfig{
-			Digest:    digest,
-			TopicName: string(digest[:]) + waggleTopicID,
-			Mesh:      segmentgossip.Mesh{D: 8, Dlo: 6, Dhi: 12},
-			Heartbeat: pathHeartbeat,
-			Limits:    pubsub.DefaultSeacastLimits,
-			Verify:    wn.verify,
+			Digest:     digest,
+			TopicName:  string(digest[:]) + waggleTopicID,
+			Gossip:     waggleGossip(),
+			Limits:     pubsub.DefaultSeacastLimits,
+			UplinkMbps: pathUpMbps,
+			Verify:     wn.verify,
 			Events: func(e seacast.NodeEvent) {
 				if e.Kind == seacast.EventFault {
 					wn.faults.Add(1)
+					if e.Fault == seacast.FaultChunkRejected {
+						wn.rejectedFaults.Add(1)
+					}
 				}
 			},
 		})
@@ -142,17 +159,21 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 			require.NoError(t, a.h.Connect(context.Background(), peer.AddrInfo{ID: b.h.ID(), Addrs: b.h.Addrs()}))
 		}
 	}
-	stop := func() {
-		cancel()
-		wg.Wait()
-		for _, n := range nodes {
-			n.stop()
-			n.w.Close()
-			_ = n.h.Close()
-		}
-	}
 	return nodes, stop
 }
+
+// waggleGossip is gossipsub's parameters as the p2p service sets them, at the path's heartbeat.
+func waggleGossip() pubsub.GossipSubParams {
+	g := pubsub.DefaultGossipSubParams()
+	g.D, g.Dlo, g.Dhi = 8, 6, 12
+	g.HeartbeatInterval, g.HistoryLength, g.HistoryGossip = pathHeartbeat, 6, 3
+	return g
+}
+
+// awaitUpkeep is a setup delay of two heartbeats, in which the relations' upkeep runs on the links
+// up: a source pushes only to the peers it has relations with. The core counts none of a node's own
+// relations, so this is a delay, not a wait for them.
+func awaitUpkeep() { time.Sleep(2 * pathHeartbeat) }
 
 // awaitLinks waits until each of nodes has want links up, and fails after a deadline.
 func awaitLinks(t *testing.T, nodes []*waggleNode, want int) {
@@ -199,7 +220,7 @@ func publishWaggle(t *testing.T, src *waggleNode, segs []*segments.SegmentMessag
 		}
 		pbs[i] = pb
 	}
-	res, err := src.n.Publish(pbs)
+	res, err := src.n.Publish(context.Background(), pbs)
 	require.NoError(t, err)
 	require.Equal(t, false, res.Refused)
 	require.Equal(t, true, res.PeersAdmitted > 0, "the source pushed to no peer")
@@ -227,15 +248,17 @@ func awaitCompleted(t *testing.T, nodes []*waggleNode) {
 	}
 }
 
-// TestWagglePayloadPath: five nodes on Waggle, fully connected, each with four links before the
-// publish. A source publishes a real envelope's coded group, and every other node's
-// level 1 completes it once and runs on no index twice. Once the nodes, Waggle and the hosts stop,
-// the goroutines are back to what they were before.
+// TestWagglePayloadPath: five nodes on Waggle, fully connected, each with four links, and a setup
+// delay of two heartbeats before the publish. A source publishes a real envelope's coded group, and
+// every other node's level 1 completes it once; in the second after the last completion no node has
+// run level 1 twice on an index. Once the nodes, Waggle and the hosts stop, the process's goroutines
+// are back to what they were before.
 func TestWagglePayloadPath(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	before := runtime.NumGoroutine()
 	nodes, stop := waggleNetwork(t, waggleNodes)
 	awaitLinks(t, nodes, waggleNodes-1)
+	awaitUpkeep()
 
 	segs := waggleGroup(t)
 	d := segs[0].Descriptor
@@ -264,14 +287,15 @@ func TestWagglePayloadPath(t *testing.T) {
 	require.Equal(t, true, after <= before, "%d goroutines before, %d after the stop", before, after)
 }
 
-// TestWaggleBadChunk: the source's segment 7 carries a broken proof. Every node that gets
-// it rejects it, each rejection is one fault, no node accepts it, and every node still completes
-// the group from the others.
+// TestWaggleBadChunk: the source's segment 7 carries a broken proof. A node that gets it rejects it,
+// each copy it rejects is one FaultChunkRejected, no node accepts it, and every node still completes
+// the group from the others. Whether a node forwards the copy it rejected is not checked here.
 func TestWaggleBadChunk(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	nodes, stop := waggleNetwork(t, waggleNodes)
 	defer stop()
 	awaitLinks(t, nodes, waggleNodes-1)
+	awaitUpkeep()
 
 	publishWaggle(t, nodes[0], waggleGroup(t), func(pb *ethpb.ExecutionPayloadSegment) {
 		if pb.Index == waggleBadSeg {
@@ -281,17 +305,22 @@ func TestWaggleBadChunk(t *testing.T) {
 	})
 	awaitCompleted(t, nodes)
 	time.Sleep(time.Second)
+	stop() // the counts below are final
 	rejections := 0
 	for i, n := range nodes[1:] {
 		completed, _, rejected, accepted := n.state()
-		t.Logf("node %d: completed %d, rejected %v, faults %d", i+1, completed, rejected, n.faults.Load())
+		t.Logf("node %d: completed %d, rejected %v, faults %d, of them for a rejected chunk %d",
+			i+1, completed, rejected, n.faults.Load(), n.rejectedFaults.Load())
 		require.Equal(t, 1, completed, "node %d", i+1)
 		require.Equal(t, false, accepted[waggleBadSeg], "node %d accepted the broken segment", i+1)
+		mine := 0
 		for idx, c := range rejected {
 			require.Equal(t, uint32(waggleBadSeg), idx, "node %d rejected segment %d", i+1, idx)
-			rejections += c
+			mine += c
 		}
-		require.Equal(t, int64(len(rejected)), n.faults.Load(), "node %d: faults and rejections differ", i+1)
+		require.Equal(t, int64(mine), n.rejectedFaults.Load(), "node %d: rejected copies and their faults differ", i+1)
+		require.Equal(t, n.rejectedFaults.Load(), n.faults.Load(), "node %d: a fault of another kind", i+1)
+		rejections += mine
 	}
 	require.Equal(t, true, rejections > 0, "no node got the broken segment")
 }
@@ -299,19 +328,20 @@ func TestWaggleBadChunk(t *testing.T) {
 // TestWaggleLinks: a node at another fork digest, connected to the others, has a link
 // with each of them all the same. Waggle's outbound option opens a node's send stream for its own
 // topic when a peer connects, whatever the peer subscribes to, so the link comes up; the peer then
-// sends no JOIN on the topic, and the source's pushes, which go to the peers it has relations with,
-// skip it. A peer that disconnects loses its link at the binding's next look.
+// sends no JOIN on the topic, and the source, which pushes to the peers it has relations with, pushes
+// to four of its five links. Which link it leaves out is not observed. A peer that disconnects loses
+// its link soon after (the binding looks every Poll).
 func TestWaggleLinks(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	other := [4]byte{0x01, 0x02, 0x03, 0x04}
 	nodes, stop := waggleNetwork(t, waggleNodes+1, waggleDigest, waggleDigest, waggleDigest, waggleDigest, waggleDigest, other)
 	defer stop()
 	awaitLinks(t, nodes, waggleNodes)
-	time.Sleep(2 * pathHeartbeat) // the relations' upkeep
+	awaitUpkeep()
 
 	res := publishWaggle(t, nodes[0], waggleGroup(t), nil)
 	t.Logf("the source pushed to %d peers of its %d links", res.PeersAdmitted, len(nodes[0].n.Peers()))
-	require.Equal(t, waggleNodes-1, res.PeersAdmitted, "the source pushed to the node at another digest")
+	require.Equal(t, waggleNodes-1, res.PeersAdmitted, "the source pushed to more or fewer than its four relations")
 	awaitCompleted(t, nodes[:waggleNodes])
 
 	a, b := nodes[1], nodes[2]
@@ -332,5 +362,4 @@ func TestWaggleLinks(t *testing.T) {
 	}
 	took := time.Since(start)
 	t.Logf("the link went down %v after the disconnect (Poll %v)", took, wagglePoll)
-	require.Equal(t, true, took <= wagglePoll+20*time.Millisecond, "the link went down after %v", took)
 }

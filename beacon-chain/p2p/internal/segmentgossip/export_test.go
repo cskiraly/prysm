@@ -30,3 +30,11 @@ func (t *AggregateType) ClaimOf(root string) []byte {
 func WaggleTypeOf(t *PayloadType, verify func(*ethpb.ExecutionPayloadSegment) ChunkVerdict) seacast.ObjectType {
 	return &waggleType{t: t, verify: verify}
 }
+
+// WaggleWriterOf is the writer's settings of a Waggle node over t. For tests.
+func WaggleWriterOf(t *PayloadType) seacast.WriterConfig {
+	return waggleWriter(&waggleType{t: t}, nil)
+}
+
+// WaggleBeat is a Waggle node's heartbeat, and WagglePace its paced gossip's tick. For tests.
+var WaggleBeat, WagglePace = waggleBeat, wagglePace

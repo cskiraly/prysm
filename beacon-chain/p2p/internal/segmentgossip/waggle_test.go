@@ -2,7 +2,9 @@ package segmentgossip_test
 
 import (
 	"bytes"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
@@ -10,6 +12,7 @@ import (
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/wire"
 	"github.com/golang/snappy"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
 )
 
 // TestChunkOfSegment: the Waggle node's chunk of a segment is the one whose encoding carries the
@@ -40,6 +43,55 @@ func TestChunkOfSegment(t *testing.T) {
 	require.NotNil(t, err)
 	_, err = segmentgossip.ChunkOfSegment(&ethpb.ExecutionPayloadSegment{})
 	require.NotNil(t, err)
+}
+
+// TestWaggleNodeConfig: the Waggle node runs the host's heartbeat with the gossipsub path's
+// settings, each as the router sets its node from gossipsub's parameters and RouterOptions: the
+// lifetimes, the offer, IHAVE and answer budgets, the paced gossip and the switches that apply to a
+// node with its own relations, but none of a host's mesh or of a decode. Its heartbeat's phases run
+// in the router's order. Its ask window stretches below 50 Mbps as the gossipsub path's does, its
+// room is the gossipsub path's window in bytes, and its writer has the router's cancel, rarest first
+// and projection.
+func TestWaggleNodeConfig(t *testing.T) {
+	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{UplinkMbps: 50})
+	g := pubsub.DefaultGossipSubParams()
+	g.D, g.Dlo, g.Dhi = 8, 6, 12
+	g.HeartbeatInterval, g.HistoryLength, g.HistoryGossip = 700*time.Millisecond, 6, 3
+	at := func(mbps int) seacast.Config {
+		return segmentgossip.WaggleNodeConfig(typ.Params(), segmentgossip.WaggleConfig{Gossip: g, UplinkMbps: mbps})
+	}
+	c := at(50)
+	require.Equal(t, true, c.HostHeartbeat)
+	require.Equal(t, 700*time.Millisecond, c.Heartbeat)
+	// The router's order: its limits, ageing and sweep, its mesh's upkeep, then its gossip.
+	beat := []seacast.HeartbeatPhase{seacast.BeatLimits, seacast.BeatAge, seacast.BeatSweep, seacast.BeatRelations, seacast.BeatGossip}
+	require.Equal(t, true, slices.Equal(beat, segmentgossip.WaggleBeat), "the heartbeat's phases %v", segmentgossip.WaggleBeat)
+	require.Equal(t, true, slices.Equal([]seacast.HeartbeatPhase{seacast.BeatPace}, segmentgossip.WagglePace), "the pace tick's phases %v", segmentgossip.WagglePace)
+	require.Equal(t, g.IDontWantMessageTTL, c.HaveTTL)
+	require.Equal(t, 6, c.PushTTL)
+	require.Equal(t, max(int(pubsub.TimeCacheDuration/g.HeartbeatInterval)+1, 7), c.HoldTTL)
+	require.Equal(t, 64, c.OfferGroupsPerPeer)
+	require.Equal(t, 30*time.Second, c.OfferTTL)
+	require.Equal(t, segmentgossip.MaxIHaveMessages, c.MaxIHaveMessages)
+	require.Equal(t, g.MaxIHaveLength, c.MaxIHaveLength)
+	require.Equal(t, g.GossipRetransmission, c.Retransmissions)
+	require.Equal(t, g.Dlazy, c.DLazy)
+	require.Equal(t, g.GossipFactor, c.GossipFactor)
+	require.Equal(t, 3, c.GossipWindows)
+	require.Equal(t, true, c.Gossip && c.PacedGossip && c.GossipOneEntry && c.PaceSkipHeld)
+	require.Equal(t, true, c.IHaveLimits && c.LastResort && c.DiscardHoldings && c.OwnFirst)
+	require.Equal(t, true, c.SenderInForward && c.AckByHolding && c.OutstandingBeforeParked)
+	require.Equal(t, false, c.JoinPush || c.JoinedByLink || c.ForwardPerID || c.PushRebuilt || c.DropTombstones)
+	require.Equal(t, 200*time.Millisecond, c.Window)
+	require.Equal(t, 200*time.Millisecond, at(100).Window)
+	require.Equal(t, time.Second, at(10).Window)
+	// 50 Mbps for RTT_REF + TARGET (132 ms) is 825,000 bytes: 69 chunks of 12,000 bytes.
+	require.Equal(t, 828_000, segmentgossip.WaggleRoomBytes(50))
+
+	w := segmentgossip.WaggleWriterOf(typ)
+	require.Equal(t, true, w.Cancel && w.Rarest && w.Project)
+	require.Equal(t, 2, w.FanIn)
+	require.NotNil(t, w.Need)
 }
 
 // TestWaggleTypeVerify: level 1 is the accept path's verdict. An ignored chunk is deferred, and the

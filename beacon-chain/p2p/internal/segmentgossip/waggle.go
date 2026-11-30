@@ -34,24 +34,23 @@ const (
 	ChunkReject
 )
 
-// Mesh is the sizes of gossipsub's mesh, which the Waggle node's relations take: it grafts up to D
-// below Dlo and prunes down to D above Dhi.
-type Mesh struct {
-	D, Dlo, Dhi int
-}
-
 // WaggleConfig is the settings of the payload's node on Waggle at one fork digest.
 type WaggleConfig struct {
 	// Digest is the fork digest of the node's JOIN.
 	Digest [4]byte
 	// TopicName is the type's Waggle topic.
 	TopicName string
-	// Mesh and Heartbeat are gossipsub's, so that the node's relations and heartbeat keep the sizes
-	// and pace the gossipsub path has.
-	Mesh      Mesh
-	Heartbeat time.Duration
+	// Gossip is gossipsub's parameters, which the node takes where the gossipsub path's node does:
+	// its relations take the mesh's sizes, its heartbeat the interval, its holdings and push records
+	// their lifetimes, and its gossip the lazy degree, factor, windows and retransmissions.
+	Gossip pubsub.GossipSubParams
 	// Limits is the deferred store's limit per peer and the live window, as the gossipsub path's.
 	Limits pubsub.SeacastLimits
+	// UplinkMbps is the node's uplink, which stretches the ask window below askUplinkMbps as on the
+	// gossipsub path.
+	UplinkMbps int
+	// Counted, where set, is told of each rule the node applies, on the node's goroutine.
+	Counted func(seacast.Counter)
 	// Verify is level 1: the accept path's verdict on a chunk the node received. It runs on the
 	// node's goroutine and must neither call the node nor wait for it. The sender is not known there.
 	Verify func(seg *ethpb.ExecutionPayloadSegment) ChunkVerdict
@@ -73,10 +72,20 @@ func CheckWaggleUplink(uplinkMbps int) error {
 	return nil
 }
 
-// WaggleNodeConfig is the node's settings: the payload type's budgets, its own relations at the
-// mesh's sizes, and the pull's window, promise and park as the gossipsub path has them
-// (RouterOptions). Its relations take no backoff after a PRUNE.
+// WaggleNodeConfig is the node's settings as the gossipsub path's router sets its node
+// (RouterOptions): the payload type's budgets, the pull's window, promise, park and budgets, the
+// paced gossip, the lifetimes, and the router's switches that apply to a node with relations of its
+// own. The relations take the mesh's sizes and no backoff after a PRUNE. Not set: the switches of a
+// host's mesh (JoinPush, JoinedByLink, ForwardPerID) and of a decode (PushRebuilt, DropTombstones),
+// which the Waggle node runs neither. The node's heartbeat is the WaggleNode's (HostHeartbeat).
 func WaggleNodeConfig(p pubsub.TypeParams, cfg WaggleConfig) seacast.Config {
+	g := cfg.Gossip
+	// The node's holding lasts as long as the router's: the seen cache's lifetime, and at least the
+	// history's.
+	holdTTL := g.HistoryLength + 1
+	if g.HeartbeatInterval > 0 {
+		holdTTL = max(int(pubsub.TimeCacheDuration/g.HeartbeatInterval)+1, holdTTL)
+	}
 	return seacast.Config{
 		Duty:       seacast.DutyForward,
 		RNode:      p.RNode,
@@ -85,45 +94,107 @@ func WaggleNodeConfig(p pubsub.TypeParams, cfg WaggleConfig) seacast.Config {
 		Relations:  true,
 		RelationParams: seacast.RelationParams{
 			M:   1,
-			FLo: cfg.Mesh.Dlo, FHi: cfg.Mesh.Dhi,
-			DOut: cfg.Mesh.D, DOutFast: cfg.Mesh.D, DOutMax: cfg.Mesh.Dhi,
+			FLo: g.Dlo, FHi: g.Dhi,
+			DOut: g.D, DOutFast: g.D, DOutMax: g.Dhi,
 			Symmetric: true,
 		},
-		ForkDigest:     cfg.Digest,
-		Paced:          true,
-		AskOnOffer:     true,
-		Retry:          true,
-		PendingPerPeer: cfg.Limits.PendingPerPeer,
-		LiveWindow:     cfg.Limits.LiveWindow,
-		HaveTTL:        waggleHaveTTL,
-		OwnFirst:       true,
-		Window:         iwantWindow,
-		RetrySlack:     waggleRetrySlack,
-		Promise:        promiseWait,
-		ParkTTL:        parkTTL,
-		Heartbeat:      cfg.Heartbeat,
-		DeferWindow:    p.DeferWindow,
+		ForkDigest:              cfg.Digest,
+		Paced:                   true,
+		AskOnOffer:              true,
+		Retry:                   true,
+		LastResort:              true,
+		IHaveLimits:             true,
+		MaxIHaveMessages:        MaxIHaveMessages,
+		MaxIHaveLength:          g.MaxIHaveLength,
+		Retransmissions:         g.GossipRetransmission,
+		Gossip:                  true,
+		DLazy:                   g.Dlazy,
+		GossipFactor:            g.GossipFactor,
+		GossipWindows:           g.HistoryGossip,
+		PacedGossip:             true,
+		GossipOneEntry:          true,
+		PaceSkipHeld:            true,
+		PendingPerPeer:          cfg.Limits.PendingPerPeer,
+		LiveWindow:              cfg.Limits.LiveWindow,
+		HaveTTL:                 g.IDontWantMessageTTL,
+		HoldTTL:                 holdTTL,
+		PushTTL:                 g.HistoryLength,
+		HostHeartbeat:           true,
+		SenderInForward:         true,
+		OwnFirst:                true,
+		AckByHolding:            true,
+		OutstandingBeforeParked: true,
+		DiscardHoldings:         true,
+		OfferGroupsPerPeer:      waggleOfferGroupsPerPeer,
+		OfferTTL:                waggleOfferTTL,
+		Window:                  askWindow(cfg.UplinkMbps),
+		RetrySlack:              waggleRetrySlack,
+		Promise:                 promiseWait,
+		ParkTTL:                 parkTTL,
+		Heartbeat:               g.HeartbeatInterval,
+		DeferWindow:             p.DeferWindow,
+		Counted:                 cfg.Counted,
 	}
 }
 
+// waggleWriter is the writer's settings as the gossipsub path's router sets them: the cancel (on in
+// the p2p service's setting), the rarest first, and the projection by the payload type's fan-in,
+// each group's need its threshold.
+func waggleWriter(typ *waggleType, counted func(seacast.Counter)) seacast.WriterConfig {
+	wc := seacast.WriterConfig{Cancel: true, Rarest: true, Counted: counted}
+	if fan := typ.t.Params().ProjectFanIn; fan > 0 {
+		wc.Project, wc.FanIn = true, fan
+		wc.Need = func(g seacast.GroupID) int {
+			if g.Type() != seacast.TypePayload {
+				return 0
+			}
+			return typ.Threshold(g)
+		}
+	}
+	return wc
+}
+
+// WaggleRoomBytes is the Waggle node's room for an uplink of mbps: the gossipsub path's window
+// (Window) in bytes of CHUNK_BYTES.
+func WaggleRoomBytes(mbps int) int { return Window(mbps) * chunkBytes }
+
+// askWindow is IWANT_WINDOW stretched by the node's uplink, as WithAskUplink stretches the gossipsub
+// path's: by askUplinkMbps / uplinkMbps where that is above one.
+func askWindow(uplinkMbps int) time.Duration {
+	if uplinkMbps > 0 && uplinkMbps < askUplinkMbps {
+		return time.Duration(float64(iwantWindow) * float64(askUplinkMbps) / float64(uplinkMbps))
+	}
+	return iwantWindow
+}
+
 const (
-	// waggleHaveTTL is a peer's holding's lifetime in heartbeats: gossipsub's IDONTWANT lifetime by
-	// default, which the gossipsub path's holdings take.
-	waggleHaveTTL = 3
-	// waggleRetrySlack is RETRY_SLACK, as the gossipsub path has it.
-	waggleRetrySlack = 5 * time.Millisecond
+	// waggleRetrySlack, waggleOfferGroupsPerPeer and waggleOfferTTL are RETRY_SLACK, the groups whose
+	// offers are kept per peer, and an offer's lifetime, as the gossipsub path has them.
+	waggleRetrySlack         = 5 * time.Millisecond
+	waggleOfferGroupsPerPeer = 64
+	waggleOfferTTL           = 30 * time.Second
+)
+
+// waggleBeat is the node's heartbeat in the router's order: the limits, the ageing and the sweep,
+// then the relations' upkeep where the router keeps its mesh, then the gossip (§4.8: the relations
+// after the limits and before the gossip). wagglePace is the paced gossip's tick, every heartbeat
+// over paceTicks as on the router.
+var (
+	waggleBeat = []seacast.HeartbeatPhase{seacast.BeatLimits, seacast.BeatAge, seacast.BeatSweep, seacast.BeatRelations, seacast.BeatGossip}
+	wagglePace = []seacast.HeartbeatPhase{seacast.BeatPace}
 )
 
 // WaggleNode is the payload's SEACAST node on Waggle at one fork digest.
 type WaggleNode struct {
-	b *waggle.Binding
+	b         *waggle.Binding
+	heartbeat time.Duration
 }
 
 // NewWaggleNode makes the node on w, the Waggle on h, over the payload type t. It runs once Run is
 // called.
 func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) (*WaggleNode, error) {
-	if t == nil || cfg.Verify == nil || cfg.TopicName == "" {
-		return nil, errors.New("segmentgossip: a Waggle node needs the payload type, its topic and level 1")
+	if t == nil || cfg.Verify == nil || cfg.TopicName == "" || cfg.Gossip.HeartbeatInterval/paceTicks <= 0 {
+		return nil, errors.New("segmentgossip: a Waggle node needs the payload type, its topic, level 1 and a heartbeat")
 	}
 	typ := &waggleType{t: t, verify: cfg.Verify}
 	name := cfg.TopicName
@@ -131,7 +202,12 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 		Driver: driver.Config{
 			Node:     WaggleNodeConfig(t.Params(), cfg),
 			Registry: waggleRegistry{typ},
+			Writer:   waggleWriter(typ, cfg.Counted),
 			Events:   cfg.Events,
+			// The writers' room is the gossipsub path's window, in bytes: what the uplink sends in
+			// RTT_REF + TARGET (Window), with its timeout.
+			RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),
+			RoomTimeout: windowTimeout,
 		},
 		Types:     []seacast.TypeID{seacast.TypePayload},
 		TopicName: func(seacast.TypeID) string { return name },
@@ -140,17 +216,58 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	return &WaggleNode{b: b}, nil
+	return &WaggleNode{b: b, heartbeat: cfg.Gossip.HeartbeatInterval}, nil
 }
 
-// Run makes the node's topic, subscribes to it and runs the node until ctx ends.
-func (n *WaggleNode) Run(ctx context.Context) error { return n.b.Run(ctx) }
+// Run makes the node's topic, subscribes to it and runs the node and its heartbeat until ctx ends.
+func (n *WaggleNode) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	beating := make(chan struct{})
+	go func() {
+		defer close(beating)
+		n.beat(ctx)
+	}()
+	err := n.b.Run(ctx)
+	cancel()
+	<-beating
+	return err
+}
+
+// beat runs the node's heartbeat every heartbeat, and the paced gossip's tick every heartbeat over
+// paceTicks, until ctx ends or the node stops.
+func (n *WaggleNode) beat(ctx context.Context) {
+	hb := time.NewTicker(n.heartbeat)
+	defer hb.Stop()
+	pace := time.NewTicker(n.heartbeat / paceTicks)
+	defer pace.Stop()
+	for {
+		phases := waggleBeat
+		select {
+		case <-ctx.Done():
+			return
+		case <-hb.C:
+		case <-pace.C:
+			phases = wagglePace
+		}
+		err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+			for _, phase := range phases {
+				node.Heartbeat(now, phase)
+			}
+		})
+		if err != nil {
+			return
+		}
+	}
+}
 
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
-// Publish hands the node a group's segments, all of them, as the source's chunks.
-func (n *WaggleNode) Publish(segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
+// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
+// ended by the time the node's goroutine takes them: a group its caller gave up on is not published
+// later.
+func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {
 		c, err := ChunkOfSegment(seg)
@@ -159,7 +276,17 @@ func (n *WaggleNode) Publish(segs []*ethpb.ExecutionPayloadSegment) (seacast.Pub
 		}
 		shards = append(shards, c)
 	}
-	return n.b.Driver().Publish(seacast.PublishInput{Shards: shards})
+	var res seacast.PublishResult
+	var late error
+	err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+		if late = ctx.Err(); late == nil {
+			res = node.Publish(now, seacast.PublishInput{Shards: shards})
+		}
+	})
+	if err == nil {
+		err = late
+	}
+	return res, err
 }
 
 // AdvanceSlot gives the node the beacon slot, which moves its live window.

@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
+	"github.com/OffchainLabs/prysm/v7/config/features"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
 	"github.com/OffchainLabs/prysm/v7/encoding/bytesutil"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
@@ -36,21 +37,45 @@ var (
 		Name: "p2p_seacast_waggle_faults_total",
 		Help: "Faults the payload's SEACAST node on Waggle found against its peers, by kind.",
 	}, []string{"fault"})
+	segmentWaggleEvents = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "p2p_seacast_waggle_events_total",
+		Help: "The rules the payload's SEACAST node on Waggle applied, by the node's counter name.",
+	}, []string{"counter"})
 )
 
-// segmentWaggle is the host's Waggle and the payload's nodes on it, by fork digest.
+// waggleCounted counts a node's rules under segmentWaggleEvents. It runs on the node's goroutine
+// alone, which resolves each counter's series once.
+func waggleCounted() func(seacast.Counter) {
+	var series [seacast.Counters]prometheus.Counter
+	return func(c seacast.Counter) {
+		if int(c) >= len(series) {
+			return
+		}
+		if series[c] == nil {
+			series[c] = segmentWaggleEvents.WithLabelValues(seacast.CounterName(c))
+		}
+		series[c].Inc()
+	}
+}
+
+// segmentWaggle is the host's Waggle and the payload's nodes on it, by fork digest. A node stays in
+// nodes until it has stopped, so that its digest's topic is gone before another node can take it.
+// A node being stopped is marked stopping: lookups pass it over, and a join at its digest waits for
+// it. Nothing waits for a node while it holds mu.
 type segmentWaggle struct {
 	w    *gw.Waggle
 	stop func() // ConfigureHost's
 
-	mu    sync.Mutex
-	nodes map[[4]byte]*segmentWaggleNode
+	mu     sync.Mutex
+	nodes  map[[4]byte]*segmentWaggleNode
+	closed bool
 }
 
 type segmentWaggleNode struct {
-	n      *segmentgossip.WaggleNode
-	cancel context.CancelFunc
-	done   chan struct{}
+	n        *segmentgossip.WaggleNode
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopping bool // under mu
 }
 
 // newSegmentWaggle sets go-waggle up on h. It sends a topic on the streams it opens and reads those
@@ -64,16 +89,23 @@ func newSegmentWaggle(h host.Host) (*segmentWaggle, error) {
 	return &segmentWaggle{w: w, stop: stop, nodes: map[[4]byte]*segmentWaggleNode{}}, nil
 }
 
-// close stops every node, then Waggle on the host.
+// close stops every node and takes no more, then stops Waggle on the host.
 func (sw *segmentWaggle) close() {
 	sw.mu.Lock()
-	nodes := sw.nodes
-	sw.nodes = map[[4]byte]*segmentWaggleNode{}
+	sw.closed = true
+	nodes := make([]*segmentWaggleNode, 0, len(sw.nodes))
+	for _, n := range sw.nodes {
+		n.stopping = true
+		n.cancel()
+		nodes = append(nodes, n)
+	}
 	sw.mu.Unlock()
 	for _, n := range nodes {
-		n.cancel()
 		<-n.done
 	}
+	sw.mu.Lock()
+	clear(sw.nodes)
+	sw.mu.Unlock()
 	sw.stop()
 	sw.w.Close()
 }
@@ -82,7 +114,7 @@ func (sw *segmentWaggle) close() {
 func (sw *segmentWaggle) node(digest [4]byte) *segmentgossip.WaggleNode {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	if n := sw.nodes[digest]; n != nil {
+	if n := sw.nodes[digest]; n != nil && !n.stopping {
 		return n.n
 	}
 	return nil
@@ -94,7 +126,9 @@ func (sw *segmentWaggle) running() []*segmentgossip.WaggleNode {
 	defer sw.mu.Unlock()
 	out := make([]*segmentgossip.WaggleNode, 0, len(sw.nodes))
 	for _, n := range sw.nodes {
-		out = append(out, n.n)
+		if !n.stopping {
+			out = append(out, n.n)
+		}
 	}
 	return out
 }
@@ -107,28 +141,46 @@ func segmentWaggleTopic(digest [4]byte) string {
 
 // JoinSegmentWaggle runs the payload's node on Waggle at digest until LeaveSegmentWaggle or the
 // service stops. A node that runs already at digest stays as it is. accept is the node's level 1,
-// the payload's accept path with its verdict as gossipsub's validation result: the node runs it on
-// its goroutine, on each segment it receives, so it must neither publish segments nor wait for the
-// node.
-func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error {
+// the payload's accept path with its verdict as gossipsub's validation result, and a context that
+// ends when the node stops: the node runs it on its goroutine, on each segment it receives, so it
+// must neither publish segments nor wait for the node.
+func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error {
 	sw := s.segmentWaggle
 	if sw == nil || s.segmentPayloadType == nil {
 		return errSegmentWaggleOff
 	}
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	if sw.nodes[digest] != nil {
-		return nil
+	for {
+		if sw.closed {
+			return errSegmentWaggleOff
+		}
+		run := sw.nodes[digest]
+		if run == nil {
+			break
+		}
+		if !run.stopping {
+			return nil
+		}
+		// The digest's node is stopping, and its topic goes when it has stopped.
+		sw.mu.Unlock()
+		<-run.done
+		sw.mu.Lock()
+		if sw.nodes[digest] == run {
+			delete(sw.nodes, digest)
+		}
 	}
+	ctx, cancel := context.WithCancel(s.ctx)
 	topic := segmentWaggleTopic(digest)
 	n, err := segmentgossip.NewWaggleNode(s.host, sw.w, s.segmentPayloadType, segmentgossip.WaggleConfig{
-		Digest:    digest,
-		TopicName: topic,
-		Mesh:      segmentgossip.Mesh{D: gossipSubD, Dlo: gossipSubDlo, Dhi: gossipSubDhi},
-		Heartbeat: gossipSubHeartbeatInterval,
-		Limits:    pubsub.DefaultSeacastLimits,
+		Digest:     digest,
+		TopicName:  topic,
+		Gossip:     pubsubGossipParam(),
+		Limits:     pubsub.DefaultSeacastLimits,
+		UplinkMbps: features.Get().SeacastUplinkMbps,
+		Counted:    waggleCounted(),
 		Verify: func(seg *ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
-			switch accept(seg) {
+			switch accept(ctx, seg) {
 			case pubsub.ValidationAccept:
 				return segmentgossip.ChunkAccept
 			case pubsub.ValidationReject:
@@ -148,16 +200,26 @@ func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(*ethpb.Execution
 		},
 	})
 	if err != nil {
+		cancel()
 		return errors.Wrap(err, "could not make the payload's node on Waggle")
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
 	run := &segmentWaggleNode{n: n, cancel: cancel, done: make(chan struct{})}
 	sw.nodes[digest] = run
 	go func() {
-		defer close(run.done)
-		if err := n.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			log.WithError(err).WithField("digest", fmt.Sprintf("%#x", digest)).Error("The payload's node on Waggle stopped")
+		err := n.Run(ctx)
+		close(run.done)
+		if err == nil || ctx.Err() != nil {
+			return
 		}
+		// The node stopped by itself (its topic could not be made, say): it leaves nodes, so that a
+		// later join can run another.
+		log.WithError(err).WithField("digest", fmt.Sprintf("%#x", digest)).Error("The payload's node on Waggle stopped")
+		cancel()
+		sw.mu.Lock()
+		if sw.nodes[digest] == run {
+			delete(sw.nodes, digest)
+		}
+		sw.mu.Unlock()
 	}()
 	// The node's live window starts from the clock's slot; the slot ticker moves it from then on.
 	go func() {
@@ -172,7 +234,8 @@ func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(*ethpb.Execution
 	return nil
 }
 
-// LeaveSegmentWaggle stops the payload's node on Waggle at digest, if one runs.
+// LeaveSegmentWaggle stops the payload's node on Waggle at digest, if one runs, and returns once it
+// has stopped. From the start of the stop, publishing passes the node over.
 func (s *Service) LeaveSegmentWaggle(digest [4]byte) {
 	sw := s.segmentWaggle
 	if sw == nil {
@@ -180,23 +243,29 @@ func (s *Service) LeaveSegmentWaggle(digest [4]byte) {
 	}
 	sw.mu.Lock()
 	run := sw.nodes[digest]
-	delete(sw.nodes, digest)
-	sw.mu.Unlock()
 	if run != nil {
+		run.stopping = true
 		run.cancel()
-		<-run.done
 	}
+	sw.mu.Unlock()
+	if run == nil {
+		return
+	}
+	<-run.done
+	sw.mu.Lock()
+	if sw.nodes[digest] == run {
+		delete(sw.nodes, digest)
+	}
+	sw.mu.Unlock()
 }
 
 // broadcastSegmentsWaggle is BroadcastSegments on Waggle: the node at digest publishes the group,
-// after the payload's path has noted it under place. It returns ErrSegmentsNoPeers when the node has
-// no link up, and ErrSegmentsNotEnqueued when the node pushed the group to no peer.
-func (s *Service) broadcastSegmentsWaggle(digest [4]byte, place string, segs []*segments.SegmentMessage) error {
+// after the payload's path has noted it under place. It returns ErrSegmentsNoPeers when no node runs
+// at digest or the node has no link up, and ErrSegmentsNotEnqueued when the node pushed the group to
+// no peer or did not take it before ctx ended (then it does not publish it later).
+func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, place string, segs []*segments.SegmentMessage) error {
 	n := s.segmentWaggle.node(digest)
-	if n == nil {
-		return errors.Wrapf(errSegmentWaggleOff, "no node at digest %#x", digest)
-	}
-	if len(n.Peers()) == 0 {
+	if n == nil || len(n.Peers()) == 0 {
 		return ErrSegmentsNoPeers
 	}
 	pbs := make([]*ethpb.ExecutionPayloadSegment, 0, len(segs))
@@ -210,12 +279,27 @@ func (s *Service) broadcastSegmentsWaggle(digest [4]byte, place string, segs []*
 	d := segs[0].Descriptor
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
 	s.SegmentGroupSeen(bytesutil.ToBytes32(segs[0].Group), place, count, threshold)
-	res, err := n.Publish(pbs)
-	if err != nil {
-		return errors.Wrap(err, "could not publish payload segments on Waggle")
+	// The node takes the group on its goroutine, which may be busy with a received segment's accept
+	// path: the caller's deadline, which its fallback to the whole envelope waits on, is kept.
+	type published struct {
+		res seacast.PublishResult
+		err error
 	}
-	if res.Refused || res.PeersAdmitted == 0 {
-		return ErrSegmentsNotEnqueued
+	out := make(chan published, 1)
+	go func() {
+		res, err := n.Publish(ctx, pbs)
+		out <- published{res, err}
+	}()
+	select {
+	case p := <-out:
+		if p.err != nil {
+			return errors.Wrap(p.err, "could not publish payload segments on Waggle")
+		}
+		if p.res.Refused || p.res.PeersAdmitted == 0 {
+			return ErrSegmentsNotEnqueued
+		}
+		return nil
+	case <-ctx.Done():
+		return errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
 	}
-	return nil
 }
