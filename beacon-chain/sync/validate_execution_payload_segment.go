@@ -170,8 +170,8 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 			log.WithError(err).WithField("verdict", v.gossip()).Debug("Payload segment from Waggle not accepted")
 		}
 		res = v.gossip()
-		// As the wrapper: a peer is not held to a verdict reached as the validation timed out, or as
-		// sync stopped (AfterFunc cancels ctx asynchronously, so sync's own context is read too).
+		// A peer is not held to a rejection reached as the validation timed out, as in the wrapper, or
+		// as sync stopped (AfterFunc cancels ctx asynchronously, so sync's own context is read too).
 		if res == pubsub.ValidationReject && (ctx.Err() != nil || s.ctx.Err() != nil) {
 			res = pubsub.ValidationIgnore
 		}

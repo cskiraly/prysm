@@ -283,10 +283,11 @@ func waggleEvents(t *testing.T, counter string) float64 {
 
 // TestBroadcastSegmentsWaggleKeepsTheDeadline: while the source's node is busy with a received
 // segment's accept hook, BroadcastSegments returns ErrSegmentsNotEnqueued at its caller's deadline,
-// so that the caller's fallback to the whole envelope is not held up. Once the node is free, it does
-// not publish the group its caller gave up on: in the second after, no segment of it reaches the
-// other service, and the node's Publish with an ended context publishes nothing. A caller whose
-// context has ended already gets ErrSegmentsNotEnqueued too.
+// so that the caller's fallback to the whole envelope is not held up. While that publish still waits
+// for the node, another is refused at once. Once the node is free, it does not publish the group its
+// caller gave up on: in the second after, no segment of it reaches the other service, and the node's
+// Publish with an ended context publishes nothing. A caller whose context has ended already gets
+// ErrSegmentsNotEnqueued before its batch is converted.
 func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	svcs, digest := waggleServices(t, 2)
 	src, other := svcs[0], svcs[1]
@@ -316,12 +317,17 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	t.Logf("BroadcastSegments returned %v after %v, the node busy", err, took)
 	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
 	require.Equal(t, true, took < deadline+500*time.Millisecond, "returned %v after the deadline", took-deadline)
+	next := waggleTestGroup(t, 8, 4, 0xee)
+	err = src.s.BroadcastSegments(t.Context(), next)
+	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
+	require.ErrorContains(t, "an earlier group still waits", err, "a publish while another waits")
 	release()
 	time.Sleep(time.Second)
 	other.mu.Lock()
-	got := other.groups[string(late[0].Group)]
+	got, gotNext := other.groups[string(late[0].Group)], other.groups[string(next[0].Group)]
 	other.mu.Unlock()
 	require.Equal(t, 0, got, "the group given up on was published later")
+	require.Equal(t, 0, gotNext, "the refused group was published")
 
 	ended, end := context.WithCancel(t.Context())
 	end()
@@ -333,7 +339,8 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	res, err := src.s.segmentWaggle.node(digest).Publish(ended, pbs)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 0, res.PeersAdmitted, "a publish with an ended context")
-	require.ErrorIs(t, src.s.BroadcastSegments(ended, late), ErrSegmentsNotEnqueued)
+	// A segment without a descriptor fails conversion, so only the check before it gives this error.
+	require.ErrorIs(t, src.s.BroadcastSegments(ended, []*segments.SegmentMessage{{}}), ErrSegmentsNotEnqueued)
 }
 
 // TestSegmentWaggleLeaveWhileBusy: while the node at a digest is busy with a received segment's accept

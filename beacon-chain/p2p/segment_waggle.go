@@ -261,7 +261,8 @@ func (s *Service) LeaveSegmentWaggle(digest [4]byte) {
 // broadcastSegmentsWaggle is BroadcastSegments on Waggle: the node at digest publishes the group,
 // after the payload's path has noted it under place. It returns ErrSegmentsNoPeers when no node runs
 // at digest or the node has no link up, and ErrSegmentsNotEnqueued when the node pushed the group to
-// no peer or did not take it before ctx ended (then it does not publish it later).
+// no peer, did not take it before ctx ended (then it does not publish it later), or still waits to
+// take an earlier one.
 func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, place string, segs []*segments.SegmentMessage) error {
 	n := s.segmentWaggle.node(digest)
 	if n == nil || len(n.Peers()) == 0 {
@@ -282,7 +283,9 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
 	s.SegmentGroupSeen(bytesutil.ToBytes32(segs[0].Group), place, count, threshold)
 	// The node takes the group on its goroutine, which may be busy with a received segment's accept
-	// path: the caller's deadline, which its fallback to the whole envelope waits on, is kept.
+	// path: the caller's deadline, which its fallback to the whole envelope waits on, is kept. The
+	// goroutine left behind at the deadline ends when the node is free, and until then the node
+	// refuses another publish at once.
 	type published struct {
 		res seacast.PublishResult
 		err error
@@ -294,11 +297,13 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	}()
 	select {
 	case p := <-out:
-		if p.err != nil && ctx.Err() != nil {
-			// The node passed the group over as its caller had given it up.
+		switch {
+		case p.err == nil:
+		case errors.Is(p.err, segmentgossip.ErrPublishWaiting):
+			return errors.Wrap(ErrSegmentsNotEnqueued, "an earlier group still waits for the node on Waggle")
+		case ctx.Err() != nil && errors.Is(p.err, ctx.Err()):
 			return errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
-		}
-		if p.err != nil {
+		default:
 			return errors.Wrap(p.err, "could not publish payload segments on Waggle")
 		}
 		if p.res.Refused || p.res.PeersAdmitted == 0 {

@@ -45,12 +45,9 @@ func TestChunkOfSegment(t *testing.T) {
 	require.NotNil(t, err)
 }
 
-// TestWaggleNodeConfig checks the Waggle node's configuration: the host's heartbeat with the gossipsub
-// path's settings, each as the router sets its node from gossipsub's parameters (here not their
-// defaults) and RouterOptions: the lifetimes, the offer, IHAVE and answer budgets, the paced gossip
-// and the switches that apply to a node with its own relations, but none of a host's mesh or of a
-// decode. It checks the heartbeat's phase list against the router's order, the ask window's stretch
-// below 50 Mbps, the room's size in bytes, and the writer's cancel, rarest first and projection.
+// TestWaggleNodeConfig checks the Waggle node's settings against the router's, from gossipsub's
+// parameters (here not their defaults), the heartbeat's and the pace's phase lists, the ask window
+// below 50 Mbps, the room in bytes, and the writer's switches.
 func TestWaggleNodeConfig(t *testing.T) {
 	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{UplinkMbps: 50})
 	g := pubsub.DefaultGossipSubParams()

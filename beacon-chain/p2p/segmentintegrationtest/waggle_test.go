@@ -170,10 +170,8 @@ func waggleGossip() pubsub.GossipSubParams {
 	return g
 }
 
-// awaitUpkeep is a setup delay of two heartbeats, in which the relations' upkeep runs on the links
-// up, so that the source pushes to its relations and they forward. Without relations the source
-// pushes to its links and no node forwards. The core counts none of a node's own relations, so this
-// is a delay, not a wait for them.
+// awaitUpkeep gives the relations' upkeep two heartbeats before a publish. It is a delay: no
+// relation is checked.
 func awaitUpkeep() { time.Sleep(2 * pathHeartbeat) }
 
 // awaitLinks waits until each of nodes has want links up, and fails after a deadline.

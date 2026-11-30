@@ -3,6 +3,7 @@ package sync
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,16 +22,15 @@ import (
 // the accept path at the current fork digest, as the Waggle node's level 1. Through it, a coded group's
 // K chunks are each accepted, without a sender, and the K-th imports the envelope; the path notes the
 // group under the segment topic's gossip name. A chunk whose group key is not its descriptor's is
-// rejected, and ignored where the validation's context or sync's has ended, as gossipsub's wrapper
-// does. As on gossipsub, a chunk is ignored before chain start, and at a digest other than the
-// current one, without reaching the path.
+// rejected, and ignored where the validation's context has ended, as gossipsub's wrapper does, or
+// sync has stopped. As on gossipsub, a chunk is ignored before chain start, and at a digest other
+// than the current one, without reaching the path.
 func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
 	n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})
 	s := n.s
 	// Sync's context, set before anything reads it, so that the test can stop sync at its end.
-	syncCtx, stopSync := context.WithCancel(s.ctx)
-	defer stopSync()
+	syncCtx := &stoppingCtx{Context: s.ctx}
 	s.ctx = syncCtx
 	p, ok := s.cfg.p2p.(*p2ptest.TestP2P)
 	require.Equal(t, true, ok)
@@ -97,6 +97,20 @@ func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	}
 
 	// Sync stopped: a rejection reached then is not held against the peer either.
-	stopSync()
+	syncCtx.stopped.Store(true)
 	require.Equal(t, pubsub.ValidationIgnore, accept(bad), "a rejection as sync stopped")
+}
+
+// stoppingCtx is a context whose stop shows in Err while Done stays open, so that no AfterFunc
+// callback runs on it: the moment after a context is cancelled and before its callbacks have run.
+type stoppingCtx struct {
+	context.Context
+	stopped atomic.Bool
+}
+
+func (c *stoppingCtx) Err() error {
+	if c.stopped.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
 }

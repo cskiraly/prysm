@@ -184,10 +184,14 @@ var (
 	wagglePace = []seacast.HeartbeatPhase{seacast.BeatPace}
 )
 
+// ErrPublishWaiting is Publish's error while another publish waits for the node's goroutine.
+var ErrPublishWaiting = errors.New("segmentgossip: another publish waits for the Waggle node")
+
 // WaggleNode is the payload's SEACAST node on Waggle at one fork digest.
 type WaggleNode struct {
 	b         *waggle.Binding
 	heartbeat time.Duration
+	waiting   chan struct{} // holds the one publish that may wait for the node's goroutine
 }
 
 // NewWaggleNode makes the node on w, the Waggle on h, over the payload type t. It runs once Run is
@@ -216,7 +220,7 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	return &WaggleNode{b: b, heartbeat: cfg.Gossip.HeartbeatInterval}, nil
+	return &WaggleNode{b: b, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: make(chan struct{}, 1)}, nil
 }
 
 // Run makes the node's topic, subscribes to it and runs the node and its heartbeat until ctx ends.
@@ -266,8 +270,14 @@ func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
 // Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
 // ended by the time the node's goroutine takes them: a group its caller gave up on is not published
-// later.
+// later. One publish at a time waits for that goroutine; another returns ErrPublishWaiting at once.
 func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
+	select {
+	case n.waiting <- struct{}{}:
+		defer func() { <-n.waiting }()
+	default:
+		return seacast.PublishResult{}, ErrPublishWaiting
+	}
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {
 		c, err := ChunkOfSegment(seg)
