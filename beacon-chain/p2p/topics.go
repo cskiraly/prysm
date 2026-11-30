@@ -190,8 +190,9 @@ func (s *Service) allTopics() []topic {
 		newTopic(gloas, future, empty, GossipExecutionPayloadBidMessage),
 		newTopic(gloas, future, empty, GossipSignedProposerPreferencesMessage),
 	}
-	if features.Get().EnableSegmentedPayloadGossip {
+	if features.Get().EnableSegmentedPayloadGossip && !features.Get().SeacastWaggle {
 		// Only a node on the segment path may join the segment topic; others refuse its subscriptions.
+		// With the segments on Waggle, no node joins it on gossipsub.
 		templates = append(templates, newTopic(gloas, future, empty, GossipExecutionPayloadSegmentMessage))
 	}
 	if features.Get().EnableSegmentedAggregateGossip {

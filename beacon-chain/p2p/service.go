@@ -83,6 +83,7 @@ type Service struct {
 	segmentPayloadType       *segmentgossip.PayloadType   // the payload on SEACAST's path; nil with the segment flag off
 	segmentAggregateType     *segmentgossip.AggregateType // the PQ aggregates on SEACAST's path; nil with their flag off
 	seacastMetrics           *segmentgossip.PathMetrics   // what the path's options count
+	segmentWaggle            *segmentWaggle               // the payload's segments on Waggle; nil without --seacast-waggle
 	joinedTopics             map[string]*pubsub.Topic
 	joinedTopicsLock         sync.RWMutex
 	subnetsLock              map[uint64]*sync.RWMutex
@@ -203,6 +204,13 @@ func NewService(ctx context.Context, cfg *Config) (*Service, error) {
 	}
 
 	s.pubsub = gs
+	if features.Get().SeacastWaggle {
+		sw, err := newSegmentWaggle(s.host)
+		if err != nil {
+			return nil, err
+		}
+		s.segmentWaggle = sw
+	}
 	// The router is built: its written bytes are the ones exported, until Stop.
 	uploadBytesCollector.set(gs)
 	if s.seacastMetrics != nil {
@@ -349,6 +357,9 @@ func (s *Service) Stop() error {
 	if s.pubsub != nil {
 		// Only this service's router: a later service may have taken the collector over.
 		uploadBytesCollector.clear(s.pubsub)
+	}
+	if s.segmentWaggle != nil {
+		s.segmentWaggle.close()
 	}
 
 	return nil

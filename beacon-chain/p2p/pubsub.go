@@ -191,7 +191,12 @@ func (s *Service) pubsubOptions() ([]pubsub.Option, error) {
 	if s.partialColumnBroadcaster != nil {
 		psOpts = s.partialColumnBroadcaster.AppendPubSubOpts(psOpts)
 	}
-	if features.Get().EnableSegmentedPayloadGossip {
+	if features.Get().SeacastWaggle {
+		// The payload's segments go over Waggle (segment_waggle.go): the router carries none.
+		if err := s.seacastWaggleType(); err != nil {
+			return nil, err
+		}
+	} else if features.Get().EnableSegmentedPayloadGossip {
 		seacastOpts, err := s.seacastOptions(filt)
 		if err != nil {
 			return nil, err
@@ -223,6 +228,21 @@ func (s *Service) seacastOptions(filt pubsub.SubscriptionFilter) ([]pubsub.Optio
 	s.segmentAggregateType = agg
 	s.seacastMetrics = &segmentgossip.PathMetrics{Payload: typ.Counts()} // exported once the router is built (NewService)
 	return segmentgossip.RouterOptions(setting, typ, gossipSubHeartbeatInterval, s.seacastMetrics), nil
+}
+
+// seacastWaggleType makes the payload type the segments' node on Waggle reads, with no topic on the
+// router. The node's push budget needs the uplink, as the router's path does.
+func (s *Service) seacastWaggleType() error {
+	uplink := features.Get().SeacastUplinkMbps
+	if err := segmentgossip.CheckWaggleUplink(uplink); err != nil {
+		return err
+	}
+	s.segmentPayloadType = segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
+		CurrentTopic: s.currentSegmentTopic,
+		CurrentSlot:  s.seacastCurrentSlot,
+		UplinkMbps:   uplink,
+	})
+	return nil
 }
 
 // seacastSetting is the node's setting for the segment path, and the payload type it runs: the
@@ -322,7 +342,7 @@ func pubsubGossipParam() pubsub.GossipSubParams {
 	gParams.HeartbeatInterval = gossipSubHeartbeatInterval
 	gParams.HistoryLength = gossipSubMcacheLen
 	gParams.HistoryGossip = gossipSubMcacheGossip
-	if features.Get().EnableSegmentedPayloadGossip {
+	if features.Get().EnableSegmentedPayloadGossip && !features.Get().SeacastWaggle {
 		gParams.MaxIHaveMessages = segmentgossip.MaxIHaveMessages
 	}
 	return gParams

@@ -147,6 +147,9 @@ func (s *Service) BroadcastSegments(ctx context.Context, segs []*segments.Segmen
 	// would be refused by the filter before a single segment left this node.
 	fullTopic := topic + s.Encoding().ProtocolSuffix()
 	span.SetAttributes(trace.StringAttribute("topic", fullTopic))
+	if s.segmentWaggle != nil {
+		return s.broadcastSegmentsWaggle(forkDigest, fullTopic, segs)
+	}
 
 	topicHandle, err := s.JoinTopic(fullTopic)
 	if err != nil {

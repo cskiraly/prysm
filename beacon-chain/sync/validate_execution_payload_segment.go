@@ -134,9 +134,35 @@ func (s *Service) validateExecutionPayloadSegment(ctx context.Context, pid peer.
 	return v.gossip(), err
 }
 
+// joinSegmentWaggle has the p2p service carry the payload's segments at nse's fork digest over Waggle
+// (--seacast-waggle), with the accept path as its node's level 1: the Waggle binding's side of the
+// accept path, as validateExecutionPayloadSegment is gossipsub's. The node's level 1 is not told the
+// sender, so the per-peer budget on opening groups does not apply there. The place the path notes a
+// group under is the segment topic's gossip name at the digest.
+func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
+	place := s.addDigestToTopic(p2p.ExecutionPayloadSegmentTopicFormat, nse.ForkDigest) + s.cfg.p2p.Encoding().ProtocolSuffix()
+	if s.subscriptionRequestExpired(nse) {
+		log.WithFields(s.subscribeLogFields(place, nse)).Debug("Not carrying payload segments over Waggle as we are already past the next fork epoch")
+		return
+	}
+	digest := nse.ForkDigest
+	accept := func(chunk *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+		ctx, cancel := context.WithTimeout(s.ctx, pubsubMessageTimeout)
+		defer cancel()
+		v, err := s.acceptSegment(ctx, segmentArrival{place: place, digest: digest, chunk: chunk})
+		if err != nil {
+			log.WithError(err).WithField("verdict", v.gossip()).Debug("Payload segment from Waggle not accepted")
+		}
+		return v.gossip()
+	}
+	if err := s.cfg.p2p.JoinSegmentWaggle(digest, accept); err != nil {
+		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Error("Could not carry payload segments over Waggle")
+	}
+}
+
 // segmentArrival is a payload chunk as a binding hands it to the accept path.
 type segmentArrival struct {
-	// from is the peer that sent the chunk.
+	// from is the peer that sent the chunk, empty where the binding does not tell it (Waggle's).
 	from peer.ID
 	// place is where the chunk travelled, in its binding's terms, handed back to the binding's path as is
 	// (SegmentGroupSeen). On gossipsub it is the segment topic, which keys the message ids of the
@@ -403,7 +429,8 @@ func segmentAddResult(err error) (segmentVerdict, error) {
 
 // spendSegmentAuthBudget reports whether pid may spend one authentication attempt.
 func (s *Service) spendSegmentAuthBudget(pid peer.ID) bool {
-	if s.segmentAuthLimiter == nil {
+	if s.segmentAuthLimiter == nil || pid == "" {
+		// No budget, or no sender to charge it to.
 		return true
 	}
 	// One step: Add reports how much fitted under the cap, so a full bucket admits nothing

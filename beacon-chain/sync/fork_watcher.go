@@ -147,6 +147,8 @@ func (s *Service) ensureDeregistrationForEpoch(currentEpoch primitives.Epoch) er
 		}
 		s.unSubscribeFromTopic(t)
 	}
+	// The payload's segments at the previous digest, where they went over Waggle.
+	s.cfg.p2p.LeaveSegmentWaggle(previous.ForkDigest)
 
 	return nil
 }

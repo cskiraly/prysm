@@ -33,6 +33,9 @@ func (s *Service) SegmentGroupSeen(group [32]byte, topic string, count, threshol
 		"n":     count,
 		"topic": topic,
 	}).Info("Payload segment group noted")
+	if s.segmentWaggle != nil {
+		return // the router carries no segments
+	}
 	s.pubsub.SeacastHeaderValidated([]string{string(group[:])})
 }
 
@@ -42,7 +45,8 @@ func (s *Service) SegmentGroupSeen(group [32]byte, topic string, count, threshol
 // takes it or the live window passes the group, so the caller must not write to it. A no-op while
 // segmented payload gossip is off.
 func (s *Service) SegmentGroupCommitted(group [32]byte, committed []byte) {
-	if s.segmentPayloadType == nil {
+	if s.segmentPayloadType == nil || s.segmentWaggle != nil {
+		// No router decode to take them: the node on Waggle decodes nothing.
 		return
 	}
 	s.segmentPayloadType.NoteCommitted(string(group[:]), committed)
@@ -81,6 +85,16 @@ func (s *Service) seacastWindow() {
 // still places them, and the type frees them in the advance's router event, after the router's. A
 // group opened between the two stays until the next advance.
 func (s *Service) seacastAdvance(slot uint64) {
+	if sw := s.segmentWaggle; sw != nil {
+		// The payload's nodes on Waggle first, then the type, as the router's advance orders them.
+		for _, n := range sw.running() {
+			if err := n.AdvanceSlot(slot); err != nil {
+				log.WithError(err).Debug("Could not give the payload's node on Waggle its slot")
+			}
+		}
+		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)
+		return
+	}
 	agg := s.segmentAggregateType
 	var ended []string
 	if agg != nil {

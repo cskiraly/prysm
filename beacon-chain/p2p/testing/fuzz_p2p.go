@@ -234,6 +234,14 @@ func (*FakeP2P) CustodyGroupCountFromPeer(peer.ID) uint64 {
 	return 0
 }
 
+// JoinSegmentWaggle -- fuzz target, no-op.
+func (*FakeP2P) JoinSegmentWaggle(_ [4]byte, _ func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error {
+	return nil
+}
+
+// LeaveSegmentWaggle -- fuzz target, no-op.
+func (*FakeP2P) LeaveSegmentWaggle(_ [4]byte) {}
+
 // SegmentGroupSeen -- fuzz target, no-op.
 func (*FakeP2P) SegmentGroupSeen(_ [32]byte, _ string, _, _ int) {}
 

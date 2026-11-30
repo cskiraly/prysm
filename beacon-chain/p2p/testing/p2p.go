@@ -65,6 +65,7 @@ type TestP2P struct {
 	broadcastedSegments   []*segments.SegmentMessage
 	seenGroups            []SeenSegmentGroup
 	committedGroups       []CommittedSegmentGroup
+	waggleAccept          map[[4]byte]func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
 	aggType               *segmentgossip.AggregateType // the aggregates' path, made at its first use
 	aggSlot               uint64
 	seenAggregates        []SeenAggregateGroup
@@ -321,6 +322,31 @@ func (p *TestP2P) SeenSegmentGroups() []SeenSegmentGroup {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.seenGroups
+}
+
+// JoinSegmentWaggle records accept as the Waggle node's level 1 at digest.
+func (p *TestP2P) JoinSegmentWaggle(digest [4]byte, accept func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.waggleAccept == nil {
+		p.waggleAccept = map[[4]byte]func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult{}
+	}
+	p.waggleAccept[digest] = accept
+	return nil
+}
+
+// LeaveSegmentWaggle forgets the level 1 at digest.
+func (p *TestP2P) LeaveSegmentWaggle(digest [4]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.waggleAccept, digest)
+}
+
+// SegmentWaggleAccept is the level 1 JoinSegmentWaggle took at digest, nil if none.
+func (p *TestP2P) SegmentWaggleAccept(digest [4]byte) func(*ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.waggleAccept[digest]
 }
 
 // CommittedSegmentGroup is one call of SegmentGroupCommitted.

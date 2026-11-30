@@ -383,6 +383,10 @@ func (s *Service) registerSubscribers(nse params.NetworkScheduleEntry) bool {
 
 		if s.segmentReassembler != nil {
 			s.spawn(func() {
+				if features.Get().SeacastWaggle {
+					s.joinSegmentWaggle(nse)
+					return
+				}
 				s.subscribe(
 					p2p.ExecutionPayloadSegmentTopicFormat,
 					s.validateExecutionPayloadSegment,
