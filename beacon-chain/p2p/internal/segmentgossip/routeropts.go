@@ -85,9 +85,6 @@ func RouterOptions(s Setting, t pubsub.ObjectType, heartbeat time.Duration, m *P
 	w := float64(Window(s.UplinkMbps))
 	opts := []pubsub.Option{
 		pubsub.WithPhaseForwarding(func(string) bool { return false }, s.Params.RNode),
-		// A relay's sender stays a candidate of the forward and can take a place of the push budget;
-		// seacast-lite.md §5.2's forward leaves it out.
-		pubsub.WithSeacastSenderInForward(),
 		pubsub.WithHaveBitmaps(index),
 		pubsub.WithHaveAnnounceBitmaps(),
 		pubsub.WithHaveDispatch(s.Cancel, false),
