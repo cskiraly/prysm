@@ -111,7 +111,7 @@ require (
 require leanvm.org/go v0.19.0
 
 require (
-	github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130170058-9643d6e7cafb
+	github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130171911-472a21b9257d
 	github.com/sukunrt/go-waggle v0.0.0-20261028121716-7c26a9dc20d1
 )
 

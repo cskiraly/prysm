@@ -90,6 +90,54 @@ func TestAggregateSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	require.Equal(t, true, s.seacastMetrics == nil, "the router runs without SEACAST")
 }
 
+// TestWagglePublishPlacePerType: a node on Waggle that runs both types keeps one publish place per
+// type, so a payload waiting for the node holds no aggregate back; a node that runs the payload alone
+// has no place for an aggregate.
+func TestWagglePublishPlacePerType(t *testing.T) {
+	seacastPQConfig(t)
+	t.Cleanup(features.InitWithReset(&features.Flags{
+		EnableSegmentedPayloadGossip:   true,
+		EnableSegmentedAggregateGossip: true,
+		SeacastWaggle:                  true,
+		SeacastUplinkMbps:              100,
+	}))
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	s := &Service{cfg: &Config{QueueSize: 600}, ctx: ctx, cancel: cancel, host: h, genesisTime: time.Now()}
+	_, err = s.pubsubOptions()
+	require.NoError(t, err)
+	s.segmentWaggle, err = newSegmentWaggle(h)
+	require.NoError(t, err)
+	t.Cleanup(s.segmentWaggle.close)
+	acceptAggregate := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
+		return pubsub.ValidationAccept
+	}
+	both, payloadAlone := [4]byte{1}, [4]byte{2}
+	require.NoError(t, s.JoinSegmentWaggle(both, acceptAll, acceptAggregate))
+	require.NoError(t, s.JoinSegmentWaggle(payloadAlone, acceptAll, nil))
+
+	n := s.segmentWaggle.node(both)
+	releasePayload, ok := n.Reserve(seacast.TypePayload)
+	require.Equal(t, true, ok, "the payload's place")
+	_, ok = n.Reserve(seacast.TypePayload)
+	require.Equal(t, false, ok, "a second payload while the first holds the place")
+	releaseAggregate, ok := n.Reserve(pubsub.SeacastTypeAggregate)
+	require.Equal(t, true, ok, "the aggregate's place while a payload holds the payload's")
+	_, ok = n.Reserve(pubsub.SeacastTypeAggregate)
+	require.Equal(t, false, ok, "a second aggregate while the first holds the place")
+	releasePayload()
+	releasePayload, ok = n.Reserve(seacast.TypePayload)
+	require.Equal(t, true, ok, "the payload's place once released, the aggregate's still held")
+	releasePayload()
+	releaseAggregate()
+
+	_, ok = s.segmentWaggle.node(payloadAlone).Reserve(pubsub.SeacastTypeAggregate)
+	require.Equal(t, false, ok, "an aggregate on a node that runs the payload alone")
+}
+
 // TestWaggleOnTheHostOnlyWithTheFlag: with the payload's segments on, a service without
 // --seacast-waggle serves no /waggle/1.0; with it the host serves it until Stop.
 func TestWaggleOnTheHostOnlyWithTheFlag(t *testing.T) {

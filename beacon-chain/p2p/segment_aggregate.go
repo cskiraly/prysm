@@ -114,7 +114,9 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // as sent, as in Silver. Otherwise the group opens settled and not held, and every chunk goes out with
 // the claim to a peer not yet told of the group: through the router's write hook on gossipsub, through
 // the type's Write on Waggle. ErrSegmentsNoPeers reports a topic (or a Waggle node) without peers,
-// before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took.
+// before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took. On Waggle,
+// ErrSegmentsNotEnqueued also reports a group the node did not take: ctx ended first, or an earlier
+// aggregate still held the node's publish place.
 func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.SignedAggregateAttestationAndProofPQ) (bool, error) {
 	t := s.segmentAggregateType
 	if t == nil || signed == nil || signed.Message == nil || signed.Message.Aggregate == nil {
@@ -161,7 +163,8 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 	} else {
 		sent, err = s.broadcastAggregateSegmentsGossip(ctx, fullTopic, claim, segs, open)
 	}
-	if err != nil {
+	// A topic without peers is no error of the publish: the span doesn't record it.
+	if err != nil && !errors.Is(err, ErrSegmentsNoPeers) {
 		tracing.AnnotateError(span, err)
 	}
 	if !sent || err != nil {
