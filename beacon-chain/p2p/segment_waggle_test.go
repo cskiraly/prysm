@@ -19,6 +19,7 @@ import (
 	"github.com/OffchainLabs/prysm/v7/encoding/bytesutil"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
+	seacast "github.com/cskiraly/seacast-go"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -368,7 +369,7 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 
 	n := src.s.segmentWaggle.node(digest)
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if give, ok := n.Reserve(); ok {
+		if give, ok := n.Reserve(seacast.TypePayload); ok {
 			give()
 			break
 		}

@@ -289,7 +289,7 @@ func (s *Service) LeaveSegmentWaggle(digest [4]byte) {
 // no peer, did not take it before ctx ended (then it does not publish it later), or still waits to
 // take an earlier one.
 func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, place string, segs []*segments.SegmentMessage) error {
-	n, release, err := s.reserveWagglePublish(ctx, digest)
+	n, release, err := s.reserveWagglePublish(ctx, digest, seacast.TypePayload)
 	if err != nil {
 		return err
 	}
@@ -318,8 +318,10 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	return err
 }
 
-// reserveWagglePublish claims the node's place before preparing the batch.
-func (s *Service) reserveWagglePublish(ctx context.Context, digest [4]byte) (*segmentgossip.WaggleNode, func(), error) {
+// reserveWagglePublish takes the place of type t's publish on the node at digest, before the batch is
+// prepared: ErrSegmentsNoPeers when no node runs there or it has no link up, ErrSegmentsNotEnqueued when
+// ctx has ended or an earlier publish of t still waits for the node.
+func (s *Service) reserveWagglePublish(ctx context.Context, digest [4]byte, t seacast.TypeID) (*segmentgossip.WaggleNode, func(), error) {
 	n := s.segmentWaggle.node(digest)
 	if n == nil || len(n.Peers()) == 0 {
 		return nil, nil, ErrSegmentsNoPeers
@@ -327,7 +329,7 @@ func (s *Service) reserveWagglePublish(ctx context.Context, digest [4]byte) (*se
 	if ctx.Err() != nil {
 		return nil, nil, errors.Wrap(ErrSegmentsNotEnqueued, "the caller gave the group up before the node on Waggle took it")
 	}
-	release, ok := n.Reserve()
+	release, ok := n.Reserve(t)
 	if !ok {
 		return nil, nil, errors.Wrap(ErrSegmentsNotEnqueued, "an earlier group still waits for the node on Waggle")
 	}

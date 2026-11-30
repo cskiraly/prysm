@@ -106,6 +106,10 @@ func TestAggregateSegmentsOverWaggle(t *testing.T) {
 	require.ErrorIs(t, err, p2p.ErrSegmentsNoPeers)
 	require.Equal(t, false, sent)
 	require.NoError(t, src.Host().Connect(t.Context(), peer.AddrInfo{ID: dst.PeerID(), Addrs: dst.Host().Addrs()}))
+	// The binding lists a peer a moment before its node takes the link and the peer's JOIN, and a
+	// publish in between reaches no peer; a retry would not send it again, the group being recorded.
+	// The link is up well within a second of the connection.
+	time.Sleep(time.Second)
 	require.Eventually(t, func() bool {
 		sent, err = src.BroadcastAggregateSegments(t.Context(), signed)
 		return !errors.Is(err, p2p.ErrSegmentsNoPeers)

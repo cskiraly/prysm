@@ -196,7 +196,7 @@ type WaggleNode struct {
 	b         *waggle.Binding
 	aggregate bool
 	heartbeat time.Duration
-	waiting   chan struct{} // the one place for a publish that waits for the node's goroutine
+	waiting   map[seacast.TypeID]chan struct{} // each type's one place for a publish that waits for the node's goroutine
 }
 
 // NewWaggleNode registers the payload type and optionally the aggregate type on the host's Waggle.
@@ -236,7 +236,11 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: make(chan struct{}, 1)}, nil
+	waiting := make(map[seacast.TypeID]chan struct{}, len(types))
+	for _, t := range types {
+		waiting[t] = make(chan struct{}, 1)
+	}
+	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: waiting}, nil
 }
 
 // Run subscribes to the node's topics and runs the node and its heartbeat until ctx ends.
@@ -284,12 +288,18 @@ func (n *WaggleNode) beat(ctx context.Context) {
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
-// Reserve takes the node's one place for a publish that waits for its goroutine, and returns the
-// function that gives it back. It returns false while another publish holds the place.
-func (n *WaggleNode) Reserve() (release func(), ok bool) {
+// Reserve takes type t's one place for a publish that waits for the node's goroutine, and returns
+// the function that gives it back. It returns false while another publish of t holds the place, or
+// when the node doesn't run t. Each type has its own place, so that a payload's publish and an
+// aggregate's don't turn each other away.
+func (n *WaggleNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
+	waiting := n.waiting[t]
+	if waiting == nil {
+		return nil, false
+	}
 	select {
-	case n.waiting <- struct{}{}:
-		return func() { <-n.waiting }, true
+	case waiting <- struct{}{}:
+		return func() { <-waiting }, true
 	default:
 		return nil, false
 	}

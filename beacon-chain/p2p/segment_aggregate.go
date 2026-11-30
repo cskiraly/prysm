@@ -111,7 +111,10 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // has no claim (aggregation bits over 257 bytes), when a group that passed its level 2 has every
 // vote of its claim (Covered), or when its group was freed lately. A group the path already
 // records was published before, or came from a peer: its chunks are not sent again, and it counts
-// as sent, as in Silver. A new group opens settled and its first chunk to each peer carries the claim.
+// as sent, as in Silver. Otherwise the group opens settled and not held, and every chunk goes out with
+// the claim to a peer not yet told of the group: through the router's write hook on gossipsub, through
+// the type's Write on Waggle. ErrSegmentsNoPeers reports a topic (or a Waggle node) without peers,
+// before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took.
 func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.SignedAggregateAttestationAndProofPQ) (bool, error) {
 	t := s.segmentAggregateType
 	if t == nil || signed == nil || signed.Message == nil || signed.Message.Aggregate == nil {
@@ -217,7 +220,7 @@ func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic st
 }
 
 func (s *Service) broadcastAggregateSegmentsWaggle(ctx context.Context, digest [4]byte, segs []*segments.SegmentMessage, open func() bool) (bool, error) {
-	n, release, err := s.reserveWagglePublish(ctx, digest)
+	n, release, err := s.reserveWagglePublish(ctx, digest, pubsub.SeacastTypeAggregate)
 	if err != nil {
 		return false, err
 	}

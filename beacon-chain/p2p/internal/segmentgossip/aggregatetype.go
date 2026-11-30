@@ -446,21 +446,38 @@ func (t *AggregateType) SeacastAdmit(root string, m *pubsub.Message) bool {
 	if !ok {
 		return true
 	}
-	return t.admitAttachment(root, attachment)
+	return t.noteClaim(root, attachment)
 }
 
-// admitAttachment remembers the first claim so that claimless copies can wait for validation too.
+// admitAttachment is SeacastAdmit for a chunk whose attachment the Waggle binding read apart from its
+// frame: a freed group's copies are refused, a known group's taken, and another group's only with a
+// claim, which is noted.
 func (t *AggregateType) admitAttachment(root string, attachment []byte) bool {
+	t.mu.Lock()
+	freed, known := t.freedLocked(root), t.groups[root] != nil || t.noted[root] != nil
+	t.mu.Unlock()
+	if freed {
+		return false
+	}
+	if known {
+		return true
+	}
+	return t.noteClaim(root, attachment)
+}
+
+// noteClaim is the end of an unknown group's admission: a copy without a valid claim is refused, and
+// the first claim is noted for the group, so that claimless copies can wait for validation too.
+func (t *AggregateType) noteClaim(root string, attachment []byte) bool {
+	claim, ok := ReadAggregateClaim(attachment)
+	if !ok {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.freedLocked(root) {
 		return false
 	}
 	if t.groups[root] == nil && t.noted[root] == nil {
-		claim, ok := ReadAggregateClaim(attachment)
-		if !ok {
-			return false
-		}
 		if old := t.notedKeys[t.notedAt]; old != "" {
 			delete(t.noted, old)
 		}
