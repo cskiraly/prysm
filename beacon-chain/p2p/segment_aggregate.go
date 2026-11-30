@@ -95,7 +95,13 @@ func (s *Service) AggregateGroupSeen(group [32]byte, topic string, claim []byte,
 		"votes": votes,
 		"held":  held,
 	}).Info("Aggregate segment group noted")
-	s.pubsub.SeacastHeaderValidated([]string{root})
+	if s.segmentWaggle == nil {
+		s.pubsub.SeacastHeaderValidated([]string{root})
+	}
+}
+
+func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
+	return fmt.Sprintf(AggregateAndProofSegmentTopicFormat, digest) + s.Encoding().ProtocolSuffix()
 }
 
 // BroadcastAggregateSegments publishes our own PQ aggregate as the chunks of its group, as pq-silver
@@ -105,10 +111,7 @@ func (s *Service) AggregateGroupSeen(group [32]byte, topic string, claim []byte,
 // has no claim (aggregation bits over 257 bytes), when a group that passed its level 2 has every
 // vote of its claim (Covered), or when its group was freed lately. A group the path already
 // records was published before, or came from a peer: its chunks are not sent again, and it counts
-// as sent, as in Silver. Otherwise the group opens settled and not held, and every chunk goes to the
-// router with the claim; the router's write hook gives a peer the claim until the peer is told of
-// the group. ErrSegmentsNoPeers reports a topic without peers, before the group opens, and
-// ErrSegmentsNotEnqueued a batch that no peer's queue took.
+// as sent, as in Silver. A new group opens settled and its first chunk to each peer carries the claim.
 func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.SignedAggregateAttestationAndProofPQ) (bool, error) {
 	t := s.segmentAggregateType
 	if t == nil || signed == nil || signed.Message == nil || signed.Message.Aggregate == nil {
@@ -144,46 +147,22 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 		tracing.AnnotateError(span, err)
 		return false, fmt.Errorf("could not retrieve fork digest: %w", err)
 	}
-	// The full name, with the encoding suffix, as the subscription allowlist holds it.
-	fullTopic := fmt.Sprintf(AggregateAndProofSegmentTopicFormat, forkDigest) + s.Encoding().ProtocolSuffix()
+	fullTopic := s.aggregateSegmentTopic(forkDigest)
 	span.SetAttributes(trace.StringAttribute("topic", fullTopic))
-	topicHandle, err := s.JoinTopic(fullTopic)
-	if err != nil {
-		tracing.AnnotateError(span, err)
-		return false, fmt.Errorf("could not join aggregate segment topic: %w", err)
-	}
-	if len(topicHandle.ListPeers()) == 0 {
-		return false, ErrSegmentsNoPeers
-	}
-
 	d := segs[0].Descriptor
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
-	// Our own group: authentic, and its level 2 holds by construction (Silver's settle_ours).
-	if !t.Open(root, fullTopic, claim, count, threshold, "") {
-		return false, nil
+	open := func() bool { return t.Open(root, fullTopic, claim, count, threshold, "") }
+	var sent bool
+	if s.segmentWaggle != nil {
+		sent, err = s.broadcastAggregateSegmentsWaggle(ctx, forkDigest, segs, open)
+	} else {
+		sent, err = s.broadcastAggregateSegmentsGossip(ctx, fullTopic, claim, segs, open)
 	}
-	var batch pubsub.MessageBatch
-	for _, seg := range segs {
-		frame, err := seg.MarshalAttached()
-		if err != nil {
-			tracing.AnnotateError(span, err)
-			return false, fmt.Errorf("could not frame aggregate chunk: %w", err)
-		}
-		if err := s.addToBatch(ctx, &batch, fullTopic, snappy.Encode(nil, segmentgossip.Attach(claim, frame))); err != nil {
-			tracing.AnnotateError(span, err)
-			return false, fmt.Errorf("could not batch aggregate chunk: %w", err)
-		}
-	}
-	s.pubsub.SeacastHeaderValidated([]string{root})
-	// The router reports once, from its event loop, after it has tried every peer's queue.
-	report := make(chan int, 1)
-	if err := s.pubsub.PublishBatch(&batch, pubsub.WithBatchEnqueued(func(peers int) { report <- peers })); err != nil {
+	if err != nil {
 		tracing.AnnotateError(span, err)
-		return false, fmt.Errorf("could not publish aggregate chunk batch: %w", err)
 	}
-	if err := awaitEnqueued(ctx, report); err != nil {
-		tracing.AnnotateError(span, err)
-		return false, err
+	if !sent || err != nil {
+		return sent, err
 	}
 	groupSlot, _ := t.SlotOf(root)
 	votes, _ := t.Votes(root)
@@ -202,4 +181,64 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 		"votes":      votes,
 	}).Info("Broadcast aggregate segments")
 	return true, nil
+}
+
+func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic string, claim []byte, segs []*segments.SegmentMessage, open func() bool) (bool, error) {
+	topicHandle, err := s.JoinTopic(topic)
+	if err != nil {
+		return false, fmt.Errorf("could not join aggregate segment topic: %w", err)
+	}
+	if len(topicHandle.ListPeers()) == 0 {
+		return false, ErrSegmentsNoPeers
+	}
+	if !open() {
+		return false, nil
+	}
+	var batch pubsub.MessageBatch
+	for _, seg := range segs {
+		frame, err := seg.MarshalAttached()
+		if err != nil {
+			return false, fmt.Errorf("could not frame aggregate chunk: %w", err)
+		}
+		if err := s.addToBatch(ctx, &batch, topic, snappy.Encode(nil, segmentgossip.Attach(claim, frame))); err != nil {
+			return false, fmt.Errorf("could not batch aggregate chunk: %w", err)
+		}
+	}
+	s.pubsub.SeacastHeaderValidated([]string{string(segs[0].Group)})
+	// The router reports once, from its event loop, after it has tried every peer's queue.
+	report := make(chan int, 1)
+	if err := s.pubsub.PublishBatch(&batch, pubsub.WithBatchEnqueued(func(peers int) { report <- peers })); err != nil {
+		return false, fmt.Errorf("could not publish aggregate chunk batch: %w", err)
+	}
+	if err := awaitEnqueued(ctx, report); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Service) broadcastAggregateSegmentsWaggle(ctx context.Context, digest [4]byte, segs []*segments.SegmentMessage, open func() bool) (bool, error) {
+	n, release, err := s.reserveWagglePublish(ctx, digest)
+	if err != nil {
+		return false, err
+	}
+	return awaitWagglePublish(ctx, release, func() (bool, error) {
+		var opened, recorded bool
+		res, err := n.PublishAggregate(ctx, segs, func() bool {
+			opened = open()
+			if !opened {
+				_, recorded = s.segmentAggregateType.TopicOf(string(segs[0].Group))
+			}
+			return opened
+		})
+		if err != nil {
+			return false, fmt.Errorf("could not publish aggregate segments on Waggle: %w", err)
+		}
+		if !opened {
+			return recorded, nil
+		}
+		if res.Refused || res.PeersAdmitted == 0 {
+			return false, ErrSegmentsNotEnqueued
+		}
+		return true, nil
+	})
 }

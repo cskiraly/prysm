@@ -325,7 +325,7 @@ func (p *TestP2P) SeenSegmentGroups() []SeenSegmentGroup {
 }
 
 // JoinSegmentWaggle records accept as the Waggle node's level 1 at digest.
-func (p *TestP2P) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult) error {
+func (p *TestP2P) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.waggleAccept == nil {

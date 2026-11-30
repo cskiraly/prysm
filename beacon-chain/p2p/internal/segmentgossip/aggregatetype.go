@@ -7,7 +7,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/OffchainLabs/prysm/v7/container/segments"
 	"github.com/golang/snappy"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
@@ -42,7 +41,7 @@ const (
 	aggregateNotedClaims = aggregateFreedKeys
 	// MaxAggregateMessage bounds a decompressed message of the aggregate segment topic: the length
 	// prefix, the largest attachment, and the largest attached frame. A larger one is no chunk.
-	MaxAggregateMessage = 2 + MaxAttachment + segments.AttachedFixedLen + segments.MaxProofDepth*32 + segments.MaxWireSegmentSize
+	MaxAggregateMessage = 2 + MaxAttachment + maxAttachedFrame
 )
 
 // aggregateGroup is the record of a group the node met: its claim, topic, count, threshold and
@@ -78,6 +77,7 @@ type aggregateChunk struct {
 	mu             sync.Mutex
 	frame          []byte
 	claimed, plain *pubsubpb.Message
+	pieces         []byte // Waggle compresses the frame once, regardless of the attachment.
 }
 
 // AggregateType is the PQ aggregates on SEACAST's path, as pq-silver f06eaec1c2 sends them: one
@@ -340,35 +340,13 @@ func (t *AggregateType) Compressions() int64 { return t.compressions.Load() }
 // group freed since it was queued (Silver's live check, wire.rs:177-180). A chunk of a group the
 // type never recorded goes as stored, and so does a stored message that is no attached message.
 func (t *AggregateType) SeacastWrite(root string, index uint32, m *pubsub.Message, p peer.ID) *pubsubpb.Message {
-	t.mu.Lock()
-	g, ok := t.groups[root]
+	c, attachment, ok := t.prepareWrite(root, index, p)
 	if !ok {
-		freed := t.freedLocked(root)
-		t.mu.Unlock()
-		if freed {
-			return nil
-		}
-		return m.Message
-	}
-	if g.held {
-		if !g.settled && len(g.putOff) < aggregatePutOffs {
-			g.putOff = append(g.putOff, pubsub.SeacastPutOff{Root: root, Index: index, Peer: p})
-		}
-		t.mu.Unlock()
 		return nil
 	}
-	_, told := g.told[p]
-	if !told {
-		g.told[p] = struct{}{}
-	}
-	c := g.chunks[index]
 	if c == nil {
-		c = &aggregateChunk{}
-		g.chunks[index] = c
+		return m.Message
 	}
-	claim := g.claim
-	t.mu.Unlock()
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.frame == nil {
@@ -382,15 +360,42 @@ func (t *AggregateType) SeacastWrite(root string, index uint32, m *pubsub.Messag
 		}
 		c.frame = frame
 	}
-	form, attachment := &c.plain, []byte(nil)
-	if !told {
-		form, attachment = &c.claimed, claim
+	form := &c.plain
+	if attachment != nil {
+		form = &c.claimed
 	}
 	if *form == nil {
 		t.compressions.Add(1)
 		*form = wireForm(m.Message, snappy.Encode(nil, Attach(attachment, c.frame)))
 	}
 	return *form
+}
+
+// prepareWrite returns the chunk cache and any claim the peer still needs, or a nil cache for an unrecorded group.
+func (t *AggregateType) prepareWrite(root string, index uint32, p peer.ID) (*aggregateChunk, []byte, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	g, ok := t.groups[root]
+	if !ok {
+		return nil, nil, !t.freedLocked(root)
+	}
+	if g.held {
+		if !g.settled && len(g.putOff) < aggregatePutOffs {
+			g.putOff = append(g.putOff, pubsub.SeacastPutOff{Root: root, Index: index, Peer: p})
+		}
+		return nil, nil, false
+	}
+	var claim []byte
+	if _, told := g.told[p]; !told {
+		g.told[p] = struct{}{}
+		claim = g.claim
+	}
+	c := g.chunks[index]
+	if c == nil {
+		c = &aggregateChunk{}
+		g.chunks[index] = c
+	}
+	return c, claim, true
 }
 
 // wireForm is m with data in its place.
@@ -441,16 +446,21 @@ func (t *AggregateType) SeacastAdmit(root string, m *pubsub.Message) bool {
 	if !ok {
 		return true
 	}
-	claim, ok := ReadAggregateClaim(attachment)
-	if !ok {
-		return false
-	}
+	return t.admitAttachment(root, attachment)
+}
+
+// admitAttachment remembers the first claim so that claimless copies can wait for validation too.
+func (t *AggregateType) admitAttachment(root string, attachment []byte) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.freedLocked(root) {
 		return false
 	}
 	if t.groups[root] == nil && t.noted[root] == nil {
+		claim, ok := ReadAggregateClaim(attachment)
+		if !ok {
+			return false
+		}
 		if old := t.notedKeys[t.notedAt]; old != "" {
 			delete(t.noted, old)
 		}

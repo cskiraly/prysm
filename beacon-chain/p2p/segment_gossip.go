@@ -5,6 +5,7 @@ import (
 
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/time/slots"
+	seacast "github.com/cskiraly/seacast-go"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/sirupsen/logrus"
 )
@@ -85,22 +86,35 @@ func (s *Service) seacastWindow() {
 // still places them, and the type frees them in the advance's router event, after the router's. A
 // group opened between the two stays until the next advance.
 func (s *Service) seacastAdvance(slot uint64) {
-	if sw := s.segmentWaggle; sw != nil {
-		// The payload's nodes on Waggle first, then the type, as the router's advance orders them.
-		for _, n := range sw.running() {
-			if err := n.AdvanceSlot(slot); err != nil {
-				log.WithError(err).Debug("Could not give the payload's node on Waggle its slot")
-			}
-		}
-		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)
-		return
-	}
 	agg := s.segmentAggregateType
 	var ended []string
 	if agg != nil {
-		if ended = agg.Ending(slot); len(ended) > 0 {
-			s.pubsub.SeacastExpire(ended)
+		ended = agg.Ending(slot)
+	}
+	if sw := s.segmentWaggle; sw != nil {
+		// Expire each aggregate on the node that carried it before dropping its type record.
+		for digest, n := range sw.running() {
+			var groups []seacast.GroupID
+			if len(ended) > 0 {
+				topic := s.aggregateSegmentTopic(digest)
+				for _, root := range ended {
+					if groupTopic, ok := agg.TopicOf(root); ok && groupTopic == topic {
+						groups = append(groups, seacast.NewGroupID(pubsub.SeacastTypeAggregate, [32]byte([]byte(root)), 0))
+					}
+				}
+			}
+			if err := n.AdvanceSlot(slot, groups...); err != nil {
+				log.WithError(err).Debug("Could not give the SEACAST node on Waggle its slot")
+			}
 		}
+		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)
+		if agg != nil {
+			agg.Advance(slot, ended)
+		}
+		return
+	}
+	if len(ended) > 0 {
+		s.pubsub.SeacastExpire(ended)
 	}
 	s.pubsub.SeacastAdvanceSlotWith(slot, func(slot uint64) {
 		s.segmentPayloadType.Advance(slot, pubsub.DefaultSeacastLimits.LiveWindow)

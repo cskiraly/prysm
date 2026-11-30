@@ -171,8 +171,7 @@ func TestConfigureBeaconChain_SegmentedAggregateGossip(t *testing.T) {
 	assert.Equal(t, "forward-all", Get().SeacastAggregateRule)
 }
 
-// TestConfigureBeaconChain_SeacastWaggle: --seacast-waggle needs the payload's segment path, and is
-// refused beside the aggregates' chunk path, which the Waggle binding does not carry yet.
+// TestConfigureBeaconChain_SeacastWaggle checks the payload flag is required and the aggregate flag is allowed.
 func TestConfigureBeaconChain_SeacastWaggle(t *testing.T) {
 	t.Cleanup(InitWithReset(&Flags{}))
 	app := cli.App{}
@@ -195,7 +194,9 @@ func TestConfigureBeaconChain_SeacastWaggle(t *testing.T) {
 	set.Bool(EnableSegmentedPayloadGossip.Name, true, "test")
 	set.Bool(EnableSegmentedAggregateGossip.Name, true, "test")
 	set.Bool(SeacastWaggle.Name, true, "test")
-	require.ErrorContains(t, EnableSegmentedAggregateGossip.Name, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
+	require.NoError(t, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
+	assert.Equal(t, true, Get().SeacastWaggle)
+	assert.Equal(t, true, Get().EnableSegmentedAggregateGossip)
 }
 
 func TestValidateNetworkFlags(t *testing.T) {

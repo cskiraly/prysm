@@ -181,9 +181,8 @@ var (
 	}
 	SeacastWaggle = &cli.BoolFlag{
 		Name: "seacast-waggle",
-		Usage: "Experimental: carries the execution payload's segments over Waggle (/waggle/1.0) instead of " +
-			"gossipsub; every other topic stays on gossipsub. Requires --enable-segmented-payload-gossip and " +
-			"cannot be combined with --enable-segmented-aggregate-gossip yet.",
+		Usage: "Experimental: carries payload segments and enabled PQ aggregate segments over Waggle (/waggle/1.0). " +
+			"Requires --enable-segmented-payload-gossip.",
 	}
 	// SeacastAggregateRule names the rule the aggregates' path holds groups back by: "silver" (the
 	// default) or "forward-all", a control that holds none. Hidden: it is for experiments.

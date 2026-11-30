@@ -1,9 +1,6 @@
 package segmentgossip
 
-// The payload's chunks over Waggle (seacast-bindings.md §3): seacast-go's Waggle binding runs one
-// SEACAST node for the payload's type on the host's Waggle, with the node's own relations in place
-// of a gossipsub mesh. The node reads the payload's groups through the payload type, and level 1 is
-// the node's accept path, which the caller hands in.
+// The Waggle binding runs one SEACAST node with its own relations for payload and aggregate chunks.
 
 import (
 	"bytes"
@@ -13,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/OffchainLabs/prysm/v7/container/segments"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/bindings/waggle"
@@ -24,8 +22,7 @@ import (
 	gw "github.com/sukunrt/go-waggle/waggle"
 )
 
-// ChunkVerdict is the payload's accept path's verdict on a chunk, as gossipsub's validation names
-// its three outcomes.
+// ChunkVerdict is the acceptance path's verdict on a chunk.
 type ChunkVerdict uint8
 
 const (
@@ -34,12 +31,14 @@ const (
 	ChunkReject
 )
 
-// WaggleConfig is the settings of the payload's node on Waggle at one fork digest.
+// WaggleConfig configures the SEACAST node on Waggle at one fork digest.
 type WaggleConfig struct {
 	// Digest is the fork digest of the node's JOIN.
 	Digest [4]byte
 	// TopicName is the type's Waggle topic.
 	TopicName string
+	// Aggregate enables aggregate chunks on this node when set.
+	Aggregate *WaggleAggregateConfig
 	// Gossip is gossipsub's parameters, which the node takes where the gossipsub path's node does:
 	// its relations take the mesh's sizes, its heartbeat the interval, its holdings and push records
 	// their lifetimes, and its gossip the lazy degree, factor, windows and retransmissions.
@@ -58,6 +57,14 @@ type WaggleConfig struct {
 	// Events of each of the node's notifications. Neither may block or call the node.
 	Violation func(peer.ID, error)
 	Events    func(seacast.NodeEvent)
+}
+
+// WaggleAggregateConfig registers the PQ aggregates and their level 1 validator on Waggle.
+type WaggleAggregateConfig struct {
+	Type      *AggregateType
+	TopicName string
+	// Verify runs on the node's goroutine, which it must neither call nor wait for.
+	Verify func(peer.ID, []byte) ChunkVerdict
 }
 
 // CheckWaggleUplink checks the uplink the node's push budget is sized by, as CheckSetting does for
@@ -140,15 +147,15 @@ func WaggleNodeConfig(p pubsub.TypeParams, cfg WaggleConfig) seacast.Config {
 // waggleWriter is the writer's settings as the gossipsub path's router sets them: the cancel (on in
 // the p2p service's setting), the rarest first, and the projection by the payload type's fan-in,
 // each group's need its threshold.
-func waggleWriter(typ *waggleType, counted func(seacast.Counter)) seacast.WriterConfig {
+func waggleWriter(registry waggleRegistry, counted func(seacast.Counter)) seacast.WriterConfig {
 	wc := seacast.WriterConfig{Cancel: true, Rarest: true, Counted: counted}
-	if fan := typ.t.Params().ProjectFanIn; fan > 0 {
+	if fan := registry.payload.t.Params().ProjectFanIn; fan > 0 {
 		wc.Project, wc.FanIn = true, fan
 		wc.Need = func(g seacast.GroupID) int {
-			if g.Type() != seacast.TypePayload {
-				return 0
+			if typ, ok := registry.Type(g.Type()); ok {
+				return typ.Threshold(g)
 			}
-			return typ.Threshold(g)
+			return 0
 		}
 	}
 	return wc
@@ -184,43 +191,55 @@ var (
 	wagglePace = []seacast.HeartbeatPhase{seacast.BeatPace}
 )
 
-// WaggleNode is the payload's SEACAST node on Waggle at one fork digest.
+// WaggleNode runs SEACAST on Waggle at one fork digest.
 type WaggleNode struct {
 	b         *waggle.Binding
+	aggregate bool
 	heartbeat time.Duration
 	waiting   chan struct{} // the one place for a publish that waits for the node's goroutine
 }
 
-// NewWaggleNode makes the node on w, the Waggle on h, over the payload type t. It runs once Run is
-// called.
+// NewWaggleNode registers the payload type and optionally the aggregate type on the host's Waggle.
 func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) (*WaggleNode, error) {
 	if t == nil || cfg.Verify == nil || cfg.TopicName == "" || cfg.Gossip.HeartbeatInterval/paceTicks <= 0 {
 		return nil, errors.New("segmentgossip: a Waggle node needs the payload type, its topic, level 1 and a heartbeat")
 	}
-	typ := &waggleType{t: t, verify: cfg.Verify}
-	name := cfg.TopicName
+	registry := waggleRegistry{payload: &waggleType{t: t, verify: cfg.Verify}}
+	types := []seacast.TypeID{seacast.TypePayload}
+	var attached map[seacast.TypeID]waggle.Attached
+	topics := map[seacast.TypeID]string{seacast.TypePayload: cfg.TopicName}
+	if a := cfg.Aggregate; a != nil {
+		if a.Type == nil || a.Type.Rule() != AggregateRuleForwardAll || a.TopicName == "" || a.Verify == nil {
+			return nil, errors.New("segmentgossip: Waggle aggregates need the forward-all type, its topic and level 1")
+		}
+		registry.aggregate = &waggleAggregateType{t: a.Type, verify: a.Verify}
+		types = append(types, pubsub.SeacastTypeAggregate)
+		attached = map[seacast.TypeID]waggle.Attached{pubsub.SeacastTypeAggregate: registry.aggregate}
+		topics[pubsub.SeacastTypeAggregate] = a.TopicName
+	}
 	b, err := waggle.New(h, w, waggle.Config{
 		Driver: driver.Config{
 			Node:     WaggleNodeConfig(t.Params(), cfg),
-			Registry: waggleRegistry{typ},
-			Writer:   waggleWriter(typ, cfg.Counted),
+			Registry: registry,
+			Writer:   waggleWriter(registry, cfg.Counted),
 			Events:   cfg.Events,
 			// The writers' room is the gossipsub path's window, in bytes: what the uplink sends in
 			// RTT_REF + TARGET (Window), with its timeout.
 			RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),
 			RoomTimeout: windowTimeout,
 		},
-		Types:     []seacast.TypeID{seacast.TypePayload},
-		TopicName: func(seacast.TypeID) string { return name },
+		Types:     types,
+		Attached:  attached,
+		TopicName: func(t seacast.TypeID) string { return topics[t] },
 		Violation: cfg.Violation,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &WaggleNode{b: b, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: make(chan struct{}, 1)}, nil
+	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: make(chan struct{}, 1)}, nil
 }
 
-// Run makes the node's topic, subscribes to it and runs the node and its heartbeat until ctx ends.
+// Run subscribes to the node's topics and runs the node and its heartbeat until ctx ends.
 func (n *WaggleNode) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -288,10 +307,30 @@ func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayload
 		}
 		shards = append(shards, c)
 	}
+	return n.publish(ctx, shards, nil)
+}
+
+// PublishAggregate frames the aggregate's chunks and calls open before publishing on the node's goroutine.
+func (n *WaggleNode) PublishAggregate(ctx context.Context, segs []*segments.SegmentMessage, open func() bool) (seacast.PublishResult, error) {
+	if !n.aggregate {
+		return seacast.PublishResult{}, errors.New("segmentgossip: the Waggle node does not run the aggregate type")
+	}
+	shards := make([]seacast.Chunk, 0, len(segs))
+	for _, seg := range segs {
+		c, err := chunkOfAggregateSegment(seg)
+		if err != nil {
+			return seacast.PublishResult{}, err
+		}
+		shards = append(shards, c)
+	}
+	return n.publish(ctx, shards, open)
+}
+
+func (n *WaggleNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	var late error
 	err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
-		if late = ctx.Err(); late == nil {
+		if late = ctx.Err(); late == nil && (open == nil || open()) {
 			res = node.Publish(now, seacast.PublishInput{Shards: shards})
 		}
 	})
@@ -301,19 +340,31 @@ func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayload
 	return res, err
 }
 
-// AdvanceSlot gives the node the beacon slot, which moves its live window.
-func (n *WaggleNode) AdvanceSlot(slot uint64) error {
-	return n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) { node.AdvanceSlot(now, slot) })
+// AdvanceSlot moves the node's live window and expires the aggregate groups whose slot ended.
+func (n *WaggleNode) AdvanceSlot(slot uint64, ended ...seacast.GroupID) error {
+	return n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+		for _, group := range ended {
+			node.Expire(now, group)
+		}
+		node.AdvanceSlot(now, slot)
+	})
 }
 
-// waggleRegistry is the node's one type, the payload's.
-type waggleRegistry struct{ t *waggleType }
+type waggleRegistry struct {
+	payload   *waggleType
+	aggregate *waggleAggregateType
+}
 
 func (r waggleRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
-	if id != seacast.TypePayload {
-		return nil, false
+	switch id {
+	case seacast.TypePayload:
+		return r.payload, true
+	case pubsub.SeacastTypeAggregate:
+		if r.aggregate != nil {
+			return r.aggregate, true
+		}
 	}
-	return r.t, true
+	return nil, false
 }
 
 // waggleType is the payload type as the node reads it, by the group's key. It has no level 2: the

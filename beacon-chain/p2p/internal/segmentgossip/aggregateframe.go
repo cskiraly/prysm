@@ -3,6 +3,8 @@ package segmentgossip
 import (
 	"encoding/binary"
 	"math"
+
+	"github.com/OffchainLabs/prysm/v7/container/segments"
 )
 
 // A message of the aggregate segment topic, decompressed, is
@@ -16,6 +18,8 @@ import (
 
 // MaxAttachment is the bound on an attachment.
 const MaxAttachment = math.MaxUint16
+
+const maxAttachedFrame = segments.AttachedFixedLen + segments.MaxProofDepth*32 + segments.MaxWireSegmentSize
 
 // Attach returns the message of frame with attachment before it. An attachment over MaxAttachment
 // bytes has no message; Attach returns nil for it.

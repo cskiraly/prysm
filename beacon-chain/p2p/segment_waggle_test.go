@@ -59,10 +59,34 @@ func TestSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	require.ErrorContains(t, "seacast-uplink-mbps", err)
 }
 
-// TestSegmentWaggleTopic: the payload's Waggle topic is the fork digest's 4 bytes, then the
-// segment topic's message name, as gattaca-com/pq-silver names its Waggle topics.
+// TestSegmentWaggleTopic checks that both Waggle topics use Silver's digest and message names.
 func TestSegmentWaggleTopic(t *testing.T) {
-	require.Equal(t, "\xaa\xbb\xcc\xddexecution_payload_segment", segmentWaggleTopic([4]byte{0xaa, 0xbb, 0xcc, 0xdd}))
+	digest := [4]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	require.Equal(t, "\xaa\xbb\xcc\xddexecution_payload_segment", segmentWaggleTopic(digest))
+	require.Equal(t, "\xaa\xbb\xcc\xddbeacon_aggregate_and_proof_segment", aggregateWaggleTopic(digest))
+}
+
+func TestAggregateSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
+	seacastPQConfig(t)
+	t.Cleanup(features.InitWithReset(&features.Flags{
+		EnableSegmentedPayloadGossip:   true,
+		EnableSegmentedAggregateGossip: true,
+		SeacastWaggle:                  true,
+		SeacastUplinkMbps:              100,
+		SeacastAggregateRule:           "silver",
+	}))
+	s := &Service{cfg: &Config{QueueSize: 600}}
+	digest := params.ForkDigest(params.BeaconConfig().PQForkEpoch)
+	allowed := pubsub.NewAllowlistSubscriptionFilter(s.allTopicStrings()...)
+	whole := fmt.Sprintf(AggregateAndProofSubnetTopicFormat, digest) + s.Encoding().ProtocolSuffix()
+	require.Equal(t, true, allowed.CanSubscribe(whole))
+	require.Equal(t, false, allowed.CanSubscribe(s.aggregateSegmentTopic(digest)))
+
+	_, err := s.pubsubOptions()
+	require.NoError(t, err)
+	require.NotNil(t, s.segmentAggregateType)
+	require.Equal(t, segmentgossip.AggregateRuleForwardAll, s.segmentAggregateType.Rule())
+	require.Equal(t, true, s.seacastMetrics == nil, "the router runs without SEACAST")
 }
 
 // TestWaggleOnTheHostOnlyWithTheFlag: with the payload's segments on, a service without
@@ -94,7 +118,7 @@ func TestWaggleOnTheHostOnlyWithTheFlag(t *testing.T) {
 	require.Equal(t, true, serves(s), "/waggle/1.0 with the flag")
 	require.NoError(t, s.Stop())
 	require.Equal(t, false, serves(s), "/waggle/1.0 after Stop")
-	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll), errSegmentWaggleOff, "a join after Stop")
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil), errSegmentWaggleOff, "a join after Stop")
 }
 
 func acceptAll(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
@@ -104,7 +128,7 @@ func acceptAll(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.Validatio
 // TestJoinSegmentWaggleNeedsTheFlag: a service without --seacast-waggle runs no node on Waggle.
 func TestJoinSegmentWaggleNeedsTheFlag(t *testing.T) {
 	s := &Service{}
-	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll), errSegmentWaggleOff)
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil), errSegmentWaggleOff)
 	s.LeaveSegmentWaggle([4]byte{1}) // a no-op
 }
 
@@ -198,7 +222,7 @@ func waggleServices(t *testing.T, count int) ([]*waggleService, [4]byte) {
 		reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 		require.NoError(t, err)
 		svcs[i] = &waggleService{s: s, reasm: reasm, calls: map[uint32]int{}, groups: map[string]int{}}
-		require.NoError(t, s.JoinSegmentWaggle(digest, svcs[i].accept))
+		require.NoError(t, s.JoinSegmentWaggle(digest, svcs[i].accept, nil))
 	}
 	for i, a := range svcs {
 		for _, b := range svcs[i+1:] {
@@ -409,7 +433,7 @@ func TestSegmentWaggleLeaveWhileBusy(t *testing.T) {
 	require.Equal(t, true, time.Since(start) < deadline, "the publish waited %v", time.Since(start))
 
 	joined := make(chan error, 1)
-	go func() { joined <- src.s.JoinSegmentWaggle(digest, src.accept) }()
+	go func() { joined <- src.s.JoinSegmentWaggle(digest, src.accept, nil) }()
 	select {
 	case <-joined:
 		t.Fatal("the join returned while the old node was still stopping")

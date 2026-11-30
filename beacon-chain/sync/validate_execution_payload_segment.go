@@ -177,8 +177,26 @@ func (s *Service) joinSegmentWaggle(nse params.NetworkScheduleEntry) {
 		}
 		return res
 	}
-	if err := s.cfg.p2p.JoinSegmentWaggle(digest, accept); err != nil {
-		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Error("Could not carry payload segments over Waggle")
+	var acceptAggregate pubsub.ValidatorEx
+	if s.aggregateReassembler != nil && params.BeaconConfig().PQForkEpoch <= nse.Epoch {
+		topic := s.addDigestToTopic(p2p.AggregateAndProofSegmentTopicFormat, digest) + s.cfg.p2p.Encoding().ProtocolSuffix()
+		_, validate := s.wrapAndReportValidation(topic, s.validateAggregateSegment)
+		acceptAggregate = func(ctx context.Context, from peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			defer context.AfterFunc(s.ctx, cancel)()
+			if ctx.Err() != nil || s.ctx.Err() != nil {
+				return pubsub.ValidationIgnore
+			}
+			res := validate(ctx, from, msg)
+			if res == pubsub.ValidationReject && (ctx.Err() != nil || s.ctx.Err() != nil) {
+				return pubsub.ValidationIgnore
+			}
+			return res
+		}
+	}
+	if err := s.cfg.p2p.JoinSegmentWaggle(digest, accept, acceptAggregate); err != nil {
+		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Error("Could not carry segments over Waggle")
 	}
 }
 

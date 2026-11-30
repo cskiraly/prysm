@@ -83,7 +83,7 @@ type Service struct {
 	segmentPayloadType       *segmentgossip.PayloadType   // the payload on SEACAST's path; nil with the segment flag off
 	segmentAggregateType     *segmentgossip.AggregateType // the PQ aggregates on SEACAST's path; nil with their flag off
 	seacastMetrics           *segmentgossip.PathMetrics   // what the path's options count
-	segmentWaggle            *segmentWaggle               // the payload's segments on Waggle; nil without --seacast-waggle
+	segmentWaggle            *segmentWaggle               // the segment path on Waggle; nil without --seacast-waggle
 	joinedTopics             map[string]*pubsub.Topic
 	joinedTopicsLock         sync.RWMutex
 	subnetsLock              map[uint64]*sync.RWMutex

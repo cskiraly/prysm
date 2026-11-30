@@ -195,7 +195,7 @@ func (s *Service) allTopics() []topic {
 		// With the segments on Waggle, no node joins it on gossipsub.
 		templates = append(templates, newTopic(gloas, future, empty, GossipExecutionPayloadSegmentMessage))
 	}
-	if features.Get().EnableSegmentedAggregateGossip {
+	if features.Get().EnableSegmentedAggregateGossip && !features.Get().SeacastWaggle {
 		// The PQ aggregates' chunks, from the PQ fork on, as pq-silver runs the topic; only a node on
 		// the aggregates' chunk path may join it.
 		templates = append(templates, newTopic(cfg.PQForkEpoch, future, empty, GossipAggregateAndProofSegmentMessage))
