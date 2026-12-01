@@ -263,6 +263,9 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 			// RTT_REF + TARGET (Window), with its timeout.
 			RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),
 			RoomTimeout: windowTimeout,
+			// The payload type's decode runs on a goroutine of its own, so that the node pushes what it
+			// rebuilds (PushRebuilt; seacast.md §4.6).
+			Decode: true,
 		},
 		Types:     types,
 		Attached:  attached,

@@ -52,8 +52,12 @@ type waggleNode struct {
 	accepted  map[uint32]bool
 	rejected  map[uint32]int
 	completed int
+	// counted is the rules the node and its writer applied, by name (seacast.CounterName).
+	counted map[string]int64
 	// What the node told: its faults, and those of them for a chunk level 1 rejected.
 	faults, rejectedFaults atomic.Int64
+	// slow is level 1's delay on each segment, in nanoseconds.
+	slow atomic.Int64
 }
 
 func (n *waggleNode) verify(pb *ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
@@ -61,6 +65,7 @@ func (n *waggleNode) verify(pb *ethpb.ExecutionPayloadSegment) segmentgossip.Chu
 	if err != nil {
 		return segmentgossip.ChunkReject
 	}
+	time.Sleep(time.Duration(n.slow.Load()))
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.calls[seg.Index]++
@@ -128,7 +133,7 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 		reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 		require.NoError(t, err)
 		wn := &waggleNode{h: h, w: w, stop: unhook, typ: typ, reasm: reasm,
-			calls: map[uint32]int{}, accepted: map[uint32]bool{}, rejected: map[uint32]int{}}
+			calls: map[uint32]int{}, accepted: map[uint32]bool{}, rejected: map[uint32]int{}, counted: map[string]int64{}}
 		digest := waggleDigest
 		if i < len(digests) {
 			digest = digests[i]
@@ -140,6 +145,11 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 			Limits:     seacast.DefaultLimits,
 			UplinkMbps: pathUpMbps,
 			Verify:     wn.verify,
+			Counted: func(c seacast.Counter) {
+				wn.mu.Lock()
+				defer wn.mu.Unlock()
+				wn.counted[seacast.CounterName(c)]++
+			},
 			Events: func(e seacast.NodeEvent) {
 				if e.Kind == seacast.EventFault {
 					wn.faults.Add(1)
@@ -322,6 +332,58 @@ func TestWaggleBadChunk(t *testing.T) {
 		rejections += mine
 	}
 	require.Equal(t, true, rejections > 0, "no node got the broken segment")
+}
+
+// TestWaggleRepair: the source publishes only K of a coded group's segments, as a builder that
+// withholds the rest would, and one node's level 1 takes 30 ms a segment, as on a slow link or a busy
+// CPU, so that it is still short of K when the others decode. Every other node completes the group,
+// the nodes that decoded push what they rebuilt (seacast.md §4.6's push_rebuilt), and segments the
+// source never published reach a node's level 1: only a node that decoded the group has them. No
+// node rejects a segment or reports a fault.
+func TestWaggleRepair(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	nodes, stop := waggleNetwork(t, waggleNodes)
+	defer stop()
+	awaitLinks(t, nodes, waggleNodes-1)
+	awaitUpkeep()
+	nodes[len(nodes)-1].slow.Store(int64(30 * time.Millisecond))
+
+	segs := waggleGroup(t)
+	k := int(segs[0].Descriptor.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
+	require.Equal(t, true, k < len(segs), "the group is not coded")
+	published := map[uint32]bool{}
+	for _, s := range segs[:k] {
+		published[s.Index] = true
+	}
+	publishWaggle(t, nodes[0], segs[:k], nil)
+	awaitCompleted(t, nodes)
+	time.Sleep(time.Second) // the repair pushes after the decodes
+	stop()                  // the counts below are final
+	withheld, pushes := 0, int64(0)
+	for i, n := range nodes[1:] {
+		completed, _, rejected, accepted := n.state()
+		mine := 0
+		for idx := range accepted {
+			if !published[idx] {
+				mine++
+			}
+		}
+		dc := n.typ.Counts()
+		n.mu.Lock()
+		c := n.counted
+		t.Logf("node %d: completed %d, indices accepted %d, of them withheld by the source %d, rejected %d, faults %d; decodes %d, short %d, failed %d; rebuilt %d, repaired groups %d, repair pushes %d, peers not short %d",
+			i+1, completed, len(accepted), mine, len(rejected), n.faults.Load(), dc.Decodes.Load(), dc.Short.Load(), dc.Failed.Load(),
+			c["CellRebuilt"], c["RepairGroup"], c["RepairPush"], c["RepairNotShort"])
+		pushes += c["RepairPush"]
+		n.mu.Unlock()
+		require.Equal(t, 1, completed, "node %d", i+1)
+		require.Equal(t, 0, len(rejected), "node %d", i+1)
+		require.Equal(t, int64(0), n.faults.Load(), "node %d", i+1)
+		withheld += mine
+	}
+	t.Logf("a group of %d segments, K %d: %d repair pushes, and %d of the withheld segments reached the nodes' level 1", len(segs), k, pushes, withheld)
+	require.Equal(t, true, pushes > 0, "no node pushed what it rebuilt")
+	require.Equal(t, true, withheld > 0, "no segment the source withheld reached a node")
 }
 
 // TestWaggleLinks: a node at another fork digest, connected to the others, has a link
