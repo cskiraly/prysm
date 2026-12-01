@@ -24,13 +24,14 @@ and it requires the released seacast-go v0.5.0 and its gossipsub binding v0.1.0.
 git clone -b gossipsub-driver https://github.com/cskiraly/prysm.git
 cd prysm
 export CGO_ENABLED=1 CGO_CFLAGS="-O2 -D__BLST_PORTABLE__"
-go build -tags minimal -o beacon-chain ./cmd/beacon-chain
-go build -tags minimal -o validator ./cmd/validator
+go build -tags minimal -o bin/beacon-chain ./cmd/beacon-chain
+go build -tags minimal -o bin/validator ./cmd/validator
 ```
 
-`-tags minimal` builds for pq-devnet-1's minimal preset. go.mod asks for Go 1.26.10 or later; the tested binaries
-were built with Go 1.27.3. For Docker images, the tested ones put the two binaries into ethpandaops' pq-devnet-1
-minimal Prysm images, at `/app/cmd/beacon-chain/beacon-chain` and `/app/cmd/validator/validator`.
+The binaries go to `bin/`, which git ignores. `-tags minimal` builds for pq-devnet-1's minimal preset. go.mod asks
+for Go 1.26.10 or later; the tested binaries were built with Go 1.27.3. For Docker images, the tested ones put the two
+binaries into ethpandaops' pq-devnet-1 minimal Prysm images, at `/app/cmd/beacon-chain/beacon-chain` and
+`/app/cmd/validator/validator`.
 
 Bazel does not build this branch. `deps.bzl` doesn't list seacast-go, and it would build upstream go-libp2p-pubsub
 rather than the fork, so a patch it applies makes such a build fail.
