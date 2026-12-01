@@ -196,7 +196,6 @@ type WaggleNode struct {
 	b         *waggle.Binding
 	aggregate bool
 	heartbeat time.Duration
-	waiting   map[seacast.TypeID]chan struct{} // each type's one place for a publish that waits for the node's goroutine
 }
 
 // NewWaggleNode registers the payload type and optionally the aggregate type on the host's Waggle.
@@ -236,11 +235,7 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	waiting := make(map[seacast.TypeID]chan struct{}, len(types))
-	for _, t := range types {
-		waiting[t] = make(chan struct{}, 1)
-	}
-	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: waiting}, nil
+	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval}, nil
 }
 
 // Run subscribes to the node's topics and runs the node and its heartbeat until ctx ends.
@@ -274,7 +269,7 @@ func (n *WaggleNode) beat(ctx context.Context) {
 		case <-pace.C:
 			phases = wagglePace
 		}
-		err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+		err := n.b.Driver().Do(ctx, func(node *seacast.Node[peer.ID], now time.Time) {
 			for _, phase := range phases {
 				node.Heartbeat(now, phase)
 			}
@@ -288,26 +283,14 @@ func (n *WaggleNode) beat(ctx context.Context) {
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
-// Reserve takes type t's one place for a publish that waits for the node's goroutine, and returns
-// the function that gives it back. It returns false while another publish of t holds the place, or
-// when the node doesn't run t. Each type has its own place, so that a payload's publish and an
-// aggregate's don't turn each other away.
-func (n *WaggleNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
-	waiting := n.waiting[t]
-	if waiting == nil {
-		return nil, false
-	}
-	select {
-	case waiting <- struct{}{}:
-		return func() { <-waiting }, true
-	default:
-		return nil, false
-	}
+// Runs says whether the node runs type t: the payload always, the aggregate when configured.
+func (n *WaggleNode) Runs(t seacast.TypeID) bool {
+	return t == seacast.TypePayload || t == pubsub.SeacastTypeAggregate && n.aggregate
 }
 
-// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
-// ended by the time the node's goroutine takes them: a group its caller gave up on is not published
-// later.
+// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx ends
+// before the node's goroutine takes them: then it returns ctx's error, and the group is never
+// published.
 func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {
@@ -336,23 +319,21 @@ func (n *WaggleNode) PublishAggregate(ctx context.Context, segs []*segments.Segm
 	return n.publish(ctx, shards, open)
 }
 
+// publish publishes shards on the node's goroutine once open allows it, within ctx: a publish whose
+// ctx ends before the goroutine takes it never runs (driver.Driver.Do).
 func (n *WaggleNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
-	var late error
-	err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
-		if late = ctx.Err(); late == nil && (open == nil || open()) {
+	err := n.b.Driver().Do(ctx, func(node *seacast.Node[peer.ID], now time.Time) {
+		if open == nil || open() {
 			res = node.Publish(now, seacast.PublishInput{Shards: shards})
 		}
 	})
-	if err == nil {
-		err = late
-	}
 	return res, err
 }
 
 // AdvanceSlot moves the node's live window and expires the aggregate groups whose slot ended.
 func (n *WaggleNode) AdvanceSlot(slot uint64, ended ...seacast.GroupID) error {
-	return n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+	return n.b.Driver().Do(context.Background(), func(node *seacast.Node[peer.ID], now time.Time) {
 		for _, group := range ended {
 			node.Expire(now, group)
 		}

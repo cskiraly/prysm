@@ -115,8 +115,8 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // the claim to a peer not yet told of the group: through the router's write hook on gossipsub, through
 // the type's Write on Waggle. ErrSegmentsNoPeers reports a topic (or a Waggle node) without peers,
 // before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took. On Waggle,
-// ErrSegmentsNotEnqueued also reports a group the node did not take: ctx ended first, an earlier
-// aggregate still held the node's publish place, or the node runs the payload alone.
+// ErrSegmentsNotEnqueued also reports a group the node did not take: ctx ended first, or the node
+// runs the payload alone.
 func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.SignedAggregateAttestationAndProofPQ) (bool, error) {
 	t := s.segmentAggregateType
 	if t == nil || signed == nil || signed.Message == nil || signed.Message.Aggregate == nil {
@@ -231,11 +231,11 @@ func (s *Service) broadcastAggregateSegmentsGossip(ctx context.Context, topic st
 }
 
 func (s *Service) broadcastAggregateSegmentsWaggle(ctx context.Context, digest [4]byte, segs []*segments.SegmentMessage, open func() bool) (bool, error) {
-	n, release, err := s.reserveWagglePublish(ctx, digest, pubsub.SeacastTypeAggregate)
+	n, err := s.wagglePublisher(ctx, digest, pubsub.SeacastTypeAggregate)
 	if err != nil {
 		return false, err
 	}
-	return awaitWagglePublish(ctx, release, func() (bool, error) {
+	return awaitWagglePublish(ctx, func() (bool, error) {
 		var opened, recorded bool
 		res, err := n.PublishAggregate(ctx, segs, func() bool {
 			opened = open()

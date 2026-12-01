@@ -286,10 +286,9 @@ func (s *Service) LeaveSegmentWaggle(digest [4]byte) {
 // broadcastSegmentsWaggle is BroadcastSegments on Waggle: the node at digest publishes the group,
 // after the payload's path has noted it under place. It returns ErrSegmentsNoPeers when no node runs
 // at digest or the node has no link up, and ErrSegmentsNotEnqueued when the node pushed the group to
-// no peer, did not take it before ctx ended (then it does not publish it later), or still waits to
-// take an earlier one.
+// no peer, or did not take it before ctx ended (then it never publishes it).
 func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, place string, segs []*segments.SegmentMessage) error {
-	n, release, err := s.reserveWagglePublish(ctx, digest, seacast.TypePayload)
+	n, err := s.wagglePublisher(ctx, digest, seacast.TypePayload)
 	if err != nil {
 		return err
 	}
@@ -297,7 +296,6 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	for _, seg := range segs {
 		pb, err := seg.ToProto()
 		if err != nil {
-			release()
 			return errors.Wrap(err, "could not convert payload segment to its wire type")
 		}
 		pbs = append(pbs, pb)
@@ -305,7 +303,7 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	d := segs[0].Descriptor
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
 	s.SegmentGroupSeen(bytesutil.ToBytes32(segs[0].Group), place, count, threshold)
-	_, err = awaitWagglePublish(ctx, release, func() (bool, error) {
+	_, err = awaitWagglePublish(ctx, func() (bool, error) {
 		res, err := n.Publish(ctx, pbs)
 		if err != nil {
 			return false, errors.Wrap(err, "could not publish payload segments on Waggle")
@@ -318,42 +316,29 @@ func (s *Service) broadcastSegmentsWaggle(ctx context.Context, digest [4]byte, p
 	return err
 }
 
-// reserveWagglePublish takes the place of type t's publish on the node at digest, before the batch is
-// prepared: ErrSegmentsNoPeers when no node runs there or it has no link up, ErrSegmentsNotEnqueued when
-// ctx has ended or an earlier publish of t still waits for the node.
-func (s *Service) reserveWagglePublish(ctx context.Context, digest [4]byte, t seacast.TypeID) (*segmentgossip.WaggleNode, func(), error) {
+// wagglePublisher is the node that publishes type t at digest, checked before the batch is prepared:
+// ErrSegmentsNoPeers when no node runs there or it has no link up, ErrSegmentsNotEnqueued when ctx
+// has ended or the node doesn't run t.
+func (s *Service) wagglePublisher(ctx context.Context, digest [4]byte, t seacast.TypeID) (*segmentgossip.WaggleNode, error) {
 	n := s.segmentWaggle.node(digest)
 	if n == nil || len(n.Peers()) == 0 {
-		return nil, nil, ErrSegmentsNoPeers
+		return nil, ErrSegmentsNoPeers
 	}
 	if ctx.Err() != nil {
-		return nil, nil, errors.Wrap(ErrSegmentsNotEnqueued, "the caller gave the group up before the node on Waggle took it")
+		return nil, errors.Wrap(ErrSegmentsNotEnqueued, "the caller gave the group up before the node on Waggle took it")
 	}
-	release, ok := n.Reserve(t)
-	if !ok {
-		return nil, nil, errors.Wrap(ErrSegmentsNotEnqueued, "an earlier group still waits for the node on Waggle")
+	if !n.Runs(t) {
+		return nil, errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle doesn't run the group's type")
 	}
-	return n, release, nil
+	return n, nil
 }
 
-// awaitWagglePublish keeps the caller's deadline and holds the reservation until the publish returns.
-func awaitWagglePublish(ctx context.Context, release func(), publish func() (bool, error)) (bool, error) {
-	type published struct {
-		sent bool
-		err  error
+// awaitWagglePublish runs publish within the caller's deadline: a publish the node's goroutine did not
+// take before ctx ended never runs, and is ErrSegmentsNotEnqueued.
+func awaitWagglePublish(ctx context.Context, publish func() (bool, error)) (bool, error) {
+	sent, err := publish()
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return false, errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
 	}
-	out := make(chan published, 1)
-	go func() {
-		sent, err := publish()
-		release()
-		out <- published{sent, err}
-	}()
-	select {
-	case p := <-out:
-		if ctx.Err() == nil || !errors.Is(p.err, ctx.Err()) {
-			return p.sent, p.err
-		}
-	case <-ctx.Done():
-	}
-	return false, errors.Wrap(ErrSegmentsNotEnqueued, "the node on Waggle did not take the group in time")
+	return sent, err
 }
