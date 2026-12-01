@@ -338,3 +338,32 @@ func TestSegmentGossipJoinPush(t *testing.T) {
 	connectDrivers(t, src, late, digest)
 	require.Equal(t, true, reached(late, group[0].Group, 5*time.Second), "the late peer was not offered the group on its graft")
 }
+
+// TestSegmentGossipPlaceFreedOnTheLoop: a publish frees its type's place once the router's loop took
+// the group, before it waits for the router to take a chunk. While a group whose chunks the router
+// refuses waits, the type's next group can take the place, and the waiting publish's release then
+// leaves the new holder's place alone.
+func TestSegmentGossipPlaceFreedOnTheLoop(t *testing.T) {
+	seacastGenesisConfig(t)
+	t.Cleanup(features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100}))
+	src, digest := driverPeer(t, pubsub.WithMaxMessageSize(4096))
+	dst, _ := driverPeer(t)
+	connectDrivers(t, src, dst, digest)
+
+	big := randomTestGroup(t, 8, 4, 8192, 0xe9)
+	done := make(chan error, 1)
+	go func() { done <- src.s.BroadcastSegments(t.Context(), big) }()
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("the publish returned before its deadline: %v", err)
+	default:
+	}
+	n := src.s.segmentDriver.node(digest)
+	release, ok := n.Reserve(seacast.TypePayload)
+	require.Equal(t, true, ok, "the payload's place stayed taken while the group waited for the router")
+	require.ErrorIs(t, <-done, ErrSegmentsNotEnqueued)
+	_, ok = n.Reserve(seacast.TypePayload)
+	require.Equal(t, false, ok, "the waiting publish's release freed the next holder's place")
+	release()
+}

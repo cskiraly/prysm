@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -46,10 +47,10 @@ type GossipNode struct {
 	topics    map[seacast.TypeID]string
 	aggregate bool
 	heartbeat time.Duration
-	waiting   map[seacast.TypeID]chan struct{} // each type's one place for a publish that waits for the loop
-	added     chan struct{}                    // closed once the mux runs the node
-	stopped   chan struct{}                    // closed once Run returns
-	onStop    func()                           // runs as Run returns, after the node left the mux
+	places    map[seacast.TypeID]*place // each type's one place for a publish that waits for the loop
+	added     chan struct{}             // closed once the mux runs the node
+	stopped   chan struct{}             // closed once Run returns
+	onStop    func()                    // runs as Run returns, after the node left the mux
 }
 
 // OnStop has f run as Run returns, once the node is off the mux, so that what the node needed (its
@@ -93,9 +94,9 @@ func NewGossipNode(mux *gossipsub.Mux, peers func(topic string) []peer.ID, t *Pa
 		Validators:    cfg.Validators,
 		ValidateQueue: cfg.ValidateQueue,
 	})
-	waiting := make(map[seacast.TypeID]chan struct{}, len(topics))
+	places := make(map[seacast.TypeID]*place, len(topics))
 	for typ := range topics {
-		waiting[typ] = make(chan struct{}, 1)
+		places[typ] = &place{}
 	}
 	return &GossipNode{
 		d:         d,
@@ -104,7 +105,7 @@ func NewGossipNode(mux *gossipsub.Mux, peers func(topic string) []peer.ID, t *Pa
 		topics:    topics,
 		aggregate: cfg.Aggregate != nil,
 		heartbeat: cfg.Gossip.HeartbeatInterval,
-		waiting:   waiting,
+		places:    places,
 		added:     make(chan struct{}),
 		stopped:   make(chan struct{}),
 	}, nil
@@ -200,18 +201,47 @@ func (n *GossipNode) PeersOf(t seacast.TypeID) []peer.ID {
 	return n.peers(topic)
 }
 
+// place is a type's one place for a publish that waits for the router's loop. gen names each
+// holder, so that a holder's release frees the place only while it still holds it.
+type place struct {
+	mu   sync.Mutex
+	held bool
+	gen  uint64
+}
+
+func (p *place) take() (uint64, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held {
+		return 0, false
+	}
+	p.held = true
+	p.gen++
+	return p.gen, true
+}
+
+// free frees the place held as gen, and does nothing once it was freed.
+func (p *place) free(gen uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held && p.gen == gen {
+		p.held = false
+	}
+}
+
 // Reserve takes type t's one place for a publish that waits for the router's loop, as WaggleNode's.
+// The publish frees it once the loop took the group, before it waits for the router to take a chunk
+// (publish), so that the type's next group can reach the loop meanwhile; release then does nothing.
 func (n *GossipNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
-	waiting := n.waiting[t]
-	if waiting == nil {
+	pl := n.places[t]
+	if pl == nil {
 		return nil, false
 	}
-	select {
-	case waiting <- struct{}{}:
-		return func() { <-waiting }, true
-	default:
+	gen, ok := pl.take()
+	if !ok {
 		return nil, false
 	}
+	return func() { pl.free(gen) }, true
 }
 
 // Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
@@ -221,7 +251,7 @@ func (n *GossipNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayload
 	if err != nil {
 		return seacast.PublishResult{}, err
 	}
-	return n.publish(ctx, shards, nil)
+	return n.publish(ctx, seacast.TypePayload, shards, nil)
 }
 
 // PublishAggregate frames the aggregate's chunks and calls open before publishing on the loop.
@@ -233,19 +263,26 @@ func (n *GossipNode) PublishAggregate(ctx context.Context, segs []*segments.Segm
 	if err != nil {
 		return seacast.PublishResult{}, err
 	}
-	return n.publish(ctx, shards, open)
+	return n.publish(ctx, TypeAggregate, shards, open)
 }
 
-// publish publishes shards, one group's, once open allows it. Where the node admits the group to some
-// peers' writer queues, it waits until the router takes one of its chunks into a peer's queue, and
-// returns ErrNotSent if ctx ends first: a group no peer's queue took is not sent, as the gossipsub
-// path's router counted it.
-func (n *GossipNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
+// publish publishes shards, one group's of type t, once open allows it. Where the node admits the
+// group to some peers' writer queues, it frees t's place (Reserve) and waits until the router takes
+// one of the group's chunks into a peer's queue, and returns ErrNotSent if ctx ends first: a group no
+// peer's queue took is not sent, as the gossipsub path's router counted it.
+func (n *GossipNode) publish(ctx context.Context, t seacast.TypeID, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	var sent <-chan struct{}
 	stop := func() {}
 	defer func() { stop() }()
+	var gen uint64
+	pl := n.places[t]
 	err := n.do(ctx, func(node *seacast.Node[peer.ID], now time.Time) {
+		if pl != nil {
+			pl.mu.Lock()
+			gen = pl.gen // the caller's place, which it holds until the loop took the group
+			pl.mu.Unlock()
+		}
 		if open == nil || open() {
 			if len(shards) > 0 {
 				sent, stop = n.d.WatchSent(shards[0].Group)
@@ -253,6 +290,9 @@ func (n *GossipNode) publish(ctx context.Context, shards []seacast.Chunk, open f
 			res = node.Publish(now, seacast.PublishInput{Shards: shards})
 		}
 	})
+	if pl != nil {
+		pl.free(gen)
+	}
 	if err != nil || sent == nil || res.Refused || res.PeersAdmitted == 0 {
 		return res, err
 	}
@@ -260,7 +300,13 @@ func (n *GossipNode) publish(ctx context.Context, shards []seacast.Chunk, open f
 	case <-sent:
 		return res, nil
 	case <-ctx.Done():
-		return res, ErrNotSent
+		// A chunk taken as ctx ended still counts.
+		select {
+		case <-sent:
+			return res, nil
+		default:
+			return res, ErrNotSent
+		}
 	}
 }
 
