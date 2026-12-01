@@ -2,6 +2,7 @@ package segmentgossip_test
 
 import (
 	"bytes"
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,10 @@ import (
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/wire"
 	"github.com/golang/snappy"
+	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	wlibp2p "github.com/sukunrt/go-waggle/libp2p"
+	gw "github.com/sukunrt/go-waggle/waggle"
 )
 
 // TestChunkOfSegment: the Waggle node's chunk of a segment is the one whose encoding carries the
@@ -161,4 +165,61 @@ func TestWaggleTypeVerifyConcurrent(t *testing.T) {
 	}
 	n := calls.Load()
 	require.Equal(t, true, n >= copies && n <= 2*copies, "the accept path ran %d times for %d copies", n, copies)
+}
+
+// TestWagglePublishGivesUp: a publish whose context ends while the node's goroutine is busy returns
+// at its deadline with the context's error, not once the goroutine is free, and the node never
+// publishes the group.
+func TestWagglePublishGivesUp(t *testing.T) {
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	w := gw.NewWaggle(gw.WithOutboundSendStreams())
+	stop, err := wlibp2p.ConfigureHost(w, h)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop()
+		w.Close()
+	})
+	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
+		UplinkMbps:   50,
+		CurrentSlot:  func() uint64 { return 0 },
+		CurrentTopic: func() string { return "t" },
+	})
+	var verified atomic.Int32
+	n, err := segmentgossip.NewWaggleNode(h, w, typ, segmentgossip.WaggleConfig{
+		TopicName:  "t",
+		Gossip:     pubsub.DefaultGossipSubParams(),
+		UplinkMbps: 50,
+		Verify: func(*ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
+			verified.Add(1)
+			return segmentgossip.ChunkAccept
+		},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = n.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ran
+	})
+
+	// The node's goroutine is freed after 2 s, or at the cleanup, before the node stops.
+	release := segmentgossip.HoldLoop(n)
+	var once sync.Once
+	free := func() { once.Do(release) }
+	t.Cleanup(free)
+	time.AfterFunc(2*time.Second, free)
+	pctx, pcancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer pcancel()
+	start := time.Now()
+	res, err := n.Publish(pctx, []*ethpb.ExecutionPayloadSegment{testSegment()})
+	took := time.Since(start)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, seacast.PublishResult{}, res)
+	require.Equal(t, true, took < time.Second, "the publish returned after %v, while the node was busy", took)
 }

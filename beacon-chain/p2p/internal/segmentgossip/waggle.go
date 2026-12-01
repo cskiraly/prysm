@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -203,7 +204,46 @@ type WaggleNode struct {
 	b         *waggle.Binding
 	aggregate bool
 	heartbeat time.Duration
-	waiting   map[seacast.TypeID]chan struct{} // each type's one place for a publish that waits for the node's goroutine
+	waiting   map[seacast.TypeID]*wagglePlace // each type's one place for a publish that waits for the node's goroutine
+}
+
+// wagglePlace is a type's place for a publish that waits for the node's goroutine: held by a
+// publish (Reserve), and taken still while a publish its caller gave up on is queued on the node's
+// goroutine, which then drops it.
+type wagglePlace struct {
+	mu     sync.Mutex
+	held   bool
+	queued int
+}
+
+func (p *wagglePlace) take() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held || p.queued > 0 {
+		return false
+	}
+	p.held = true
+	return true
+}
+
+func (p *wagglePlace) free() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held = false
+}
+
+// queue counts a publish given up on while it is queued on the node's goroutine, until done delivers
+// the call's end.
+func (p *wagglePlace) queue(done <-chan error) {
+	p.mu.Lock()
+	p.queued++
+	p.mu.Unlock()
+	go func() {
+		<-done
+		p.mu.Lock()
+		p.queued--
+		p.mu.Unlock()
+	}()
 }
 
 // NewWaggleNode registers the payload type and optionally the aggregate type on the host's Waggle.
@@ -243,9 +283,9 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	waiting := make(map[seacast.TypeID]chan struct{}, len(types))
+	waiting := make(map[seacast.TypeID]*wagglePlace, len(types))
 	for _, t := range types {
-		waiting[t] = make(chan struct{}, 1)
+		waiting[t] = &wagglePlace{}
 	}
 	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: waiting}, nil
 }
@@ -301,24 +341,20 @@ func (n *WaggleNode) PeersOf(seacast.TypeID) []peer.ID { return n.Peers() }
 
 // Reserve takes type t's one place for a publish that waits for the node's goroutine, and returns
 // the function that gives it back. It returns false while another publish of t holds the place, or
-// when the node doesn't run t. Each type has its own place, so that a payload's publish and an
-// aggregate's don't turn each other away.
+// one its caller gave up on is still queued on the node's goroutine, or when the node doesn't run t.
+// Each type has its own place, so that a payload's publish and an aggregate's don't turn each other
+// away.
 func (n *WaggleNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
-	waiting := n.waiting[t]
-	if waiting == nil {
+	pl := n.waiting[t]
+	if pl == nil || !pl.take() {
 		return nil, false
 	}
-	select {
-	case waiting <- struct{}{}:
-		return func() { <-waiting }, true
-	default:
-		return nil, false
-	}
+	return pl.free, true
 }
 
-// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx has
-// ended by the time the node's goroutine takes them: a group its caller gave up on is not published
-// later.
+// Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx ends
+// before the node's goroutine takes them: then nothing is published, then or later, and Publish
+// returns ctx's error.
 func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error) {
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {
@@ -328,7 +364,7 @@ func (n *WaggleNode) Publish(ctx context.Context, segs []*ethpb.ExecutionPayload
 		}
 		shards = append(shards, c)
 	}
-	return n.publish(ctx, shards, nil)
+	return n.publish(ctx, seacast.TypePayload, shards, nil)
 }
 
 // PublishAggregate frames the aggregate's chunks and calls open before publishing on the node's goroutine.
@@ -344,21 +380,43 @@ func (n *WaggleNode) PublishAggregate(ctx context.Context, segs []*segments.Segm
 		}
 		shards = append(shards, c)
 	}
-	return n.publish(ctx, shards, open)
+	return n.publish(ctx, TypeAggregate, shards, open)
 }
 
-func (n *WaggleNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
-	var res seacast.PublishResult
-	var late error
-	err := n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
-		if late = ctx.Err(); late == nil && (open == nil || open()) {
-			res = node.Publish(now, seacast.PublishInput{Shards: shards})
-		}
-	})
-	if err == nil {
-		err = late
+// publish runs the node's publish of shards of type t, after open if not nil, on the node's
+// goroutine, as the gossipsub driver's Do runs a call on the router's loop: if ctx ends before the
+// goroutine takes it, it never runs and publish returns ctx's error, and t's place stays taken
+// until the goroutine has passed the call; once the goroutine has taken it, publish waits for it and
+// reports what it did.
+func (n *WaggleNode) publish(ctx context.Context, t seacast.TypeID, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
+	if err := ctx.Err(); err != nil {
+		return seacast.PublishResult{}, err
 	}
-	return res, err
+	var res seacast.PublishResult
+	var taken atomic.Bool
+	ran := make(chan error, 1)
+	go func() {
+		ran <- n.b.Driver().Do(func(node *seacast.Node[peer.ID], now time.Time) {
+			if !taken.CompareAndSwap(false, true) {
+				return // the caller gave up first
+			}
+			if open == nil || open() {
+				res = node.Publish(now, seacast.PublishInput{Shards: shards})
+			}
+		})
+	}()
+	select {
+	case err := <-ran:
+		return res, err
+	case <-ctx.Done():
+		if taken.CompareAndSwap(false, true) {
+			if pl := n.waiting[t]; pl != nil {
+				pl.queue(ran)
+			}
+			return seacast.PublishResult{}, ctx.Err()
+		}
+		return res, <-ran
+	}
 }
 
 // AdvanceSlot moves the node's live window and expires the aggregate groups whose slot ended.

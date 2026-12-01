@@ -1,11 +1,26 @@
 package segmentgossip
 
 import (
+	"time"
+
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/bindings/gossipsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+// HoldLoop keeps n's goroutine busy until release is called. For tests.
+func HoldLoop(n *WaggleNode) (release func()) {
+	held, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		_ = n.b.Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
+			close(held)
+			<-done
+		})
+	}()
+	<-held
+	return func() { close(done) }
+}
 
 // PutOffCount is the number of writes of root's group the type holds put off now; 0 without a
 // record. For tests.

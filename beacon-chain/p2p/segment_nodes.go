@@ -365,24 +365,14 @@ func (s *Service) reserveSegmentPublish(ctx context.Context, digest [4]byte, t s
 	return n, release, nil
 }
 
-// awaitSegmentPublish keeps the caller's deadline and holds the reservation until the publish returns.
+// awaitSegmentPublish runs the publish, holding the reservation until it returns, and reports what it
+// did. Either node's publish keeps the caller's deadline: one the node took before ctx ended reports
+// its outcome, which a wait that ended at the deadline would lose, and one it didn't take never runs.
 func awaitSegmentPublish(ctx context.Context, release func(), publish func() (bool, error)) (bool, error) {
-	type published struct {
-		sent bool
-		err  error
+	sent, err := publish()
+	release()
+	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return false, errors.Wrap(ErrSegmentsNotEnqueued, "the node did not take the group in time")
 	}
-	out := make(chan published, 1)
-	go func() {
-		sent, err := publish()
-		release()
-		out <- published{sent, err}
-	}()
-	select {
-	case p := <-out:
-		if ctx.Err() == nil || !errors.Is(p.err, ctx.Err()) {
-			return p.sent, p.err
-		}
-	case <-ctx.Done():
-	}
-	return false, errors.Wrap(ErrSegmentsNotEnqueued, "the node did not take the group in time")
+	return sent, err
 }
