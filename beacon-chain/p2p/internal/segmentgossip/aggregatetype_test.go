@@ -103,7 +103,8 @@ func TestAggregateTypeRecord(t *testing.T) {
 // The first chunk of a group written to a peer decompresses to u16 LE len(claim) || claim ||
 // frame, 2,799 on minimal; the second chunk to the same peer starts 0x0000, the frame alone. Another
 // peer gets the claim with its own first chunk. What the node received, a copy with the claim or
-// without, makes no difference.
+// without, makes no difference. After the driver's word that a peer may lack what was written to it
+// (Linked), the next chunk to that peer carries the claim again, and another peer's still doesn't.
 func TestAggregateTypeWritesTheClaimFirst(t *testing.T) {
 	for _, claimedStored := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stored with the claim at even indices %v", claimedStored), func(t *testing.T) {
@@ -120,6 +121,13 @@ func TestAggregateTypeWritesTheClaimFirst(t *testing.T) {
 			require.DeepEqual(t, segmentgossip.Attach(nil, s.frames[1]), second)
 			require.DeepEqual(t, segmentgossip.Attach(s.claim, s.frames[1]), s.write(t, 1, q))
 			require.DeepEqual(t, segmentgossip.Attach(nil, s.frames[0]), s.write(t, 0, q))
+
+			la, ok := s.a.(gossipsub.LinkAware)
+			require.Equal(t, true, ok, "the gossip aggregates are told of new links")
+			la.Linked(p)
+			require.DeepEqual(t, segmentgossip.Attach(s.claim, s.frames[0]), s.write(t, 0, p))
+			require.DeepEqual(t, segmentgossip.Attach(nil, s.frames[1]), s.write(t, 1, p))
+			require.DeepEqual(t, segmentgossip.Attach(nil, s.frames[1]), s.write(t, 1, q))
 		})
 	}
 }

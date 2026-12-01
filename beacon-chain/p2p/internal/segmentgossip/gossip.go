@@ -352,7 +352,10 @@ type gossipAggregate struct {
 	x *waggleAggregateType
 }
 
-var _ gossipsub.Attached = gossipAggregate{}
+var (
+	_ gossipsub.Attached  = gossipAggregate{}
+	_ gossipsub.LinkAware = gossipAggregate{}
+)
 
 // errAggregateMessage is a message on the aggregate topic that is no chunk.
 var errAggregateMessage = errors.New("segmentgossip: not an aggregate chunk")
@@ -409,6 +412,11 @@ func (a gossipAggregate) Read(p peer.ID, data []byte) (seacast.Chunk, bool, erro
 func (a gossipAggregate) Offerable(g seacast.GroupID) bool { return a.x.Offerable(g) }
 
 func (a gossipAggregate) Told(g seacast.GroupID, p peer.ID) { a.x.Told(g, p) }
+
+// Linked is the driver's word that p may lack what was written to it, at a new link to p or after a
+// write to p failed: the next chunk of each group written to p carries the group's claim again, as
+// on Waggle.
+func (a gossipAggregate) Linked(p peer.ID) { a.x.Linked(p) }
 
 // Places says whether the type met key's group (Known): a WANT or a holding of it is the aggregates'.
 func (a gossipAggregate) Places(key [32]byte) bool { return a.x.t.Known(string(key[:])) }
