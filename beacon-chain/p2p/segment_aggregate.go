@@ -106,7 +106,8 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // has no claim (aggregation bits over 257 bytes), when a group that passed its level 2 has every
 // vote of its claim (Covered), or when its group was freed lately. A group the path already
 // records was published before, or came from a peer: its chunks are not sent again, and it counts
-// as sent, as in Silver. Otherwise the group opens settled and not held, and every chunk goes out with
+// as sent, as in Silver, unless our own publish of it put none of its chunks out: then the caller
+// sends it whole. Otherwise the group opens settled and not held, and every chunk goes out with
 // the claim to a peer not yet told of the group, through the aggregate type's write on either
 // binding. ErrSegmentsNoPeers reports no node at the digest, or a node without peers, before the group
 // opens; ErrSegmentsNotEnqueued a group the node pushed to no peer, or did not take: ctx ended first,
@@ -135,8 +136,8 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 		return false, fmt.Errorf("could not segment aggregate: %w", err)
 	}
 	root := string(segs[0].Group)
-	if _, recorded := t.TopicOf(root); recorded {
-		return true, nil
+	if recorded, sent := t.Sent(root); recorded {
+		return sent, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, segmentBatchDeadline)
@@ -183,27 +184,35 @@ func (s *Service) broadcastAggregateSegmentsNode(ctx context.Context, digest [4]
 	if err != nil {
 		return false, err
 	}
+	root := string(segs[0].Group)
 	return awaitSegmentPublish(ctx, release, func() (bool, error) {
-		var opened, recorded bool
+		var opened, counted bool
 		res, err := n.PublishAggregate(ctx, segs, func() bool {
 			opened = open()
 			if !opened {
-				_, recorded = s.segmentAggregateType.TopicOf(string(segs[0].Group))
+				_, counted = s.segmentAggregateType.Sent(root)
 			}
 			return opened
 		})
-		if errors.Is(err, segmentgossip.ErrNotSent) {
-			return false, fmt.Errorf("%w: no peer's queue on %s took a chunk in time", ErrSegmentsNotEnqueued, s.segmentBinding())
-		}
-		if err != nil {
-			return false, fmt.Errorf("could not publish aggregate segments on %s: %w", s.segmentBinding(), err)
-		}
 		if !opened {
-			return recorded, nil
+			if err != nil {
+				return false, fmt.Errorf("could not publish aggregate segments on %s: %w", s.segmentBinding(), err)
+			}
+			return counted, nil
 		}
-		if res.Refused || res.PeersAdmitted == 0 {
-			return false, ErrSegmentsNotEnqueued
+		// The publish opened the group's record: if none of its chunks went out, the record says so,
+		// and a later publish of the group doesn't count it as sent.
+		switch {
+		case errors.Is(err, segmentgossip.ErrNotSent):
+			err = fmt.Errorf("%w: no peer's queue on %s took a chunk in time", ErrSegmentsNotEnqueued, s.segmentBinding())
+		case err != nil:
+			err = fmt.Errorf("could not publish aggregate segments on %s: %w", s.segmentBinding(), err)
+		case res.Refused || res.PeersAdmitted == 0:
+			err = ErrSegmentsNotEnqueued
+		default:
+			return true, nil
 		}
-		return true, nil
+		s.segmentAggregateType.MarkUnsent(root)
+		return false, err
 	})
 }

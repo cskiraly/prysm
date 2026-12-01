@@ -28,8 +28,8 @@ import (
 // them. When peered, a second such service is its peer, and the chunks that reach the peer's level 1
 // for aggregates come out of the channel returned, in their order. The peer runs the hooks, as every
 // node on the segment topics does: the source's pushes after a link's lead follow the peer's WANTs,
-// which a router without the hooks does not send.
-func aggregatePublisher(t *testing.T, peered bool) (*Service, string, <-chan []byte) {
+// which a router without the hooks does not send. extra is the publisher's router options.
+func aggregatePublisher(t *testing.T, peered bool, extra ...pubsub.Option) (*Service, string, <-chan []byte) {
 	t.Helper()
 	seacastGenesisConfig(t)
 	t.Cleanup(features.InitWithReset(&features.Flags{
@@ -37,7 +37,7 @@ func aggregatePublisher(t *testing.T, peered bool) (*Service, string, <-chan []b
 		EnableSegmentedAggregateGossip: true,
 		SeacastUplinkMbps:              100,
 	}))
-	svc := driverService(t, 33)
+	svc := driverService(t, 33, extra...)
 	digest, err := svc.currentForkDigest()
 	require.NoError(t, err)
 	fullTopic := svc.aggregateSegmentTopic(digest)
@@ -263,4 +263,28 @@ func TestBroadcastAggregateSegmentsOurs(t *testing.T) {
 
 	_, ok = nextChunk(arrived, 500*time.Millisecond)
 	require.Equal(t, false, ok, "a chunk beyond our 0b0111's")
+}
+
+// TestBroadcastAggregateSegmentsRetryNothingSent: our aggregate whose publish put none of its chunks
+// out, every one over the router's size limit, opened its group's record, which says so: published
+// again, the aggregate does not count as sent, and the caller sends it whole.
+func TestBroadcastAggregateSegmentsRetryNothingSent(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	ctx := context.Background()
+	svc, _, _ := aggregatePublisher(t, true, pubsub.WithMaxMessageSize(200))
+
+	ours := testAggregatePQ(0b0111, 9)
+	want, err := segmentauth.SegmentMessagesForAggregate(ours, segmentauth.DefaultParams())
+	require.NoError(t, err)
+	root := string(want[0].Group)
+	chunked, err := svc.BroadcastAggregateSegments(ctx, ours)
+	require.ErrorIs(t, err, ErrSegmentsNotEnqueued)
+	require.Equal(t, false, chunked)
+	recorded, sent := svc.segmentAggregateType.Sent(root)
+	require.Equal(t, true, recorded, "our group's record")
+	require.Equal(t, false, sent, "our group counts as sent")
+
+	chunked, err = svc.BroadcastAggregateSegments(ctx, ours)
+	require.NoError(t, err)
+	require.Equal(t, false, chunked, "published again after none of its chunks went out")
 }
