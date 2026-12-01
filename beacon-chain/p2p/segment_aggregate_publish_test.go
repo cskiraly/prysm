@@ -25,8 +25,9 @@ import (
 // held, and every chunk carries the claim.
 
 // aggregatePublisher is a service with the aggregates' path, on a router whose allowlist holds the
-// aggregate segment topic at the node's digest, with one peer subscribed to it when peered.
-func aggregatePublisher(t *testing.T, peered bool) (*Service, string, *pubsub.Subscription) {
+// aggregate segment topic at the node's digest, with one peer subscribed to it when peered. extra is
+// the router's further options.
+func aggregatePublisher(t *testing.T, peered bool, extra ...pubsub.Option) (*Service, string, *pubsub.Subscription) {
 	t.Helper()
 	svc := &Service{
 		cfg:                   &Config{},
@@ -37,7 +38,7 @@ func aggregatePublisher(t *testing.T, peered bool) (*Service, string, *pubsub.Su
 	require.NoError(t, err)
 	fullTopic := fmt.Sprintf(AggregateAndProofSegmentTopicFormat, digest) + svc.Encoding().ProtocolSuffix()
 	filt := pubsub.NewAllowlistSubscriptionFilter(fullTopic)
-	p1 := p2ptest.NewTestP2PWithPubsubOptions(t, []pubsub.Option{pubsub.WithSubscriptionFilter(filt)})
+	p1 := p2ptest.NewTestP2PWithPubsubOptions(t, append([]pubsub.Option{pubsub.WithSubscriptionFilter(filt)}, extra...))
 	svc.host = p1.BHost
 	svc.pubsub = p1.PubSub()
 	svc.joinedTopics = map[string]*pubsub.Topic{}
@@ -207,4 +208,46 @@ func TestBroadcastAggregateSegmentsOurs(t *testing.T) {
 	_, err = sub.Next(c)
 	cancel()
 	require.NotNil(t, err, "a chunk beyond our 0b0111's")
+}
+
+// TestBroadcastAggregateSegmentsRetryNothingSent, under the forward-all rule, which covers no claim, so
+// that a republish reaches the group's record: our aggregate whose publish put none of its chunks
+// out, every one over the router's size limit, opened its group's record, which says so. Published
+// again, the aggregate does not count as sent, and the caller sends it whole. An aggregate whose
+// publish put its chunks out still counts as sent when published again, and none of its chunks goes
+// out again.
+func TestBroadcastAggregateSegmentsRetryNothingSent(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	ctx := context.Background()
+	forwardAll := func(svc *Service, topic string) {
+		svc.segmentAggregateType = segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{
+			Topics: []string{topic}, UplinkMbps: 100, CurrentSlot: func() uint64 { return 33 },
+			Rule: segmentgossip.AggregateRuleForwardAll,
+		})
+	}
+	svc, topic, _ := aggregatePublisher(t, true, pubsub.WithMaxMessageSize(200))
+	forwardAll(svc, topic)
+
+	ours := testAggregatePQ(0b0111, 9)
+	want, err := segmentauth.SegmentMessagesForAggregate(ours, segmentauth.DefaultParams())
+	require.NoError(t, err)
+	root := string(want[0].Group)
+	chunked, err := svc.BroadcastAggregateSegments(ctx, ours)
+	require.NotNil(t, err, "a publish whose chunks are over the size limit")
+	require.Equal(t, false, chunked)
+	recorded, sent := svc.segmentAggregateType.Sent(root)
+	require.Equal(t, true, recorded, "our group's record")
+	require.Equal(t, false, sent, "our group counts as sent")
+	chunked, err = svc.BroadcastAggregateSegments(ctx, ours)
+	require.NoError(t, err)
+	require.Equal(t, false, chunked, "published again after none of its chunks went out")
+
+	svc, topic, _ = aggregatePublisher(t, true)
+	forwardAll(svc, topic)
+	chunked, err = svc.BroadcastAggregateSegments(ctx, ours)
+	require.NoError(t, err)
+	require.Equal(t, true, chunked, "the first publish")
+	chunked, err = svc.BroadcastAggregateSegments(ctx, ours)
+	require.NoError(t, err)
+	require.Equal(t, true, chunked, "published again after its chunks went out")
 }

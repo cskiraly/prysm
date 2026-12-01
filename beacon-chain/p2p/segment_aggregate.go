@@ -111,7 +111,8 @@ func (s *Service) aggregateSegmentTopic(digest [4]byte) string {
 // has no claim (aggregation bits over 257 bytes), when a group that passed its level 2 has every
 // vote of its claim (Covered), or when its group was freed lately. A group the path already
 // records was published before, or came from a peer: its chunks are not sent again, and it counts
-// as sent, as in Silver. Otherwise the group opens settled and not held, and every chunk goes out with
+// as sent, as in Silver, unless our own publish of it put none of its chunks out: then the caller
+// sends it whole. Otherwise the group opens settled and not held, and every chunk goes out with
 // the claim to a peer not yet told of the group: through the router's write hook on gossipsub, through
 // the type's Write on Waggle. ErrSegmentsNoPeers reports a topic (or a Waggle node) without peers,
 // before the group opens, and ErrSegmentsNotEnqueued a batch that no peer's queue took. On Waggle,
@@ -141,8 +142,8 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 		return false, fmt.Errorf("could not segment aggregate: %w", err)
 	}
 	root := string(segs[0].Group)
-	if _, recorded := t.TopicOf(root); recorded {
-		return true, nil
+	if recorded, sent := t.Sent(root); recorded {
+		return sent, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, segmentBatchDeadline)
@@ -156,8 +157,19 @@ func (s *Service) BroadcastAggregateSegments(ctx context.Context, signed *ethpb.
 	span.SetAttributes(trace.StringAttribute("topic", fullTopic))
 	d := segs[0].Descriptor
 	count, threshold := int(d.Count), int(d.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
-	open := func() bool { return t.Open(root, fullTopic, claim, count, threshold, "") }
-	var sent bool
+	var opened, sent bool
+	open := func() bool {
+		opened = t.Open(root, fullTopic, claim, count, threshold, "")
+		return opened
+	}
+	// A publish that opened the group's record and put none of its chunks out says so in the record,
+	// so that a later publish of the group goes whole. Both paths return only once the open has run
+	// or never will.
+	defer func() {
+		if opened && !sent {
+			t.MarkUnsent(root)
+		}
+	}()
 	if s.segmentWaggle != nil {
 		sent, err = s.broadcastAggregateSegmentsWaggle(ctx, forkDigest, segs, open)
 		// A node without peers is no error of the publish: the span doesn't record it, as on gossipsub.
@@ -236,11 +248,11 @@ func (s *Service) broadcastAggregateSegmentsWaggle(ctx context.Context, digest [
 		return false, err
 	}
 	return awaitWagglePublish(ctx, func() (bool, error) {
-		var opened, recorded bool
+		var opened, counted bool
 		res, err := n.PublishAggregate(ctx, segs, func() bool {
 			opened = open()
 			if !opened {
-				_, recorded = s.segmentAggregateType.TopicOf(string(segs[0].Group))
+				_, counted = s.segmentAggregateType.Sent(string(segs[0].Group))
 			}
 			return opened
 		})
@@ -248,7 +260,7 @@ func (s *Service) broadcastAggregateSegmentsWaggle(ctx context.Context, digest [
 			return false, fmt.Errorf("could not publish aggregate segments on Waggle: %w", err)
 		}
 		if !opened {
-			return recorded, nil
+			return counted, nil
 		}
 		if res.Refused || res.PeersAdmitted == 0 {
 			return false, ErrSegmentsNotEnqueued

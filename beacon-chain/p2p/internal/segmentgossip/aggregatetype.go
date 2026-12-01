@@ -65,6 +65,8 @@ type aggregateGroup struct {
 	// held is the rule's word that the group is not forwarded: its chunks are not written to peers,
 	// and it is not offered. settled is that its level 2 ran, or that it is our own.
 	held, settled bool
+	// unsent is that our own publish of the group put none of its chunks out (MarkUnsent).
+	unsent bool
 	// putOff is the writes put off while the group is held before its level 2, at most
 	// aggregatePutOffs, given back when the rule lets the group go.
 	putOff []pubsub.SeacastPutOff
@@ -582,6 +584,25 @@ func (t *AggregateType) Store() pubsub.CellStore { return t.store }
 
 func (*AggregateType) DerivedInterest(string, pubsub.NodeID, pubsub.Join) ([]uint32, bool) {
 	return nil, false
+}
+
+// MarkUnsent records that our own publish of root's group, which opened its record, put none of
+// its chunks out: a later publish of the group doesn't count it as sent (Sent).
+func (t *AggregateType) MarkUnsent(root string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if g, ok := t.groups[root]; ok {
+		g.unsent = true
+	}
+}
+
+// Sent says whether root's group is recorded, and whether it counts as sent: a group that came from
+// a peer, or that our own publish put out; not one whose publish put none of its chunks out.
+func (t *AggregateType) Sent(root string) (recorded, sent bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	g, ok := t.groups[root]
+	return ok, ok && !g.unsent
 }
 
 // SlotOf is the wall slot of the group's first chunk, once recorded.
