@@ -430,8 +430,9 @@ func (*waggleType) Authenticable(seacast.GroupID) bool { return true }
 func (x *waggleType) SlotOf(g seacast.GroupID) (uint64, bool) { return x.t.SlotOf(rootOf(g)) }
 
 // Verify is level 1, the accept path's verdict. A chunk the accept path ignores is ignored by the node
-// too (VerdictIgnore): it goes without a fault for the peer, and a later copy of it goes no further. A
-// chunk that is not a payload segment is rejected.
+// too (VerdictIgnore): it goes without a fault for the peer and counts as the peer's answer, and a
+// later copy of it is checked again, since the reason to ignore it may have passed. A chunk that is
+// not a payload segment is rejected.
 func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	seg, err := SegmentOfChunk(c)
 	if err != nil {
