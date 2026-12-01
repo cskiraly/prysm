@@ -1,9 +1,9 @@
 # SEACAST's payload path on pq-devnet-1
 
-This branch carries SEACAST's payload path: the execution payload envelope is cut into chunks and spread over
-gossipsub, through a fork of go-libp2p-pubsub vendored in `third_party/go-libp2p-pubsub`. The path was first written
-on `develop`. This note records where this branch differs from that version and the choices behind each difference,
-so that each can be reviewed and undone.
+This branch carries SEACAST's payload path: the execution payload envelope is cut into chunks, which a SEACAST node
+spreads on the segment topic. The node is seacast-go's, run over gossipsub or, with `--seacast-waggle`, over Waggle
+(item 7 below). The path was first written on `develop`. This note records where this branch differs from that
+version and the choices behind each difference, so that each can be reviewed and undone.
 
 Every choice below can be undone. Where the undo isn't obvious, the note says how.
 
@@ -77,6 +77,12 @@ path changes:
    `develop`'s code did the same.
 6. **With the segment path, no envelope goes out whole, Gloas or PQ, unless `--seacast-whole-copies` asks for it.** The
    segment path carries both types (below), so the pending queue rebroadcasts no envelope whole by default.
+7. **seacast-go's bindings run the node, not the fork's router.** On `develop`, the go-libp2p-pubsub fork in
+   `third_party/go-libp2p-pubsub` imports seacast-go, and its router runs the node. Here the fork is upstream v0.19.0
+   and 13 commits that add router hooks, and it knows nothing of SEACAST. Without `--seacast-waggle`, seacast-go's
+   gossipsub binding runs one node per fork digest inside the router, through those hooks. With it, seacast-go's
+   Waggle binding runs the node, and the two modes share Prysm's side. Sync joins the digest's node and no longer
+   subscribes to the segment topics itself. The change came in `5d46af099b` (gossipsub) and `bc66076055` (Waggle).
 
 ## The PQ envelope on the segment path
 
@@ -91,8 +97,8 @@ SEACAST carries it as it carries a Gloas one:
   the fork's epoch, and the envelope topic's type at that epoch is the one decoded (PQ from `PQ_FORK_EPOCH`, Gloas
   before it). The type follows the digest, not the node's clock, so a group published just before a fork boundary
   decodes as its own fork's envelope. Bytes that don't decode as that type are rejected.
-- **Unchanged.** The segment topic, its message ids, the first-seen authority and the router's payload type carry
-  bytes and don't depend on the envelope's type. The envelope's own checks, its import and the relay with whole
+- **Unchanged.** The segment topic, its message ids, the first-seen authority and the node's payload type
+  (`segmentgossip.PayloadType`) carry bytes and don't depend on the envelope's type. The envelope's own checks, its import and the relay with whole
   copies are `pq-devnet-0`'s, which take either type.
 
 Tests: `TestSegmentMessagesForEnvelopePQ`, `TestSegmentValidatorTypeFollowsTheDigest`,
@@ -108,3 +114,9 @@ relays it whole once, and the pending queue rebroadcasts it whole. The earlier `
 made segments only an opt-in, is gone on this branch; `seacast-devnet-clean` keeps it. Tests:
 `TestConfigureBeaconChain_SeacastWholeCopies`, and the publish, relay and rebroadcast tests above, each run in both
 modes.
+
+## What else this branch carries
+
+The PQ signature aggregates go as chunks too, under `--enable-segmented-aggregate-gossip`, as pq-silver sends them.
+`develop` has no such path, so this note records no difference for it. [seacast.md](seacast.md) says how to build and
+run this branch, with both types over gossipsub or Waggle, and what was tested.
