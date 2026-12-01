@@ -271,3 +271,29 @@ func TestPayloadDecodeRelabelledRoot(t *testing.T) {
 	require.Equal(t, int64(1), typ.Counts().Relabelled.Load())
 	require.Equal(t, int64(0), typ.Counts().Failed.Load())
 }
+
+// TestPayloadDecodeRelabelledFaultyFails: a relabelled root doesn't spare a group whose held segments
+// don't make it. With one held segment relabelled and another's data changed, every decode fails and
+// none counts as relabelled; fifty nodes each decode once, since each decode reads its held segments
+// in a new map order.
+func TestPayloadDecodeRelabelledFaultyFails(t *testing.T) {
+	d := newDecodeGroup(t, 12*4096, true)
+	order := rand.New(rand.NewPCG(9, 2)).Perm(d.n)
+	other, ok := proto.Clone(d.segs[order[0]]).(*ethpb.ExecutionPayloadSegment)
+	require.Equal(t, true, ok)
+	other.BeaconBlockRoot = bytes.Repeat([]byte{0x0e}, 32)
+	d.segs[order[0]] = other
+	bad, ok := proto.Clone(d.segs[order[1]]).(*ethpb.ExecutionPayloadSegment)
+	require.Equal(t, true, ok)
+	bad.Data[0] ^= 0xff
+	d.segs[order[1]] = bad
+	for i := range 50 {
+		typ, x := d.node()
+		dec, _ := decoderOf(t, x)
+		held := d.receive(t, x, order[:d.k])
+		_, ok := dec.Decode(d.g, held)()
+		require.Equal(t, false, ok, "decode %d", i)
+		require.Equal(t, int64(1), typ.Counts().Failed.Load(), "decode %d", i)
+		require.Equal(t, int64(0), typ.Counts().Relabelled.Load(), "decode %d", i)
+	}
+}

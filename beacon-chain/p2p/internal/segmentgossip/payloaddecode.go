@@ -33,10 +33,11 @@ type DecodeCounts struct {
 	// Failed counts the decodes whose held segments do not make the group: the decode fails, and the
 	// node drops the group (seacast.md §4.6's drop_group).
 	Failed atomic.Int64
-	// Relabelled counts the decodes whose held segments disagree on the block root, which neither the
-	// group's key nor a segment's proof binds: a relay can hand the node a segment under another root.
-	// The decode rebuilds nothing and fails nothing, so a relabelled segment costs the node its repair
-	// push, not the group (seacast-lite.md §4.6 leaves relabelled copies open).
+	// Relabelled counts the decodes whose held segments make the group but disagree on the block root,
+	// which neither the group's key nor a segment's proof binds: a relay can hand the node a segment
+	// under another root. The decode rebuilds nothing and fails nothing, so a relabelled segment costs
+	// the node its repair push, not the group (seacast-lite.md §4.6 leaves relabelled copies open). A
+	// group whose held segments don't make it fails whatever their roots.
 	Relabelled atomic.Int64
 }
 
@@ -134,7 +135,7 @@ func rebuildMissing(group string, segs map[uint32]*ethpb.ExecutionPayloadSegment
 	var d *segments.Descriptor
 	var h segments.Hasher
 	var data [][]byte
-	held := 0
+	held, relabelled := 0, false
 	for i, pb := range segs {
 		m, mh, err := segments.FromProto(pb)
 		if err != nil {
@@ -153,8 +154,9 @@ func rebuildMissing(group string, segs map[uint32]*ethpb.ExecutionPayloadSegment
 			return nil, fmt.Errorf("%w: held segments disagree on the slot", errDecode)
 		} else if !bytes.Equal(m.BeaconBlockRoot, first.BeaconBlockRoot) {
 			// The block root is not bound, so a relay can relabel a segment, and the held segments
-			// cannot all be rebuilt as the source's.
-			return nil, errRelabelled
+			// cannot all be rebuilt as the source's. Every other check still runs, so the answer
+			// doesn't depend on the order the held segments are read in.
+			relabelled = true
 		}
 		if m.Index != i || int(i) >= len(data) {
 			return nil, fmt.Errorf("%w: segment %d held under index %d", errDecode, m.Index, i)
@@ -184,6 +186,11 @@ func rebuildMissing(group string, segs map[uint32]*ethpb.ExecutionPayloadSegment
 	}
 	if len(cut) != len(data) || !sameDescriptor(d, cut[0].Descriptor) {
 		return nil, fmt.Errorf("%w: the rebuilt group is not the committed one", errDecode)
+	}
+	if relabelled {
+		// The held segments make the group, under more than one block root: rebuild nothing rather
+		// than choose one.
+		return nil, errRelabelled
 	}
 	if err := segments.WithContext(cut, h, first.Slot, first.BeaconBlockRoot); err != nil {
 		return nil, fmt.Errorf("%w: %w", errDecode, err)
