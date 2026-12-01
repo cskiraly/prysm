@@ -25,7 +25,13 @@ type decodeGroup struct {
 	n, k int
 }
 
-func newDecodeGroup(t *testing.T, size int, coded bool) *decodeGroup {
+func newDecodeGroup(t testing.TB, size int, coded bool) *decodeGroup {
+	t.Helper()
+	return newDecodeGroupOf(t, size, segments.Layout{SegmentSize: 4096}, coded)
+}
+
+// newDecodeGroupOf is newDecodeGroup with l's segment size and encoding.
+func newDecodeGroupOf(t testing.TB, size int, l segments.Layout, coded bool) *decodeGroup {
 	t.Helper()
 	msg := make([]byte, size)
 	rng := rand.New(rand.NewPCG(uint64(size), 1))
@@ -34,11 +40,11 @@ func newDecodeGroup(t *testing.T, size int, coded bool) *decodeGroup {
 	}
 	h, err := segments.HasherByID(segments.HashSHA256)
 	require.NoError(t, err)
-	parity := 0
+	l.Hasher = h
 	if coded {
-		parity = (size + 4095) / 4096
+		l.Parity = (size + l.SegmentSize - 1) / l.SegmentSize
 	}
-	cut, err := segments.Build(msg, segments.Layout{SegmentSize: 4096, Hasher: h, Parity: parity})
+	cut, err := segments.Build(msg, l)
 	require.NoError(t, err)
 	require.NoError(t, segments.WithContext(cut, h, 7, bytes.Repeat([]byte{0xbe}, 32)))
 	d := &decodeGroup{n: len(cut), k: int(cut[0].Descriptor.Required()), root: string(cut[0].Group)}
@@ -68,7 +74,7 @@ func (d *decodeGroup) node() (*segmentgossip.PayloadType, seacast.ObjectType) {
 }
 
 // receive has x pass level 1 on the segments at idx, in that order.
-func (d *decodeGroup) receive(t *testing.T, x seacast.ObjectType, idx []int) []uint32 {
+func (d *decodeGroup) receive(t testing.TB, x seacast.ObjectType, idx []int) []uint32 {
 	t.Helper()
 	held := make([]uint32, 0, len(idx))
 	for _, i := range idx {
@@ -80,7 +86,7 @@ func (d *decodeGroup) receive(t *testing.T, x seacast.ObjectType, idx []int) []u
 	return held
 }
 
-func decoderOf(t *testing.T, x seacast.ObjectType) (seacast.Decoder, seacast.DecodePolicy) {
+func decoderOf(t testing.TB, x seacast.ObjectType) (seacast.Decoder, seacast.DecodePolicy) {
 	t.Helper()
 	d, ok := x.(seacast.Decoder)
 	require.Equal(t, true, ok)
@@ -218,4 +224,30 @@ func TestPayloadHeldGoesWithTheWindow(t *testing.T) {
 	d.receive(t, x, order[d.k+1:])
 	require.Equal(t, false, pol.DecodeAtK(d.g))
 	require.Equal(t, 0, typ.HeldCount(d.root), "keeps segments that arrive past the window")
+}
+
+// BenchmarkPayloadDecode is the decode's work from K held segments of a coded group at the payload's
+// layout (segmentauth.DefaultParams: 16 KiB segments, snappy, as many parity segments as data ones),
+// for payloads of random bytes: what a node spends off its goroutine before it pushes what it
+// rebuilt.
+func BenchmarkPayloadDecode(b *testing.B) {
+	for _, size := range []int{512 << 10, 1 << 20, 2 << 20} {
+		b.Run(fmt.Sprintf("%d KiB", size>>10), func(b *testing.B) {
+			d := newDecodeGroupOf(b, size, segments.Layout{SegmentSize: 16 << 10, Encoding: segments.EncodingSnappy}, true)
+			order := rand.New(rand.NewPCG(7, 2)).Perm(d.n)[:d.k]
+			b.ReportMetric(float64(d.k), "K")
+			for range b.N {
+				b.StopTimer()
+				_, x := d.node()
+				dec, _ := decoderOf(b, x)
+				held := d.receive(b, x, order)
+				work := dec.Decode(d.g, held)
+				b.StartTimer()
+				cells, ok := work()
+				if !ok || len(cells) != d.n-d.k {
+					b.Fatalf("the decode gave %d cells, ok %v", len(cells), ok)
+				}
+			}
+		})
+	}
 }
