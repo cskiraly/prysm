@@ -251,3 +251,23 @@ func BenchmarkPayloadDecode(b *testing.B) {
 		})
 	}
 }
+
+// TestPayloadDecodeRelabelledRoot: the key and the proof bind no block root, so a relay can hand a node
+// one of its first K segments under another root, which level 1 takes where the node doesn't know that
+// block. The decode then rebuilds nothing and fails nothing, so the node doesn't drop the group.
+func TestPayloadDecodeRelabelledRoot(t *testing.T) {
+	d := newDecodeGroup(t, 12*4096, true)
+	typ, x := d.node()
+	dec, _ := decoderOf(t, x)
+	order := rand.New(rand.NewPCG(8, 2)).Perm(d.n)
+	other, ok := proto.Clone(d.segs[order[0]]).(*ethpb.ExecutionPayloadSegment)
+	require.Equal(t, true, ok)
+	other.BeaconBlockRoot = bytes.Repeat([]byte{0x0e}, 32)
+	d.segs[order[0]] = other
+	held := d.receive(t, x, order[:d.k])
+	cells, ok := dec.Decode(d.g, held)()
+	require.Equal(t, true, ok, "a relabelled root fails the decode, and the node drops the group")
+	require.Equal(t, 0, len(cells))
+	require.Equal(t, int64(1), typ.Counts().Relabelled.Load())
+	require.Equal(t, int64(0), typ.Counts().Failed.Load())
+}

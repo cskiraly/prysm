@@ -33,6 +33,11 @@ type DecodeCounts struct {
 	// Failed counts the decodes whose held segments do not make the group: the decode fails, and the
 	// node drops the group (seacast.md §4.6's drop_group).
 	Failed atomic.Int64
+	// Relabelled counts the decodes whose held segments disagree on the block root, which neither the
+	// group's key nor a segment's proof binds: a relay can hand the node a segment under another root.
+	// The decode rebuilds nothing and fails nothing, so a relabelled segment costs the node its repair
+	// push, not the group (seacast-lite.md §4.6 leaves relabelled copies open).
+	Relabelled atomic.Int64
 }
 
 // Counts is the type's decode counts.
@@ -42,6 +47,8 @@ var (
 	errDecode = errors.New("payload decode")
 	// errShort is a decode with fewer than K held segments, which rebuilds nothing.
 	errShort = fmt.Errorf("%w: fewer than K held segments", errDecode)
+	// errRelabelled is a decode whose held segments disagree on the block root, which rebuilds nothing.
+	errRelabelled = fmt.Errorf("%w: held segments disagree on the block root", errDecode)
 )
 
 // NoteHeld keeps a segment that passed level 1, for the decode of its group: the first K of a coded
@@ -88,7 +95,8 @@ func (t *PayloadType) DecodeAtK(root string) bool {
 // publisher cut them, gives the cut the held segments' slot, block root and group key, checks that the
 // cut is the group's, and returns the segments at the indices the node does not hold, as the node's
 // chunks. So each rebuilt chunk is byte for byte the source's. Held segments that don't make the group
-// fail the decode. A decode with fewer than K held segments rebuilds nothing (Short).
+// fail the decode. A decode with fewer than K held segments (Short), or with held segments that
+// disagree on the block root (Relabelled), rebuilds nothing and fails nothing.
 func (t *PayloadType) Decode(root string, held []uint32) func() (map[uint32]seacast.Chunk, bool) {
 	var segs map[uint32]*ethpb.ExecutionPayloadSegment
 	t.mu.Lock()
@@ -106,6 +114,9 @@ func (t *PayloadType) Decode(root string, held []uint32) func() (map[uint32]seac
 		switch {
 		case errors.Is(err, errShort):
 			t.counts.Short.Add(1)
+			return map[uint32]seacast.Chunk{}, true
+		case errors.Is(err, errRelabelled):
+			t.counts.Relabelled.Add(1)
 			return map[uint32]seacast.Chunk{}, true
 		case err != nil:
 			t.counts.Failed.Add(1)
@@ -137,10 +148,13 @@ func rebuildMissing(group string, segs map[uint32]*ethpb.ExecutionPayloadSegment
 			data = make([][]byte, d.Count)
 		} else if !sameDescriptor(d, m.Descriptor) {
 			return nil, fmt.Errorf("%w: held segments disagree on the descriptor", errDecode)
-		} else if m.Slot != first.Slot || !bytes.Equal(m.BeaconBlockRoot, first.BeaconBlockRoot) {
-			// The key binds the slot, so held segments of one group name one slot; the block root is
-			// not bound, and segments that disagree on it cannot all be rebuilt as the source's.
-			return nil, fmt.Errorf("%w: held segments disagree on the block", errDecode)
+		} else if m.Slot != first.Slot {
+			// The key binds the slot, so held segments of one group name one slot.
+			return nil, fmt.Errorf("%w: held segments disagree on the slot", errDecode)
+		} else if !bytes.Equal(m.BeaconBlockRoot, first.BeaconBlockRoot) {
+			// The block root is not bound, so a relay can relabel a segment, and the held segments
+			// cannot all be rebuilt as the source's.
+			return nil, errRelabelled
 		}
 		if m.Index != i || int(i) >= len(data) {
 			return nil, fmt.Errorf("%w: segment %d held under index %d", errDecode, m.Index, i)
