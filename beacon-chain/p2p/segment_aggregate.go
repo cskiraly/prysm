@@ -192,6 +192,9 @@ func (s *Service) broadcastAggregateSegmentsNode(ctx context.Context, digest [4]
 			}
 			return opened
 		})
+		if errors.Is(err, segmentgossip.ErrNotSent) {
+			return false, fmt.Errorf("%w: no peer's queue on %s took a chunk in time", ErrSegmentsNotEnqueued, s.segmentBinding())
+		}
 		if err != nil {
 			return false, fmt.Errorf("could not publish aggregate segments on %s: %w", s.segmentBinding(), err)
 		}

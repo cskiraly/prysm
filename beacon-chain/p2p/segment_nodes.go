@@ -26,6 +26,7 @@ import (
 type segmentNode interface {
 	Run(ctx context.Context) error
 	Peers() []peer.ID
+	PeersOf(t seacast.TypeID) []peer.ID
 	Reserve(t seacast.TypeID) (release func(), ok bool)
 	Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error)
 	PublishAggregate(ctx context.Context, segs []*segments.SegmentMessage, open func() bool) (seacast.PublishResult, error)
@@ -331,6 +332,9 @@ func (s *Service) broadcastSegmentsNode(ctx context.Context, digest [4]byte, pla
 	s.SegmentGroupSeen(bytesutil.ToBytes32(segs[0].Group), place, count, threshold)
 	_, err = awaitSegmentPublish(ctx, release, func() (bool, error) {
 		res, err := n.Publish(ctx, pbs)
+		if errors.Is(err, segmentgossip.ErrNotSent) {
+			return false, errors.Wrapf(ErrSegmentsNotEnqueued, "no peer's queue on %s took a chunk in time", s.segmentBinding())
+		}
 		if err != nil {
 			return false, errors.Wrapf(err, "could not publish payload segments on %s", s.segmentBinding())
 		}
@@ -343,11 +347,12 @@ func (s *Service) broadcastSegmentsNode(ctx context.Context, digest [4]byte, pla
 }
 
 // reserveSegmentPublish takes the place of type t's publish on the node at digest, before the batch is
-// prepared: ErrSegmentsNoPeers when no node runs there or it has no link up, ErrSegmentsNotEnqueued when
-// ctx has ended or an earlier publish of t still waits for the node.
+// prepared: ErrSegmentsNoPeers when no node runs there or no peer can take t (PeersOf: on gossipsub,
+// t's topic has none; on Waggle, no link is up), ErrSegmentsNotEnqueued when ctx has ended or an
+// earlier publish of t still waits for the node.
 func (s *Service) reserveSegmentPublish(ctx context.Context, digest [4]byte, t seacast.TypeID) (segmentNode, func(), error) {
 	n := s.segmentNodeAt(digest)
-	if n == nil || len(n.Peers()) == 0 {
+	if n == nil || len(n.PeersOf(t)) == 0 {
 		return nil, nil, ErrSegmentsNoPeers
 	}
 	if ctx.Err() != nil {

@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -21,6 +23,11 @@ import (
 
 // ErrNodeStopped is a call to a node on gossipsub whose Run has returned.
 var ErrNodeStopped = errors.New("segmentgossip: the node on gossipsub stopped")
+
+// ErrNotSent is a publish that the node admitted to some peers' writer queues, while the router took
+// none of the group's chunks into a peer's queue before the caller's context ended: it refused every
+// write of one, a full queue's, say.
+var ErrNotSent = errors.New("segmentgossip: the router took no chunk of the group to a peer")
 
 // gossipBeat is the node's heartbeat on gossipsub: Waggle's without the relations' upkeep, since the
 // router keeps the mesh. gossipPace is the paced gossip's tick, as on Waggle.
@@ -35,7 +42,8 @@ var (
 type GossipNode struct {
 	d         *gossipsub.Driver
 	mux       *gossipsub.Mux
-	peers     func() []peer.ID
+	peers     func(topic string) []peer.ID // the router's peers of a topic
+	topics    map[seacast.TypeID]string
 	aggregate bool
 	heartbeat time.Duration
 	waiting   map[seacast.TypeID]chan struct{} // each type's one place for a publish that waits for the loop
@@ -49,9 +57,8 @@ type GossipNode struct {
 func (n *GossipNode) OnStop(f func()) { n.onStop = f }
 
 // NewGossipNode makes the node for the router whose hooks are mux. cfg.TopicName and the aggregates'
-// TopicName are the router's topics, which mux must claim. peers is the peers of the payload's
-// topic.
-func NewGossipNode(mux *gossipsub.Mux, peers func() []peer.ID, t *PayloadType, cfg WaggleConfig) (*GossipNode, error) {
+// TopicName are the router's topics, which mux must claim. peers is the router's peers of a topic.
+func NewGossipNode(mux *gossipsub.Mux, peers func(topic string) []peer.ID, t *PayloadType, cfg WaggleConfig) (*GossipNode, error) {
 	if mux == nil || peers == nil || t == nil || cfg.Verify == nil || cfg.TopicName == "" || cfg.Gossip.HeartbeatInterval/paceTicks <= 0 {
 		return nil, errors.New("segmentgossip: a node on gossipsub needs the mux, the topic's peers, the payload type, its topic, level 1 and a heartbeat")
 	}
@@ -66,8 +73,13 @@ func NewGossipNode(mux *gossipsub.Mux, peers func() []peer.ID, t *PayloadType, c
 		topics[TypeAggregate] = a.TopicName
 		attached = map[seacast.TypeID]gossipsub.Attached{TypeAggregate: gossipAggregate{registry.aggregate}}
 	}
+	node := WaggleNodeConfig(t.Params(), cfg)
+	// seacast.md §4.1's join_push, as the gossipsub path's router ran it: a peer the mesh grafts is
+	// offered what the node holds of the live groups, which the heartbeat's gossip no longer offers a
+	// mesh peer.
+	node.JoinPush = true
 	d := gossipsub.New(gossipsub.Config{
-		Node:     WaggleNodeConfig(t.Params(), cfg),
+		Node:     node,
 		Writer:   waggleWriter(registry, cfg.Counted),
 		Registry: registry,
 		Topics:   topics,
@@ -89,6 +101,7 @@ func NewGossipNode(mux *gossipsub.Mux, peers func() []peer.ID, t *PayloadType, c
 		d:         d,
 		mux:       mux,
 		peers:     peers,
+		topics:    topics,
 		aggregate: cfg.Aggregate != nil,
 		heartbeat: cfg.Gossip.HeartbeatInterval,
 		waiting:   waiting,
@@ -164,8 +177,28 @@ func (n *GossipNode) do(ctx context.Context, f func(*seacast.Node[peer.ID], time
 	return n.d.Do(ctx, f)
 }
 
-// Peers is the peers of the payload's topic.
-func (n *GossipNode) Peers() []peer.ID { return n.peers() }
+// Peers is the peers of the node's topics.
+func (n *GossipNode) Peers() []peer.ID {
+	var out []peer.ID
+	for _, typ := range slices.Sorted(maps.Keys(n.topics)) {
+		for _, p := range n.peers(n.topics[typ]) {
+			if !slices.Contains(out, p) {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// PeersOf is the peers of type t's topic, which a publish of t can reach, and none for a type the
+// node doesn't run.
+func (n *GossipNode) PeersOf(t seacast.TypeID) []peer.ID {
+	topic, ok := n.topics[t]
+	if !ok {
+		return nil
+	}
+	return n.peers(topic)
+}
 
 // Reserve takes type t's one place for a publish that waits for the router's loop, as WaggleNode's.
 func (n *GossipNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
@@ -203,14 +236,32 @@ func (n *GossipNode) PublishAggregate(ctx context.Context, segs []*segments.Segm
 	return n.publish(ctx, shards, open)
 }
 
+// publish publishes shards, one group's, once open allows it. Where the node admits the group to some
+// peers' writer queues, it waits until the router takes one of its chunks into a peer's queue, and
+// returns ErrNotSent if ctx ends first: a group no peer's queue took is not sent, as the gossipsub
+// path's router counted it.
 func (n *GossipNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
+	var sent <-chan struct{}
+	stop := func() {}
+	defer func() { stop() }()
 	err := n.do(ctx, func(node *seacast.Node[peer.ID], now time.Time) {
 		if open == nil || open() {
+			if len(shards) > 0 {
+				sent, stop = n.d.WatchSent(shards[0].Group)
+			}
 			res = node.Publish(now, seacast.PublishInput{Shards: shards})
 		}
 	})
-	return res, err
+	if err != nil || sent == nil || res.Refused || res.PeersAdmitted == 0 {
+		return res, err
+	}
+	select {
+	case <-sent:
+		return res, nil
+	case <-ctx.Done():
+		return res, ErrNotSent
+	}
 }
 
 // AdvanceSlot moves the node's live window and expires the aggregate groups whose slot ended. Before

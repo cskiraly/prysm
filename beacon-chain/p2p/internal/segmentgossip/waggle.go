@@ -295,6 +295,10 @@ func (n *WaggleNode) beat(ctx context.Context) {
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
+// PeersOf is Peers, whatever t: on Waggle, a publish of either type counts the peers whose links are
+// up.
+func (n *WaggleNode) PeersOf(seacast.TypeID) []peer.ID { return n.Peers() }
+
 // Reserve takes type t's one place for a publish that waits for the node's goroutine, and returns
 // the function that gives it back. It returns false while another publish of t holds the place, or
 // when the node doesn't run t. Each type has its own place, so that a payload's publish and an

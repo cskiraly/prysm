@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"slices"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
@@ -96,26 +95,21 @@ func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context,
 			}
 			subs = append(subs, sub)
 		}
-		handles := make([]*pubsub.Topic, 0, len(topics))
+		handles := make(map[string]*pubsub.Topic, len(topics))
 		for _, t := range topics {
 			handle, err := s.JoinTopic(t)
 			if err != nil {
 				cancelSubs()
 				return nil, errors.Wrapf(err, "could not join %s", t)
 			}
-			handles = append(handles, handle)
+			handles[t] = handle
 		}
-		// The node's peers are those on either topic.
-		peers := func() []peer.ID {
-			var out []peer.ID
-			for _, h := range handles {
-				for _, p := range h.ListPeers() {
-					if !slices.Contains(out, p) {
-						out = append(out, p)
-					}
-				}
+		// The node's peers on a topic are the router's.
+		peers := func(topic string) []peer.ID {
+			if h := handles[topic]; h != nil {
+				return h.ListPeers()
 			}
-			return out
+			return nil
 		}
 		n, err := segmentgossip.NewGossipNode(sd.mux, peers, s.segmentPayloadType, cfg)
 		if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/OffchainLabs/prysm/v7/config/features"
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
+	seacast "github.com/cskiraly/seacast-go"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
@@ -167,6 +168,34 @@ func TestBroadcastAggregateSegmentsNoPeers(t *testing.T) {
 	chunked, err := svc.BroadcastAggregateSegments(context.Background(), testAggregatePQ(0b1111, 7))
 	require.ErrorIs(t, err, ErrSegmentsNoPeers)
 	require.Equal(t, false, chunked)
+}
+
+// TestBroadcastAggregateSegmentsPayloadPeerOnly: a peer on the payload's topic alone takes no
+// aggregate. The publish is ErrSegmentsNoPeers before the group opens, as with no peer at all, so
+// that the caller sends the aggregate whole, and a later publish of it in the slot isn't answered
+// from the record of a group that reached no one.
+func TestBroadcastAggregateSegmentsPayloadPeerOnly(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	svc, _, _ := aggregatePublisher(t, false)
+	digest, err := svc.currentForkDigest()
+	require.NoError(t, err)
+	payloadOnly := driverService(t, 33)
+	require.NoError(t, payloadOnly.JoinSegmentGossip(digest, acceptAll, nil))
+	require.NoError(t, payloadOnly.host.Connect(t.Context(), peer.AddrInfo{ID: svc.host.ID(), Addrs: svc.host.Addrs()}))
+	require.Eventually(t, func() bool {
+		n := svc.segmentDriver.node(digest)
+		return n != nil && len(n.PeersOf(seacast.TypePayload)) == 1
+	}, 5*time.Second, 10*time.Millisecond, "the node did not see the payload's peer")
+	time.Sleep(2 * gossipSubHeartbeatInterval) // the mesh
+
+	ours := testAggregatePQ(0b1111, 10)
+	want, err := segmentauth.SegmentMessagesForAggregate(ours, segmentauth.DefaultParams())
+	require.NoError(t, err)
+	chunked, err := svc.BroadcastAggregateSegments(context.Background(), ours)
+	require.ErrorIs(t, err, ErrSegmentsNoPeers)
+	require.Equal(t, false, chunked)
+	_, recorded := svc.segmentAggregateType.TopicOf(string(want[0].Group))
+	require.Equal(t, false, recorded, "the group opened with no peer on the aggregates' topic")
 }
 
 // TestBroadcastAggregateSegmentsOurs: our own group opens settled and goes out whatever its votes

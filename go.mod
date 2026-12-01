@@ -111,7 +111,7 @@ require (
 require leanvm.org/go v0.19.0
 
 require (
-	github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130235149-1b539c579684
+	github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261201001704-20703fb8df4c
 	github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130173701-95f879cee14b
 	github.com/sukunrt/go-waggle v0.0.0-20261028121716-7c26a9dc20d1
 )
@@ -305,7 +305,7 @@ require (
 
 require (
 	github.com/coreos/go-systemd v0.0.0-20191104093116-d3cd4ed1dbcf
-	github.com/cskiraly/seacast-go v0.3.1-0.20261130235149-1b539c579684
+	github.com/cskiraly/seacast-go v0.3.1-0.20261201001704-20703fb8df4c
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/gballet/go-libpcsclite v0.0.0-20191108122812-4678299bea08 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect

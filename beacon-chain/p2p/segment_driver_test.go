@@ -1,9 +1,12 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,7 +42,7 @@ func seacastGenesisConfig(t *testing.T) {
 
 // driverService is a service on a loopback host of its own at slot, whose gossipsub router runs the
 // SEACAST hooks, as NewService builds it with the segment flags the caller set.
-func driverService(t *testing.T, slot uint64) *Service {
+func driverService(t *testing.T, slot uint64, extra ...pubsub.Option) *Service {
 	t.Helper()
 	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
 	require.NoError(t, err)
@@ -62,7 +65,7 @@ func driverService(t *testing.T, slot uint64) *Service {
 	opts, err := s.pubsubOptions()
 	require.NoError(t, err)
 	require.NotNil(t, s.segmentDriver)
-	s.pubsub, err = pubsub.NewGossipSub(ctx, h, opts...)
+	s.pubsub, err = pubsub.NewGossipSub(ctx, h, append(opts, extra...)...)
 	require.NoError(t, err)
 	t.Cleanup(s.segmentDriver.close)
 	return s
@@ -101,11 +104,12 @@ func driverServices(t *testing.T, count int) ([]*waggleService, [4]byte) {
 }
 
 // driverPeer is a service with the payload's segments on gossipsub at slot waggleTestSlot, its node
-// running at the current fork digest with waggleService's accept hook, and the digest. The config and
-// the flags are the caller's (driverServices').
-func driverPeer(t *testing.T) (*waggleService, [4]byte) {
+// running at the current fork digest with waggleService's accept hook, and the digest. extra goes to
+// its router after the service's own options. The config and the flags are the caller's
+// (driverServices').
+func driverPeer(t *testing.T, extra ...pubsub.Option) (*waggleService, [4]byte) {
 	t.Helper()
-	s := driverService(t, waggleTestSlot)
+	s := driverService(t, waggleTestSlot, extra...)
 	digest, err := s.currentForkDigest()
 	require.NoError(t, err)
 	reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
@@ -257,4 +261,80 @@ func chunkMessageIDs() pubsub.Option {
 		h := sha256.Sum256(m.GetData())
 		return string(h[:])
 	})
+}
+
+// connectDrivers connects b to a and waits until a's node at digest sees b, then for the mesh.
+func connectDrivers(t *testing.T, a, b *waggleService, digest [4]byte) {
+	t.Helper()
+	require.NoError(t, b.s.host.Connect(t.Context(), peer.AddrInfo{ID: a.s.host.ID(), Addrs: a.s.host.Addrs()}))
+	require.Eventually(t, func() bool {
+		n := a.s.segmentDriver.node(digest)
+		return n != nil && slices.Contains(n.Peers(), b.s.host.ID())
+	}, 5*time.Second, 20*time.Millisecond, "the node did not see the peer")
+	time.Sleep(2 * gossipSubHeartbeatInterval) // the mesh
+}
+
+// reached says whether w's accept hook ran on a segment of group within wait.
+func reached(w *waggleService, group []byte, wait time.Duration) bool {
+	for end := time.Now().Add(wait); ; time.Sleep(20 * time.Millisecond) {
+		w.mu.Lock()
+		n := w.groups[string(group)]
+		w.mu.Unlock()
+		if n > 0 || time.Now().After(end) {
+			return n > 0
+		}
+	}
+}
+
+// randomTestGroup is a coded group of count segments of size bytes of random data, threshold of
+// them needed: each segment's message stays about size bytes once compressed.
+func randomTestGroup(t *testing.T, count, threshold, size int, seed byte) []*segments.SegmentMessage {
+	t.Helper()
+	hasher, err := segments.HasherByID(segments.HashSHA256)
+	require.NoError(t, err)
+	msg := make([]byte, threshold*size)
+	_, err = rand.Read(msg)
+	require.NoError(t, err)
+	segs, err := segments.BuildCodedSegmentMessages(msg, size, count-threshold, hasher)
+	require.NoError(t, err)
+	require.NoError(t, segments.WithContext(segs, hasher, waggleTestSlot, bytes.Repeat([]byte{seed}, 32)))
+	return segs
+}
+
+// TestBroadcastSegmentsNotSent: the node admits a group to its peer while the router refuses every
+// write of one of its chunks (here each is over the router's message size limit, as a full queue
+// refuses them): the publish is ErrSegmentsNotEnqueued, so that the caller sends the envelope whole,
+// as the gossipsub path's router reported a batch no peer's queue took. A group of small segments
+// after it goes out, to the same peer.
+func TestBroadcastSegmentsNotSent(t *testing.T) {
+	seacastGenesisConfig(t)
+	t.Cleanup(features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100}))
+	src, digest := driverPeer(t, pubsub.WithMaxMessageSize(4096))
+	dst, _ := driverPeer(t)
+	connectDrivers(t, src, dst, digest)
+
+	big := randomTestGroup(t, 8, 4, 8192, 0xe6)
+	require.ErrorIs(t, src.s.BroadcastSegments(t.Context(), big), ErrSegmentsNotEnqueued)
+	require.Equal(t, false, reached(dst, big[0].Group, time.Second), "a chunk over the router's limit reached the peer")
+
+	small := waggleTestGroup(t, 8, 4, 0xe7)
+	require.NoError(t, src.s.BroadcastSegments(t.Context(), small))
+	require.Equal(t, true, reached(dst, small[0].Group, 5*time.Second), "the small group did not reach the peer")
+}
+
+// TestSegmentGossipJoinPush: a peer that joins the mesh after a group went by, once the heartbeat's
+// gossip no longer offers the group, is offered it on the graft (seacast.md §4.1's join_push, as the
+// gossipsub path's router ran it), and its accept hook runs on the group's segments.
+func TestSegmentGossipJoinPush(t *testing.T) {
+	svcs, digest := driverServices(t, 2)
+	src := svcs[0]
+	group := waggleTestGroup(t, 8, 4, 0xe8)
+	require.NoError(t, src.s.BroadcastSegments(t.Context(), group))
+	require.Equal(t, true, reached(svcs[1], group[0].Group, 5*time.Second), "the group did not reach the first peer")
+	// Past the heartbeat's gossip windows.
+	time.Sleep(time.Duration(gossipSubMcacheGossip+2) * gossipSubHeartbeatInterval)
+
+	late, _ := driverPeer(t)
+	connectDrivers(t, src, late, digest)
+	require.Equal(t, true, reached(late, group[0].Group, 5*time.Second), "the late peer was not offered the group on its graft")
 }
