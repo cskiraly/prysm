@@ -89,9 +89,12 @@ func CheckWaggleUplink(uplinkMbps int) error {
 // WaggleNodeConfig is the node's settings as the gossipsub path's router sets its node
 // (RouterOptions): the payload type's budgets, the pull's window, promise, park and budgets, the
 // paced gossip, the lifetimes, and the router's switches that apply to a node with relations of its
-// own. The relations take the mesh's sizes and no backoff after a PRUNE. Not set: the switches of a
-// host's mesh (JoinPush, JoinedByLink, ForwardPerID) and of a decode (PushRebuilt, DropTombstones),
-// which the Waggle node runs neither. The node's heartbeat is the WaggleNode's (HostHeartbeat).
+// own. The relations take the mesh's sizes and no backoff after a PRUNE. A decode's switches are set as
+// the router set them: the node pushes what a decode rebuilt (PushRebuilt, seacast.md §4.6's
+// push_rebuilt), and a failed decode expires its group (DropTombstones); they act where the binding
+// gives the node a decode worker. Not set: the switches of a host's mesh (JoinPush, JoinedByLink,
+// ForwardPerID), which the Waggle node doesn't run. The node's heartbeat is the WaggleNode's
+// (HostHeartbeat).
 func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
 	g := cfg.Gossip
 	// The node's holding lasts as long as the router's: the seen cache's lifetime, and at least the
@@ -147,6 +150,8 @@ func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
 		ParkTTL:                 parkTTL,
 		Heartbeat:               g.HeartbeatInterval,
 		DeferWindow:             p.DeferWindow,
+		PushRebuilt:             true,
+		DropTombstones:          true,
 		Counted:                 cfg.Counted,
 	}
 }
@@ -406,8 +411,9 @@ func (r waggleRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
 	return nil, false
 }
 
-// waggleType is the payload type as the node reads it, by the group's key. It has no level 2: the
-// driver runs no decode, so the node serves the chunks it received and decodes none.
+// waggleType is the payload type as the node reads it, by the group's key. Its level 2 is the payload
+// type's decode (seacast.Decoder, with seacast.DecodePolicy), which the node runs where its binding
+// gives it a decode worker; without one the node serves the chunks it received and decodes none.
 type waggleType struct {
 	t      *PayloadType
 	verify func(*ethpb.ExecutionPayloadSegment) ChunkVerdict
@@ -429,10 +435,26 @@ func (*waggleType) Authenticable(seacast.GroupID) bool { return true }
 // SlotOf is the slot the payload type keyed the group by, for the node's live window.
 func (x *waggleType) SlotOf(g seacast.GroupID) (uint64, bool) { return x.t.SlotOf(rootOf(g)) }
 
+// Decode is the payload type's decode of the group (PayloadType.Decode).
+func (x *waggleType) Decode(g seacast.GroupID, held []uint32) func() (map[uint32]seacast.Chunk, bool) {
+	return x.t.Decode(rootOf(g), held)
+}
+
+// DecodeAtK is the payload type's DECODE_AT_K (PayloadType.DecodeAtK).
+func (x *waggleType) DecodeAtK(g seacast.GroupID) bool { return x.t.DecodeAtK(rootOf(g)) }
+
+// DecodeLater is the payload's DECODE_LATER: none, since every node decodes at once (seacast.md §6.1).
+func (*waggleType) DecodeLater(seacast.GroupID) (time.Duration, bool) { return 0, false }
+
+var (
+	_ seacast.Decoder      = (*waggleType)(nil)
+	_ seacast.DecodePolicy = (*waggleType)(nil)
+)
+
 // Verify is level 1, the accept path's verdict. A chunk the accept path ignores is ignored by the node
 // too (VerdictIgnore): it goes without a fault for the peer and counts as the peer's answer, and a
 // later copy of it is checked again, since the reason to ignore it may have passed. A chunk that is
-// not a payload segment is rejected.
+// not a payload segment is rejected. An accepted segment is kept for its group's decode (NoteHeld).
 func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	seg, err := SegmentOfChunk(c)
 	if err != nil {
@@ -440,6 +462,7 @@ func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	}
 	switch x.verify(seg) {
 	case ChunkAccept:
+		x.t.NoteHeld(seg)
 		return seacast.VerdictAccept
 	case ChunkReject:
 		return seacast.VerdictReject

@@ -10,6 +10,7 @@ go_library(
         "aggregaterule.go",
         "aggregatetype.go",
         "msgid.go",
+        "payloaddecode.go",
         "payloadtype.go",
         "params.go",
         "seacast.go",

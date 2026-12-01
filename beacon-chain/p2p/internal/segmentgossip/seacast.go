@@ -18,8 +18,8 @@ const (
 )
 
 // PayloadParams is the payload type's parameters on SEACAST's path (seacast.md §6.1), which the node
-// runs for the aggregates too. No serve limit: the zero value. No decode: the node decodes nothing,
-// since Prysm's accept path rebuilds the payload.
+// runs for the aggregates too. No serve limit: the zero value. The payload's decode is its type's
+// (PayloadType.Decode), not a parameter.
 func PayloadParams(uplinkMbps int) seacast.TypeParams {
 	r := pushBudget
 	if uplinkMbps >= fastUplinkMbps {

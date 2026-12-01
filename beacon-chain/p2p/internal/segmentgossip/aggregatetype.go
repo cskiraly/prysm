@@ -100,7 +100,7 @@ type aggregateChunk struct {
 //
 // The type's rule (aggregaterule.go) holds back the groups it does not forward: a held group's writes
 // are put off, and its offers left out, until its level 2 (Settle) or another group's lets it go. The
-// node on either binding decodes nothing, so it runs the type under the forward-all rule, which holds
+// node on either binding decodes no aggregate, so it runs the type under the forward-all rule, which holds
 // nothing back.
 type AggregateType struct {
 	cfg  AggregateConfig

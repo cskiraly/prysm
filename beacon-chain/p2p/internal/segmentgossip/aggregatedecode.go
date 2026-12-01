@@ -14,7 +14,7 @@ var errAggregateDecode = errors.New("aggregate decode")
 
 // rebuildAttached is the aggregates' level 2 (seacast.md §4.6's T.decode), as Silver's is
 // (crates/gossip/src/handler/seacast/mod.rs:795-821), whose verdict settles the group under the rule
-// (Settle). No binding runs it yet: the node decodes nothing, so it runs the forward-all rule, which
+// (Settle). No binding runs it yet: the node decodes no aggregate, so it runs the forward-all rule, which
 // needs no level 2. It does not compare the body with the claim. It rebuilds the missing chunks of
 // the attached group whose key is group, from the held chunks' messages, as messages on topic. A
 // coded group's bytes are recovered from K held chunks and checked against the root
