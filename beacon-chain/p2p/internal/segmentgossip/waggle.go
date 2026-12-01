@@ -363,27 +363,6 @@ func (r waggleRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
 type waggleType struct {
 	t      *PayloadType
 	verify func(*ethpb.ExecutionPayloadSegment) ChunkVerdict
-
-	// ignored is the chunk whose level 1 the accept path ignored last. The node defers such a chunk,
-	// and its deferral asks level 1 again at once (seacast.Pending.Defer): ignored answers that ask
-	// without running the accept path a second time. Only the node's goroutine reads it.
-	ignored chunkRef
-}
-
-// chunkRef names one chunk value the node holds: its group and index, and its data's first byte.
-type chunkRef struct {
-	g     seacast.GroupID
-	index uint32
-	data  *byte
-	n     int
-}
-
-func refOf(c seacast.Chunk) chunkRef {
-	r := chunkRef{g: c.Group, index: c.Index, n: len(c.Data)}
-	if len(c.Data) > 0 {
-		r.data = &c.Data[0]
-	}
-	return r
 }
 
 func rootOf(g seacast.GroupID) string {
@@ -402,16 +381,10 @@ func (*waggleType) Authenticable(seacast.GroupID) bool { return true }
 // SlotOf is the slot the payload type keyed the group by, for the node's live window.
 func (x *waggleType) SlotOf(g seacast.GroupID) (uint64, bool) { return x.t.SlotOf(rootOf(g)) }
 
-// Verify is level 1, the accept path's verdict. A chunk the accept path ignores is deferred, which the
-// node neither forwards nor counts against the peer; with every group authenticable it waits in the
-// deferred store until its group leaves the live window. A chunk that is not a payload segment is
-// rejected.
+// Verify is level 1, the accept path's verdict. A chunk the accept path ignores is ignored by the node
+// too (VerdictIgnore): it goes without a fault for the peer, and a later copy of it goes no further. A
+// chunk that is not a payload segment is rejected.
 func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
-	if r := refOf(c); x.ignored == r {
-		x.ignored = chunkRef{}
-		return seacast.VerdictDefer
-	}
-	x.ignored = chunkRef{}
 	seg, err := SegmentOfChunk(c)
 	if err != nil {
 		return seacast.VerdictReject
@@ -422,8 +395,7 @@ func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	case ChunkReject:
 		return seacast.VerdictReject
 	default:
-		x.ignored = refOf(c)
-		return seacast.VerdictDefer
+		return seacast.VerdictIgnore
 	}
 }
 

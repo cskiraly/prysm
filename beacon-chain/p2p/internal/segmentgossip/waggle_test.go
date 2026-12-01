@@ -91,9 +91,9 @@ func TestWaggleNodeConfig(t *testing.T) {
 	require.NotNil(t, w.Need)
 }
 
-// TestWaggleTypeVerify: level 1 is the accept path's verdict. An ignored chunk is deferred, and the
-// node's second ask for the same chunk at its deferral is answered without the accept path; a later
-// copy runs it again. A chunk that is not a payload segment is rejected without it.
+// TestWaggleTypeVerify: level 1 is the accept path's verdict. A chunk the accept path ignores is
+// ignored by the node (VerdictIgnore), each verdict from one run of the accept path. A chunk that is
+// not a payload segment is rejected without it.
 func TestWaggleTypeVerify(t *testing.T) {
 	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
 		CurrentSlot: func() uint64 { return 1 }, UplinkMbps: 50,
@@ -106,11 +106,9 @@ func TestWaggleTypeVerify(t *testing.T) {
 	c, err := segmentgossip.ChunkOfSegment(testSegment())
 	require.NoError(t, err)
 
-	require.Equal(t, seacast.VerdictDefer, x.Verify(c))
+	require.Equal(t, seacast.VerdictIgnore, x.Verify(c))
 	require.Equal(t, 1, calls)
-	require.Equal(t, seacast.VerdictDefer, x.Verify(c), "the deferral's ask")
-	require.Equal(t, 1, calls, "the deferral's ask ran the accept path")
-	require.Equal(t, seacast.VerdictDefer, x.Verify(c), "a later copy")
+	require.Equal(t, seacast.VerdictIgnore, x.Verify(c), "a later copy")
 	require.Equal(t, 2, calls, "a later copy did not run the accept path")
 
 	verdict = segmentgossip.ChunkAccept

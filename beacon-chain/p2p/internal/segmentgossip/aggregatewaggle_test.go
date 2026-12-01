@@ -76,9 +76,8 @@ func TestWaggleAggregateWire(t *testing.T) {
 	require.Equal(t, uint32(1), received.Index)
 	require.DeepEqual(t, c.Data, received.Data)
 
-	require.Equal(t, seacast.VerdictDefer, reader.Verify(received))
-	require.Equal(t, seacast.VerdictDefer, reader.Verify(received))
-	require.Equal(t, 1, calls, "the deferral reuses the first verdict")
+	require.Equal(t, seacast.VerdictIgnore, reader.Verify(received))
+	require.Equal(t, 1, calls)
 	verdict = segmentgossip.ChunkReject
 	require.Equal(t, seacast.VerdictReject, reader.Verify(received))
 	verdict = segmentgossip.ChunkAccept
