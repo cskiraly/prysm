@@ -7,6 +7,7 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
@@ -62,7 +63,9 @@ func newSegmentDriver(aggregates bool) *segmentDriver {
 // JoinSegmentGossip runs the node on gossipsub at digest until LeaveSegmentGossip or service
 // shutdown. It subscribes to the digest's segment topics, so that the router keeps their meshes,
 // which are the node's relations; their messages reach the node, not the subscriptions. The callbacks
-// validate on the router's event loop, which they must neither call nor wait for.
+// validate on workers, as many and with as long a queue as the router's validators have. A chunk
+// beyond both is validated on the router's event loop, so the callbacks must neither call the router
+// nor wait for it.
 func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error {
 	sd := s.segmentDriver
 	if sd == nil || s.segmentPayloadType == nil {
@@ -73,6 +76,8 @@ func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context,
 	var cfg segmentgossip.WaggleConfig
 	n, started, err := sd.join(s.ctx, digest, errSegmentGossipOff, func(ctx context.Context) (*segmentgossip.GossipNode, error) {
 		cfg = s.segmentNodeConfig(ctx, digest, topic, aggregateTopic, segmentGossipMetrics, accept, acceptAggregate)
+		// The router's own validators: pubsub's default workers, and the queue pubsubOptions sets.
+		cfg.Validators, cfg.ValidateQueue = runtime.NumCPU(), int(s.cfg.QueueSize)
 		topics := []string{topic}
 		if cfg.Aggregate != nil {
 			topics = append(topics, aggregateTopic)

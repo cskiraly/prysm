@@ -31,7 +31,7 @@ var (
 
 // GossipNode runs SEACAST on gossipsub's router at one fork digest. Its node takes the settings,
 // types and level 1 of the node on Waggle (WaggleConfig), and the router's mesh is its relations.
-// The node runs on the router's event loop, level 1 among the rest.
+// The node runs on the router's event loop, and level 1 on workers off it (Validators).
 type GossipNode struct {
 	d         *gossipsub.Driver
 	mux       *gossipsub.Mux
@@ -77,6 +77,9 @@ func NewGossipNode(mux *gossipsub.Mux, peers func() []peer.ID, t *PayloadType, c
 		RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),
 		RoomTimeout: windowTimeout,
 		Events:      cfg.Events,
+		// Level 1 runs off the router's loop, as gossipsub's validators do.
+		Validators:    cfg.Validators,
+		ValidateQueue: cfg.ValidateQueue,
 	})
 	waiting := make(map[seacast.TypeID]chan struct{}, len(topics))
 	for typ := range topics {

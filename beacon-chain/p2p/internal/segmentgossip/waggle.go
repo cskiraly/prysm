@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -51,12 +52,18 @@ type WaggleConfig struct {
 	// Counted, where set, is told of each rule the node applies, on the node's goroutine.
 	Counted func(seacast.Counter)
 	// Verify is level 1: the accept path's verdict on a chunk the node received. It runs on the
-	// node's goroutine and must neither call the node nor wait for it. The sender is not known there.
+	// node's goroutine, or on gossipsub off it as well (Validators), and must neither call the node
+	// nor wait for it. The sender is not known there.
 	Verify func(seg *ethpb.ExecutionPayloadSegment) ChunkVerdict
 	// Violation is told of each message a peer sent that breaks seacast-bindings.md §1 or §3, and
 	// Events of each of the node's notifications. Neither may block or call the node.
 	Violation func(peer.ID, error)
 	Events    func(seacast.NodeEvent)
+	// Validators and ValidateQueue are, on gossipsub, how many level 1 checks run at once off the
+	// router's loop and how many more wait for one of them (gossipsub.Config). The Waggle node
+	// doesn't read them.
+	Validators    int
+	ValidateQueue int
 }
 
 // WaggleAggregateConfig registers the PQ aggregates and their level 1 validator on Waggle.
@@ -383,10 +390,33 @@ type waggleType struct {
 	t      *PayloadType
 	verify func(*ethpb.ExecutionPayloadSegment) ChunkVerdict
 
-	// ignored is the chunk whose level 1 the accept path ignored last. The node defers such a chunk,
-	// and its deferral asks level 1 again at once (seacast.Pending.Defer): ignored answers that ask
-	// without running the accept path a second time. Only the node's goroutine reads it.
-	ignored chunkRef
+	ignored ignoredMark
+}
+
+// ignoredMark is the chunk whose level 1 the accept path ignored last. The node defers such a chunk,
+// and its deferral asks level 1 again at once (seacast.Pending.Defer): the mark answers that ask
+// without running the accept path a second time. Level 1 may run off the node's goroutine, alongside
+// the node's calls (the gossipsub driver's Validators), so the mark has a lock. There, a check of
+// another chunk between the two clears the mark, and the deferral's ask runs the accept path again.
+type ignoredMark struct {
+	mu sync.Mutex
+	r  chunkRef
+}
+
+// take reports whether r is the mark, and clears the mark.
+func (m *ignoredMark) take(r chunkRef) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	hit := m.r == r
+	m.r = chunkRef{}
+	return hit
+}
+
+// set marks r.
+func (m *ignoredMark) set(r chunkRef) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.r = r
 }
 
 // chunkRef names one chunk value the node holds: its group and index, and its data's first byte.
@@ -426,11 +456,9 @@ func (x *waggleType) SlotOf(g seacast.GroupID) (uint64, bool) { return x.t.SlotO
 // deferred store until its group leaves the live window. A chunk that is not a payload segment is
 // rejected.
 func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
-	if r := refOf(c); x.ignored == r {
-		x.ignored = chunkRef{}
+	if x.ignored.take(refOf(c)) {
 		return seacast.VerdictDefer
 	}
-	x.ignored = chunkRef{}
 	seg, err := SegmentOfChunk(c)
 	if err != nil {
 		return seacast.VerdictReject
@@ -441,7 +469,7 @@ func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	case ChunkReject:
 		return seacast.VerdictReject
 	default:
-		x.ignored = refOf(c)
+		x.ignored.set(refOf(c))
 		return seacast.VerdictDefer
 	}
 }

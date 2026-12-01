@@ -21,7 +21,7 @@ const attachedIndexOffset = segments.AttachedFixedLen - 3*4
 type waggleAggregateType struct {
 	t       *AggregateType
 	verify  func(peer.ID, []byte) ChunkVerdict
-	ignored chunkRef
+	ignored ignoredMark
 }
 
 type aggregateArrival struct {
@@ -95,11 +95,9 @@ func (x *waggleAggregateType) SlotOf(g seacast.GroupID) (uint64, bool) {
 }
 
 func (x *waggleAggregateType) Verify(c seacast.Chunk) seacast.Verdict {
-	if r := refOf(c); x.ignored == r {
-		x.ignored = chunkRef{}
+	if x.ignored.take(refOf(c)) {
 		return seacast.VerdictDefer
 	}
-	x.ignored = chunkRef{}
 	a, ok := c.Ref.(aggregateArrival)
 	if !ok {
 		return seacast.VerdictReject
@@ -111,7 +109,7 @@ func (x *waggleAggregateType) Verify(c seacast.Chunk) seacast.Verdict {
 	case ChunkReject:
 		return seacast.VerdictReject
 	default:
-		x.ignored = refOf(c)
+		x.ignored.set(refOf(c))
 		return seacast.VerdictDefer
 	}
 }

@@ -161,10 +161,10 @@ github.com/creack/pty v1.1.7/go.mod h1:lj5s0c3V2DBrqTV7llrYr5NG6My20zk30Fl46Y7Do
 github.com/creack/pty v1.1.9/go.mod h1:oKZEueFk5CKHvIhNR5MUki03XCEU+Q6VDXinZuGJ33E=
 github.com/cskiraly/go-waggle v0.0.0-20261129225821-ae42343e1c53 h1:eZzf/BIIeeZKO8SoqSJKmRQHIVQEQJvUvqZJDIdNijY=
 github.com/cskiraly/go-waggle v0.0.0-20261129225821-ae42343e1c53/go.mod h1:BG+FmqnBl+UPlN0WQ08wCN0NR2f5Kmb0kdbLKBOjbnY=
-github.com/cskiraly/seacast-go v0.3.1-0.20261130222258-21eebfa19afe h1:dipiLgvhA4f2OxsYsI885xGoYsnugV8b483y+KZLj1A=
-github.com/cskiraly/seacast-go v0.3.1-0.20261130222258-21eebfa19afe/go.mod h1:hpjhkbYLx6kKbjsvM6JPamzpFXs6R2lDGM/iW4Of594=
-github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130222258-21eebfa19afe h1:XMviTF2LAxNvaYh2U9nxAi87JdWGfHD4sgyreY6ELmk=
-github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130222258-21eebfa19afe/go.mod h1:/F0McdMua/d/tAWLu2tZy5reAp+2TlGMTQSKDhELUS0=
+github.com/cskiraly/seacast-go v0.3.1-0.20261130235149-1b539c579684 h1:KBSRcigPqEcluG9eOWBBvN4STxFpTSRYgN3fP+GyK40=
+github.com/cskiraly/seacast-go v0.3.1-0.20261130235149-1b539c579684/go.mod h1:hpjhkbYLx6kKbjsvM6JPamzpFXs6R2lDGM/iW4Of594=
+github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130235149-1b539c579684 h1:+gwu3Qcr/Ix/FrvgyBBlPwraYJliTOmfNsr6CiMEbS8=
+github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261130235149-1b539c579684/go.mod h1:/F0McdMua/d/tAWLu2tZy5reAp+2TlGMTQSKDhELUS0=
 github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130173701-95f879cee14b h1:+M0GXUCpAsIK/0cwNLXTc6fXFsj3D+z3R/+/w3kY8Eo=
 github.com/cskiraly/seacast-go/bindings/waggle v0.1.1-0.20261130173701-95f879cee14b/go.mod h1:DQrjHpazt5s56QEz5P4VfmPyPLArTpq99DbPIxT1zY4=
 github.com/cyberdelia/templates v0.0.0-20141128023046-ca7fffd4298c/go.mod h1:GyV+0YP4qX0UQ7r2MoYZ+AvYDp12OF5yg4q8rGnyNh4=

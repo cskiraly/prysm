@@ -3,6 +3,8 @@ package segmentgossip_test
 import (
 	"bytes"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,4 +128,37 @@ func TestWaggleTypeVerify(t *testing.T) {
 	require.Equal(t, seacast.VerdictReject, x.Verify(bad))
 	require.Equal(t, 4, calls, "a malformed chunk ran the accept path")
 	require.Equal(t, true, x.Authenticable(c.Group))
+}
+
+// TestWaggleTypeVerifyConcurrent: level 1 may run off the node's goroutine, several checks at once
+// (the gossipsub driver's Validators). Each ignored copy is deferred, and so is the deferral's ask,
+// whether the mark answers it or the accept path runs again.
+func TestWaggleTypeVerifyConcurrent(t *testing.T) {
+	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
+		CurrentSlot: func() uint64 { return 1 }, UplinkMbps: 50,
+	})
+	var calls atomic.Int32
+	x := segmentgossip.WaggleTypeOf(typ, func(*ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
+		calls.Add(1)
+		return segmentgossip.ChunkIgnore
+	})
+	c, err := segmentgossip.ChunkOfSegment(testSegment())
+	require.NoError(t, err)
+
+	const copies = 8
+	var wg sync.WaitGroup
+	verdicts := make([][2]seacast.Verdict, copies)
+	for i := range copies {
+		ci := c
+		ci.Data = append([]byte(nil), c.Data...)
+		wg.Go(func() {
+			verdicts[i] = [2]seacast.Verdict{x.Verify(ci), x.Verify(ci)}
+		})
+	}
+	wg.Wait()
+	for i, v := range verdicts {
+		require.Equal(t, [2]seacast.Verdict{seacast.VerdictDefer, seacast.VerdictDefer}, v, "copy %d", i)
+	}
+	n := calls.Load()
+	require.Equal(t, true, n >= copies && n <= 2*copies, "the accept path ran %d times for %d copies", n, copies)
 }
