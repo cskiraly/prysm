@@ -190,6 +190,10 @@ func TestSegmentGossipLeaveAndJoin(t *testing.T) {
 
 	src.s.LeaveSegmentGossip(digest)
 	require.Equal(t, true, src.s.segmentDriver.node(digest) == nil, "a node after the leave")
+	src.s.joinedTopicsLock.RLock()
+	_, joined := src.s.joinedTopics[segmentTopicAt(src.s, digest)]
+	src.s.joinedTopicsLock.RUnlock()
+	require.Equal(t, false, joined, "the segment topic still joined after the leave returned")
 	require.ErrorIs(t, src.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xe1)), ErrSegmentsNoPeers)
 
 	require.NoError(t, src.s.JoinSegmentGossip(digest, src.accept, nil))
