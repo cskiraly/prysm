@@ -31,6 +31,7 @@ type aggregateArrival struct {
 
 var (
 	_ waggle.Attached    = (*waggleAggregateType)(nil)
+	_ waggle.LinkAware   = (*waggleAggregateType)(nil)
 	_ seacast.ObjectType = (*waggleAggregateType)(nil)
 )
 
@@ -84,6 +85,8 @@ func (x *waggleAggregateType) Offerable(g seacast.GroupID) bool {
 func (x *waggleAggregateType) Told(g seacast.GroupID, p peer.ID) {
 	x.t.SeacastTold(rootOf(g), p)
 }
+
+func (x *waggleAggregateType) Linked(p peer.ID) { x.t.SeacastLinked(p) }
 
 func (x *waggleAggregateType) IndexCount(g seacast.GroupID) int { return x.t.IndexCount(rootOf(g)) }
 func (x *waggleAggregateType) Threshold(g seacast.GroupID) int  { return x.t.Threshold(rootOf(g)) }

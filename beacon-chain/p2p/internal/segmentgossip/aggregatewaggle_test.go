@@ -55,6 +55,16 @@ func TestWaggleAggregateWire(t *testing.T) {
 	require.Equal(t, 0, len(attachment))
 	require.Equal(t, int64(1), src.Compressions())
 
+	// A new link to a peer: the claim written on an earlier link may not have reached it, so the
+	// next chunk written to it carries the claim again. Another peer is still told.
+	writer.Linked("receiver")
+	attachment, _, ok = writer.Write("receiver", c)
+	require.Equal(t, true, ok)
+	require.DeepEqual(t, claim, attachment)
+	attachment, _, ok = writer.Write("other receiver", c)
+	require.Equal(t, true, ok)
+	require.Equal(t, 0, len(attachment))
+
 	dst := newType()
 	calls := 0
 	verdict := segmentgossip.ChunkIgnore

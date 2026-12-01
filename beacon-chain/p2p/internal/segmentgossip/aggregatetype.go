@@ -531,6 +531,17 @@ func (t *AggregateType) SeacastTold(root string, p peer.ID) {
 	}
 }
 
+// SeacastLinked records a new link to p: no group counts p as told any more, so the next chunk of
+// each group written to p carries the claim again. A claim written on an earlier link may not have
+// reached p, if that link failed with the write queued.
+func (t *AggregateType) SeacastLinked(p peer.ID) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, g := range t.groups {
+		delete(g.told, p)
+	}
+}
+
 // SeacastTypeID is the node's id of the aggregates' groups.
 func (*AggregateType) SeacastTypeID() pubsub.TypeID { return pubsub.SeacastTypeAggregate }
 
