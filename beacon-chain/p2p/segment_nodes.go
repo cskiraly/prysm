@@ -309,11 +309,16 @@ func (s *Service) segmentBinding() string {
 }
 
 // broadcastSegmentsNode is BroadcastSegments on a node: the node at digest publishes the group,
-// after the payload's path has noted it under place. It returns ErrSegmentsNoPeers when no node runs
-// at digest or the node has no link up, and ErrSegmentsNotEnqueued when the node pushed the group to
-// no peer, did not take it before ctx ended (then it does not publish it later), or still waits to
-// take an earlier one.
+// after the payload's path has noted it under place. A group our publish already put out counts as
+// sent, and its chunks are not sent again: the node would admit them to no peer. It returns
+// ErrSegmentsNoPeers when no node runs at digest or the node has no link up, and
+// ErrSegmentsNotEnqueued when the node pushed the group to no peer, did not take it before ctx ended
+// (then it does not publish it later), or still waits to take an earlier one.
 func (s *Service) broadcastSegmentsNode(ctx context.Context, digest [4]byte, place string, segs []*segments.SegmentMessage) error {
+	root := string(segs[0].Group)
+	if s.segmentPayloadType != nil && s.segmentPayloadType.Sent(root) {
+		return nil
+	}
 	n, release, err := s.reserveSegmentPublish(ctx, digest, seacast.TypePayload)
 	if err != nil {
 		return err
@@ -340,6 +345,9 @@ func (s *Service) broadcastSegmentsNode(ctx context.Context, digest [4]byte, pla
 		}
 		if res.Refused || res.PeersAdmitted == 0 {
 			return false, ErrSegmentsNotEnqueued
+		}
+		if s.segmentPayloadType != nil {
+			s.segmentPayloadType.MarkSent(root)
 		}
 		return true, nil
 	})

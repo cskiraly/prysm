@@ -24,11 +24,12 @@ type PayloadConfig struct {
 }
 
 // groupShape is what the node learned of a group when it published it or its first segment passed
-// validation.
+// validation, and whether our own publish of it put a chunk out (MarkSent).
 type groupShape struct {
 	n, k  int
 	slot  uint64
 	topic string
+	sent  bool
 }
 
 // PayloadType is the execution payload on SEACAST's path (seacast.md §6.1): one group per
@@ -87,6 +88,23 @@ func (t *PayloadType) NoteGroupSlot(root, topic string, n, k int) (uint64, bool)
 	}
 	t.groups[root] = groupShape{n: n, k: k, slot: slot, topic: topic}
 	return slot, true
+}
+
+// MarkSent records that our own publish of root's group put a chunk out, while its record stands.
+func (t *PayloadType) MarkSent(root string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if g, ok := t.groups[root]; ok {
+		g.sent = true
+		t.groups[root] = g
+	}
+}
+
+// Sent says whether our own publish of root's group put a chunk out (MarkSent).
+func (t *PayloadType) Sent(root string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.groups[root].sent
 }
 
 // RecordSlots is how long the type keeps a group's record after the group's slot: two epochs of the

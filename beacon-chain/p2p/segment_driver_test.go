@@ -322,6 +322,22 @@ func TestBroadcastSegmentsNotSent(t *testing.T) {
 	require.Equal(t, true, reached(dst, small[0].Group, 5*time.Second), "the small group did not reach the peer")
 }
 
+// TestBroadcastSegmentsRepublished: a payload group published again after its first publish put it
+// out counts as sent: its chunks are not sent again, which the node would admit to no peer, and the
+// caller does not send the payload whole.
+func TestBroadcastSegmentsRepublished(t *testing.T) {
+	seacastGenesisConfig(t)
+	t.Cleanup(features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100}))
+	src, digest := driverPeer(t)
+	dst, _ := driverPeer(t)
+	connectDrivers(t, src, dst, digest)
+
+	group := waggleTestGroup(t, 8, 4, 0xea)
+	require.NoError(t, src.s.BroadcastSegments(t.Context(), group))
+	require.Equal(t, true, reached(dst, group[0].Group, 5*time.Second), "the group did not reach the peer")
+	require.NoError(t, src.s.BroadcastSegments(t.Context(), group), "the group published again")
+}
+
 // TestSegmentGossipJoinPush: a peer that joins the mesh after a group went by, once the heartbeat's
 // gossip no longer offers the group, is offered it on the graft (seacast.md §4.1's join_push, as the
 // gossipsub path's router ran it), and its accept hook runs on the group's segments.
