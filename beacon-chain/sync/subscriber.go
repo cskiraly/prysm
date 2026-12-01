@@ -348,18 +348,9 @@ func (s *Service) registerSubscribers(nse params.NetworkScheduleEntry) bool {
 		})
 	}
 
-	// The PQ aggregates' chunks, from the PQ fork on. The node stays subscribed to the whole aggregate
-	// topic: a network may hold nodes without the chunk topic.
-	if s.aggregateReassembler != nil && params.BeaconConfig().PQForkEpoch <= nse.Epoch && !features.Get().SeacastWaggle {
-		s.spawn(func() {
-			s.subscribe(
-				p2p.AggregateAndProofSegmentTopicFormat,
-				s.validateAggregateSegment,
-				s.aggregateSegmentSubscriber,
-				nse,
-			)
-		})
-	}
+	// The PQ aggregates' chunks travel on the payload's SEACAST node below, from the PQ fork on. The
+	// node stays subscribed to the whole aggregate topic: a network may hold nodes without the chunk
+	// topic.
 
 	// New gossip topic in Gloas.
 	if params.BeaconConfig().GloasForkEpoch <= nse.Epoch {
@@ -387,12 +378,8 @@ func (s *Service) registerSubscribers(nse params.NetworkScheduleEntry) bool {
 					s.joinSegmentWaggle(nse)
 					return
 				}
-				s.subscribe(
-					p2p.ExecutionPayloadSegmentTopicFormat,
-					s.validateExecutionPayloadSegment,
-					s.executionPayloadSegmentSubscriber,
-					nse,
-				)
+				// The router's hooks hand the segment topics to the node, never to a validator.
+				s.joinSegmentGossip(nse)
 			})
 		}
 

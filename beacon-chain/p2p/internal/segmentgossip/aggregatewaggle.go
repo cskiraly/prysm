@@ -11,7 +11,6 @@ import (
 	"github.com/cskiraly/seacast-go/bindings/waggle"
 	"github.com/cskiraly/seacast-go/wire"
 	"github.com/golang/snappy"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -50,7 +49,7 @@ func (x *waggleAggregateType) Write(p peer.ID, c seacast.Chunk) ([]byte, []byte,
 }
 
 func (x *waggleAggregateType) Read(p peer.ID, g seacast.GroupID, attachment, pieces []byte) (seacast.Chunk, bool, error) {
-	if len(g) != seacast.GroupIDLen || g.Type() != pubsub.SeacastTypeAggregate || g.Index() != 0 {
+	if len(g) != seacast.GroupIDLen || g.Type() != TypeAggregate || g.Index() != 0 {
 		return seacast.Chunk{}, false, fmt.Errorf("%w: invalid aggregate ObjectID", wire.ErrViolation)
 	}
 	n, err := snappy.DecodedLen(pieces)
@@ -119,7 +118,7 @@ func chunkOfAggregateSegment(seg *segments.SegmentMessage) (seacast.Chunk, error
 		return seacast.Chunk{}, err
 	}
 	return seacast.Chunk{
-		Group: seacast.NewGroupID(pubsub.SeacastTypeAggregate, [32]byte(seg.Group), 0),
+		Group: seacast.NewGroupID(TypeAggregate, [32]byte(seg.Group), 0),
 		Index: seg.Index,
 		Data:  frame,
 	}, nil

@@ -7,19 +7,18 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/golang/snappy"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
+	seacast "github.com/cskiraly/seacast-go"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-// AggregateTypeName is the aggregates' object type on SEACAST's path, and its one family.
-const AggregateTypeName = "aggregate"
+// TypeAggregate is the node's type id of the aggregates' groups. It is Prysm's own: on gossipsub's
+// wires the topic names a group's type and no type id travels; seacast-go names Payload 0, Column 1
+// and Row 2; pq-silver numbers its kinds inside its node alone; and the spec's registry gives
+// aggregates none. 3 is the next free value.
+const TypeAggregate = seacast.TypeID(3)
 
 // AggregateConfig is what the aggregates' type needs from the node.
 type AggregateConfig struct {
-	// Topics is the aggregate segment topic at every fork digest the node can run.
-	Topics []string
 	// UplinkMbps is the node's configured uplink, which sets the push budget.
 	UplinkMbps int
 	// Rule is the rule the node holds groups back by (aggregaterule.go); empty is Silver's.
@@ -37,7 +36,7 @@ const (
 	// opens nothing: Silver's freed ring, four slots of 64 groups (store.rs:280).
 	aggregateFreedKeys = 4 * 64
 	// aggregateNotedClaims is how many claims of groups without a record the type keeps, noted at
-	// their copies' admission (SeacastAdmit): as many as the freed keys.
+	// their copies' admission (admitAttachment): as many as the freed keys.
 	aggregateNotedClaims = aggregateFreedKeys
 	// MaxAggregateMessage bounds a decompressed message of the aggregate segment topic: the length
 	// prefix, the largest attachment, and the largest attached frame. A larger one is no chunk.
@@ -69,23 +68,30 @@ type aggregateGroup struct {
 	unsent bool
 	// putOff is the writes put off while the group is held before its level 2, at most
 	// aggregatePutOffs, given back when the rule lets the group go.
-	putOff []pubsub.SeacastPutOff
+	putOff []PutOff
 }
 
-// aggregateChunk is a chunk's two written forms, each compressed once, when it is first written:
-// the message with the group's claim and the message with an empty attachment. Both carry the
-// chunk's frame, which their id hashes, so they have one id.
+// PutOff is a write the type put off: chunk Index of Root's group to Peer.
+type PutOff struct {
+	Root  string
+	Index uint32
+	Peer  peer.ID
+}
+
+// aggregateChunk is a chunk's written forms, each compressed once, when it is first written. On
+// gossipsub a message is the attachment and the frame, compressed together: the message with the
+// group's claim and the message with an empty attachment. Both carry the chunk's frame, which their id
+// hashes, so they have one id. Waggle sends the attachment apart and compresses the frame alone.
 type aggregateChunk struct {
 	mu             sync.Mutex
-	frame          []byte
-	claimed, plain *pubsubpb.Message
-	pieces         []byte // Waggle compresses the frame once, regardless of the attachment.
+	claimed, plain []byte // gossipsub's
+	pieces         []byte // Waggle's
 }
 
 // AggregateType is the PQ aggregates on SEACAST's path, as pq-silver f06eaec1c2 sends them: one
 // coded group per aggregate, keyed by its group key (sha256(0x03 || group_id)), each chunk in
 // Silver's Attached layout. A chunk goes to a peer with the group's claim when the peer is not yet
-// told of the group, and with an empty attachment otherwise (SeacastWrite).
+// told of the group, and with an empty attachment otherwise (prepareWrite).
 //
 // A group's record is opened by Open: when the group's first chunk passes validation, or at the
 // source before it publishes the group. The binding asks the type for a group's topic by its root
@@ -93,23 +99,20 @@ type aggregateChunk struct {
 // the payload's.
 //
 // The type's rule (aggregaterule.go) holds back the groups it does not forward: a held group's writes
-// are put off, and its offers left out, until its level 2 (Decode) or another group's lets it go.
-//
-// It implements pubsub.ObjectType, pubsub.SeacastTyped, pubsub.SeacastAttaching,
-// pubsub.SeacastAdmitting, pubsub.SeacastReleasing and pubsub.Decoder.
+// are put off, and its offers left out, until its level 2 (Settle) or another group's lets it go. The
+// node on either binding decodes nothing, so it runs the type under the forward-all rule, which holds
+// nothing back.
 type AggregateType struct {
-	cfg    AggregateConfig
-	params pubsub.TypeParams
-	store  *pubsub.MapCellStore
-	rule   aggregateRule
+	cfg  AggregateConfig
+	rule aggregateRule
 	// compressions counts the chunk forms compressed.
 	compressions atomic.Int64
 
 	mu     sync.Mutex
 	groups map[string]*aggregateGroup
 	seq    uint64
-	// released is the put-off writes of the groups let go, until SeacastReleased takes them.
-	released []pubsub.SeacastPutOff
+	// released is the put-off writes of the groups let go, until Released takes them.
+	released []PutOff
 	// slot is the slot of the type's last advance, once slotKnown; a group opens at it.
 	slot      uint64
 	slotKnown bool
@@ -123,33 +126,15 @@ type AggregateType struct {
 	notedAt   int
 }
 
-var (
-	_ pubsub.ObjectType       = (*AggregateType)(nil)
-	_ pubsub.SeacastTyped     = (*AggregateType)(nil)
-	_ pubsub.SeacastAttaching = (*AggregateType)(nil)
-	_ pubsub.SeacastAdmitting = (*AggregateType)(nil)
-	_ pubsub.SeacastReleasing = (*AggregateType)(nil)
-	_ pubsub.Decoder          = (*AggregateType)(nil)
-)
-
 // NewAggregateType makes the aggregates' type for a node.
 func NewAggregateType(cfg AggregateConfig) *AggregateType {
-	t := &AggregateType{
+	return &AggregateType{
 		cfg:    cfg,
-		params: PayloadParams(cfg.UplinkMbps),
-		store:  pubsub.NewMapCellStore(),
 		rule:   newAggregateRule(cfg.Rule),
 		groups: map[string]*aggregateGroup{},
 		noted:  map[string][]byte{},
 	}
-	// Silver decodes every group as it completes (seacast-rs's decode_at_k): its level 2 settles the
-	// group under the rule.
-	t.params.DecodeAtK = t.recorded
-	return t
 }
-
-// recorded says whether the type has a record of root's group.
-func (t *AggregateType) recorded(root string) bool { return t.record(root) != nil }
 
 // Open records a group: its claim, the topic its chunks travel on, its count n and threshold k, and
 // the peer whose chunk opened it, which is told of it ("" at the source). The group's slot is the
@@ -157,7 +142,7 @@ func (t *AggregateType) recorded(root string) bool { return t.record(root) != ni
 // before the type's first advance. A group opened from a peer is ranked at once; our own is settled
 // and goes out whatever its votes, as Silver's settle_ours has it. It reports whether the record is
 // new; a standing record is kept, and the peer is told of it. Without a claim (nil), the group opens
-// with the claim noted at a copy's admission (SeacastAdmit), if any. A root, claim or shape the type
+// with the claim noted at a copy's admission (admitAttachment), if any. A root, claim or shape the type
 // cannot hold opens nothing, nor does the key of a group freed lately (Freed).
 func (t *AggregateType) Open(root, topic string, claim []byte, n, k int, from peer.ID) bool {
 	if len(root) != 32 || k <= 0 || n < k {
@@ -222,9 +207,8 @@ func (t *AggregateType) freedLocked(root string) bool {
 }
 
 // Ending is the groups due at an advance to slot: those whose slot is before it, which end with
-// their slot (Silver's expire, store.rs:600-617), in the order opened. The caller ends their active
-// lifetime in the router (SeacastExpire) while the type still places them, then frees them
-// (Advance).
+// their slot (Silver's expire, store.rs:600-617), in the order opened. The caller expires them in the
+// node that carried them while the type still places them, then frees them (Advance).
 func (t *AggregateType) Ending(slot uint64) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -260,13 +244,12 @@ func (t *AggregateType) Advance(slot uint64, ended []string) {
 			continue
 		}
 		delete(t.groups, root)
-		t.store.Drop(root)
 		t.freed[t.freedAt] = root
 		t.freedAt = (t.freedAt + 1) % len(t.freed)
 		gone[root] = true
 	}
 	if len(gone) > 0 {
-		t.released = slices.DeleteFunc(t.released, func(w pubsub.SeacastPutOff) bool { return gone[w.Root] })
+		t.released = slices.DeleteFunc(t.released, func(w PutOff) bool { return gone[w.Root] })
 	}
 }
 
@@ -281,7 +264,7 @@ func (t *AggregateType) Held(root string) (held, ok bool) {
 // Settle is root's level 2, passed or failed, under the rule (Silver's settle, mod.rs:823-837):
 // passed, the group is forwarded unless a group that passed before has its votes; failed, it is held,
 // and the next best held group of its slot and committee may go in its place. A group that settles
-// held drops its put-off writes; every group let go gives its writes back (SeacastReleased).
+// held drops its put-off writes; every group let go gives its writes back (Released).
 func (t *AggregateType) Settle(root string, passed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -322,9 +305,9 @@ func (t *AggregateType) Covered(claim []byte) bool {
 	return t.rule.covered(t.groups, rank)
 }
 
-// SeacastReleased is the writes put off of the groups let go since the last call, each once, in the
+// Released is the writes put off of the groups let go since the last call, each once, in the
 // order put off within a group (Silver's pop_deferred gives a group's last first).
-func (t *AggregateType) SeacastReleased() []pubsub.SeacastPutOff {
+func (t *AggregateType) Released() []PutOff {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	out := t.released
@@ -335,45 +318,12 @@ func (t *AggregateType) SeacastReleased() []pubsub.SeacastPutOff {
 // Compressions is the number of chunk forms the type compressed: at most two per chunk.
 func (t *AggregateType) Compressions() int64 { return t.compressions.Load() }
 
-// SeacastWrite is chunk index of root's group, stored as m, as written to p: with the group's claim
-// when p is not yet told of the group, which it then is, and with an empty attachment otherwise. A
-// chunk of a group the rule holds is not written (nil): the write is put off while the group's level
-// 2 is to come, and dropped after, as Silver's defer has it (store.rs:526-532). Nor is a chunk of a
-// group freed since it was queued (Silver's live check, wire.rs:177-180). A chunk of a group the
-// type never recorded goes as stored, and so does a stored message that is no attached message.
-func (t *AggregateType) SeacastWrite(root string, index uint32, m *pubsub.Message, p peer.ID) *pubsubpb.Message {
-	c, attachment, ok := t.prepareWrite(root, index, p)
-	if !ok {
-		return nil
-	}
-	if c == nil {
-		return m.Message
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.frame == nil {
-		decoded, err := snappy.Decode(nil, m.GetData())
-		if err != nil {
-			return m.Message
-		}
-		_, frame, ok := SplitAttached(decoded)
-		if !ok {
-			return m.Message
-		}
-		c.frame = frame
-	}
-	form := &c.plain
-	if attachment != nil {
-		form = &c.claimed
-	}
-	if *form == nil {
-		t.compressions.Add(1)
-		*form = wireForm(m.Message, snappy.Encode(nil, Attach(attachment, c.frame)))
-	}
-	return *form
-}
-
-// prepareWrite returns the chunk cache and any claim the peer still needs, or a nil cache for an unrecorded group.
+// prepareWrite is the write of chunk index of root's group to p: the chunk's cache of written forms,
+// and the group's claim when p is not yet told of the group, which it then is (nil otherwise). A
+// chunk of a group the rule holds is not written (false): the write is put off while the group's
+// level 2 is to come, and dropped after, as Silver's defer has it (store.rs:526-532). Nor is a chunk
+// of a group freed since it was queued (Silver's live check, wire.rs:177-180). A group the type
+// never recorded has no cache (nil) and no claim.
 func (t *AggregateType) prepareWrite(root string, index uint32, p peer.ID) (*aggregateChunk, []byte, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -383,7 +333,7 @@ func (t *AggregateType) prepareWrite(root string, index uint32, p peer.ID) (*agg
 	}
 	if g.held {
 		if !g.settled && len(g.putOff) < aggregatePutOffs {
-			g.putOff = append(g.putOff, pubsub.SeacastPutOff{Root: root, Index: index, Peer: p})
+			g.putOff = append(g.putOff, PutOff{Root: root, Index: index, Peer: p})
 		}
 		return nil, nil, false
 	}
@@ -400,11 +350,6 @@ func (t *AggregateType) prepareWrite(root string, index uint32, p peer.ID) (*agg
 	return c, claim, true
 }
 
-// wireForm is m with data in its place.
-func wireForm(m *pubsubpb.Message, data []byte) *pubsubpb.Message {
-	return &pubsubpb.Message{From: m.From, Data: data, Seqno: m.Seqno, Topic: m.Topic, Signature: m.Signature, Key: m.Key}
-}
-
 // SeacastOfferable says whether an offer of root's group may go out: not while the rule holds the
 // group (Silver's ihave, wire.rs:185-198).
 func (t *AggregateType) SeacastOfferable(root string) bool {
@@ -414,46 +359,17 @@ func (t *AggregateType) SeacastOfferable(root string) bool {
 	return !ok || !g.held
 }
 
-// SeacastAdmit is the admission of a received copy m of a chunk of root's group, before the seen
-// check, as Silver takes a chunk (read_chunk, mod.rs:579-591): a group without a record opens only
-// with its claim, and a chunk without one is of a sender that took this node to have it, so it is not
-// taken, with no fault of the sender. A copy refused here keeps its id unseen, so a later copy with
-// the claim can open the group. A freed group's copies are refused, claim or not.
+// admitAttachment is the admission of a received copy of a chunk of root's group, with the
+// attachment it carried, before the node takes it, as Silver takes a chunk (read_chunk,
+// mod.rs:579-591): a group without a record opens only with its claim, and a chunk without one is of
+// a sender that took this node to have it, so it is not taken, with no fault of the sender. A freed
+// group's copies are refused, claim or not.
 //
-// Silver reads a chunk to its end before it takes the next. Prysm validates off the router's
-// goroutine, after the router admitted every message of an RPC, so a group's record may open only
-// after a claimless copy of it was admitted: the claim a copy carries is noted here, and a claimless
-// copy of a noted group is taken; the record then opens with the noted claim (Open). The first claim
-// noted stands, and the type keeps the last aggregateNotedClaims groups' claims. A message that is no
-// attached message is taken, for validation to reject. Router goroutine.
-func (t *AggregateType) SeacastAdmit(root string, m *pubsub.Message) bool {
-	t.mu.Lock()
-	freed, known := t.freedLocked(root), t.groups[root] != nil || t.noted[root] != nil
-	t.mu.Unlock()
-	if freed {
-		return false
-	}
-	if known {
-		return true
-	}
-	data := m.GetData()
-	if n, err := snappy.DecodedLen(data); err != nil || n > MaxAggregateMessage {
-		return true
-	}
-	decoded, err := snappy.Decode(nil, data)
-	if err != nil {
-		return true
-	}
-	attachment, _, ok := SplitAttached(decoded)
-	if !ok {
-		return true
-	}
-	return t.noteClaim(root, attachment)
-}
-
-// admitAttachment is SeacastAdmit for a chunk whose attachment the Waggle binding read apart from its
-// frame: a freed group's copies are refused, a known group's taken, and another group's only with a
-// claim, which is noted.
+// Silver reads a chunk to its end before it takes the next. Here the binding admits every chunk of
+// what it read before level 1 runs on any, so a group's record may open only after a claimless copy
+// of it was admitted: the claim a copy carries is noted here, and a claimless copy of a noted group is
+// taken; the record then opens with the noted claim (Open). The first claim noted stands, and the
+// type keeps the last aggregateNotedClaims groups' claims.
 func (t *AggregateType) admitAttachment(root string, attachment []byte) bool {
 	t.mu.Lock()
 	freed, known := t.freedLocked(root), t.groups[root] != nil || t.noted[root] != nil
@@ -492,7 +408,7 @@ func (t *AggregateType) noteClaim(root string, attachment []byte) bool {
 
 // Openable says whether a chunk of root's group that passed level 1 may join the group's record or
 // open it, claim being the claim its copy carried (nil for none): a group freed lately takes no chunk;
-// one with a record, or with a claim noted at a copy's admission (SeacastAdmit), takes any; another
+// one with a record, or with a claim noted at a copy's admission (admitAttachment), takes any; another
 // needs a version-1 claim, as Silver's read_chunk has it (mod.rs:579-591).
 func (t *AggregateType) Openable(root string, claim []byte) bool {
 	t.mu.Lock()
@@ -544,14 +460,13 @@ func (t *AggregateType) SeacastLinked(p peer.ID) {
 	}
 }
 
-// SeacastTypeID is the node's id of the aggregates' groups.
-func (*AggregateType) SeacastTypeID() pubsub.TypeID { return pubsub.SeacastTypeAggregate }
-
-func (*AggregateType) Name() string { return AggregateTypeName }
-
-func (t *AggregateType) Params() pubsub.TypeParams { return t.params }
-
-func (t *AggregateType) Topics() []string { return t.cfg.Topics }
+// Known says whether the type met root's group: it records the group, or it noted the group's claim
+// at a copy's admission.
+func (t *AggregateType) Known(root string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.groups[root] != nil || t.noted[root] != nil
+}
 
 // HeaderKnown is true: an aggregate's chunks carry their own header (the descriptor and the group
 // key), checked at validation.
@@ -578,12 +493,6 @@ func (t *AggregateType) Threshold(root string) int {
 		return g.k
 	}
 	return MaxPlainChunks
-}
-
-func (t *AggregateType) Store() pubsub.CellStore { return t.store }
-
-func (*AggregateType) DerivedInterest(string, pubsub.NodeID, pubsub.Join) ([]uint32, bool) {
-	return nil, false
 }
 
 // MarkUnsent records that our own publish of root's group, which opened its record, put none of
@@ -613,17 +522,10 @@ func (t *AggregateType) SlotOf(root string) (uint64, bool) {
 	return 0, false
 }
 
-// TopicOf is the recorded group's topic. A root the type never recorded has none: the binding then
-// takes it for the payload's (pubsub.SeacastTyped).
+// TopicOf is the recorded group's topic. A root the type never recorded has none.
 func (t *AggregateType) TopicOf(root string) (string, bool) {
 	if g := t.record(root); g != nil {
 		return g.topic, true
 	}
 	return "", false
 }
-
-func (*AggregateType) Cross(string, uint32) (pubsub.GroupIndex, string, bool) {
-	return pubsub.GroupIndex{}, "", false
-}
-
-func (*AggregateType) Family(string) string { return AggregateTypeName }

@@ -242,6 +242,14 @@ func (*FakeP2P) JoinSegmentWaggle(_ [4]byte, _ func(context.Context, *ethpb.Exec
 // LeaveSegmentWaggle -- fuzz target, no-op.
 func (*FakeP2P) LeaveSegmentWaggle(_ [4]byte) {}
 
+// JoinSegmentGossip -- fuzz target, no-op.
+func (*FakeP2P) JoinSegmentGossip(_ [4]byte, _ func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
+	return nil
+}
+
+// LeaveSegmentGossip -- fuzz target, no-op.
+func (*FakeP2P) LeaveSegmentGossip(_ [4]byte) {}
+
 // SegmentGroupSeen -- fuzz target, no-op.
 func (*FakeP2P) SegmentGroupSeen(_ [32]byte, _ string, _, _ int) {}
 
@@ -250,9 +258,6 @@ func (*FakeP2P) AggregateGroupOpenable(_ [32]byte, _ []byte) bool { return false
 
 // AggregateGroupSeen -- fuzz target, no-op.
 func (*FakeP2P) AggregateGroupSeen(_ [32]byte, _ string, _ []byte, _, _ int, _ peer.ID) {}
-
-// SegmentGroupCommitted -- fuzz target, no-op.
-func (*FakeP2P) SegmentGroupCommitted(_ [32]byte, _ []byte) {}
 
 // BroadcastSegments -- fuzz target, no-op.
 func (*FakeP2P) BroadcastSegments(_ context.Context, _ []*segments.SegmentMessage) error {

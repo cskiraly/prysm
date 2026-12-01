@@ -66,13 +66,16 @@ type (
 	}
 
 	// SegmentGossiper lets the sync layer tell the payload's path the shape and topic of each group
-	// whose segment passed validation, and hand it a coded group's committed bytes once recovered.
+	// whose segment passed validation, and run the SEACAST node of a fork digest on its binding.
 	SegmentGossiper interface {
 		SegmentGroupSeen(group [32]byte, topic string, count, threshold int)
-		SegmentGroupCommitted(group [32]byte, committed []byte)
 		// JoinSegmentWaggle carries segments at a fork digest over Waggle with the supplied validators.
 		JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error
 		LeaveSegmentWaggle(digest [4]byte)
+		// JoinSegmentGossip carries segments at a fork digest over gossipsub's router with the supplied
+		// validators.
+		JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error
+		LeaveSegmentGossip(digest [4]byte)
 	}
 
 	// AggregateGossiper lets the sync layer ask the PQ aggregates' path whether a chunk that passed

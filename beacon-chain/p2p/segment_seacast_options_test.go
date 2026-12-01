@@ -21,7 +21,6 @@ import (
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 )
 
 // seacastGloasConfig schedules every fork up to Gloas in the first epochs, so the fork schedule has
@@ -52,8 +51,9 @@ func newPubSub(t *testing.T, opts []pubsub.Option) (*pubsub.PubSub, error) {
 }
 
 // TestSeacastWindowFollowsTheSlot checks that the node moves SEACAST's live window with the beacon
-// slot: the router learns the slot it is given, the payload type drops a group's segments at the advance
-// at which the router expires the group and keeps its slot, and a group is noted at the router's slot.
+// slot: a group is noted at the clock's slot until the first advance, and at the slot last advanced to
+// from then on, so that the type and the nodes read one clock; its record goes RecordSlots slots
+// after its slot.
 func TestSeacastWindowFollowsTheSlot(t *testing.T) {
 	seacastGloasConfig(t)
 	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100})
@@ -78,54 +78,56 @@ func TestSeacastWindowFollowsTheSlot(t *testing.T) {
 	require.Equal(t, true, ok)
 	require.Equal(t, uint64(10), seen)
 
-	_, known := s.pubsub.SeacastSlot()
-	require.Equal(t, false, known)
-	s.segmentPayloadType.Store().Put(root, 0, &pubsub.Message{Message: &pubsubpb.Message{}})
+	keep := s.segmentPayloadType.RecordSlots()
 	s.seacastAdvance(11)
-	now, known := s.pubsub.SeacastSlot()
-	require.Equal(t, true, known)
-	require.Equal(t, uint64(11), now)
-	_, held := s.segmentPayloadType.Store().Get(root, 0)
-	require.Equal(t, true, held, "a live group's segment dropped")
-	// At 12 the router expires the group of slot 10 (10 + 2 <= 12), and the type drops its segments
-	// at the same advance, keeping its slot for the router's later drops.
-	s.seacastAdvance(12)
-	_, held = s.segmentPayloadType.Store().Get(root, 0)
-	require.Equal(t, false, held, "an expired group's segment kept")
-	s.seacastAdvance(13)
+	s.seacastAdvance(10 + keep - 1)
 	seen, ok = s.segmentPayloadType.SlotOf(root)
-	require.Equal(t, true, ok, "the expired group's slot forgotten")
+	require.Equal(t, true, ok, "a group's record dropped before its slots passed")
 	require.Equal(t, uint64(10), seen)
+	s.seacastAdvance(10 + keep)
+	_, ok = s.segmentPayloadType.SlotOf(root)
+	require.Equal(t, false, ok, "a group's record kept after its slots passed")
 
-	// The clock moves into slot 16 before the ticker moves the router: a group whose first segment
-	// passes now is the router's slot's (13), not the clock's, so the router doesn't take it for a
-	// group of a future slot.
-	s.genesisTime = s.genesisTime.Add(-6 * slot)
-	require.Equal(t, uint64(16), s.seacastCurrentSlot())
+	// The clock moves three slots past the last advance before the ticker gives the slot: a group
+	// whose first segment passes now is the last advance's slot's, not the clock's, so that no node
+	// takes it for a group of a future slot.
+	last := 10 + keep
+	s.genesisTime = time.Now().Add(-time.Duration(last+3)*slot - slot/2) // lint:ignore uintcast -- a few slots.
+	require.Equal(t, last+3, s.seacastCurrentSlot())
 	fresh := string(bytes.Repeat([]byte{8}, 32))
 	require.Equal(t, true, s.segmentPayloadType.NoteGroup(fresh, topic, 4, 2))
 	seen, ok = s.segmentPayloadType.SlotOf(fresh)
 	require.Equal(t, true, ok)
-	require.Equal(t, uint64(13), seen)
+	require.Equal(t, last, seen)
 }
 
-// TestSeacastRouterOptions: with the segment flag on, the node's options build a router with the payload type on SEACAST's path; a setting that breaks a
-// condition stops startup; and the path's options fail when their order or their phase matcher is wrong.
+// TestSeacastRouterOptions: with the segment flag on, the node's options build a router whose hooks
+// claim the segment topics, with the payload type on SEACAST's path; a setting that breaks a condition
+// stops startup; and with --seacast-waggle, or the flag off, the router runs without hooks.
 func TestSeacastRouterOptions(t *testing.T) {
 	seacastGloasConfig(t)
 
-	t.Run("the node's options build a router", func(t *testing.T) {
+	t.Run("the node's options build a router with the hooks", func(t *testing.T) {
 		reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100})
 		defer reset()
 		s := &Service{cfg: &Config{QueueSize: 600}}
 		opts, err := s.pubsubOptions()
 		require.NoError(t, err)
 		require.NotNil(t, s.segmentPayloadType)
-		require.NotNil(t, s.seacastMetrics)
-		require.Equal(t, true, len(s.segmentPayloadType.Topics()) > 0)
-		for _, topic := range s.segmentPayloadType.Topics() {
-			require.Equal(t, true, isSegmentTopic(topic), topic)
-		}
+		require.NotNil(t, s.segmentDriver)
+		require.Equal(t, (*segmentgossip.AggregateType)(nil), s.segmentAggregateType)
+		require.NoError(t, newRouter(t, opts))
+	})
+
+	t.Run("the aggregates' flag adds their type, forward-all", func(t *testing.T) {
+		reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, EnableSegmentedAggregateGossip: true, SeacastUplinkMbps: 100})
+		defer reset()
+		s := &Service{cfg: &Config{QueueSize: 600}}
+		opts, err := s.pubsubOptions()
+		require.NoError(t, err)
+		require.NotNil(t, s.segmentDriver)
+		require.NotNil(t, s.segmentAggregateType)
+		require.Equal(t, segmentgossip.AggregateRuleForwardAll, s.segmentAggregateType.Rule())
 		require.NoError(t, newRouter(t, opts))
 	})
 
@@ -136,6 +138,18 @@ func TestSeacastRouterOptions(t *testing.T) {
 		_, err := s.pubsubOptions()
 		require.ErrorContains(t, "seacast-uplink-mbps", err)
 		require.Equal(t, (*segmentgossip.PayloadType)(nil), s.segmentPayloadType)
+		require.Equal(t, (*segmentDriver)(nil), s.segmentDriver)
+	})
+
+	t.Run("Waggle, no hooks", func(t *testing.T) {
+		reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastWaggle: true, SeacastUplinkMbps: 100})
+		defer reset()
+		s := &Service{cfg: &Config{QueueSize: 600}}
+		opts, err := s.pubsubOptions()
+		require.NoError(t, err)
+		require.NotNil(t, s.segmentPayloadType)
+		require.Equal(t, (*segmentDriver)(nil), s.segmentDriver)
+		require.NoError(t, newRouter(t, opts))
 	})
 
 	t.Run("flag off, no path", func(t *testing.T) {
@@ -143,56 +157,8 @@ func TestSeacastRouterOptions(t *testing.T) {
 		opts, err := s.pubsubOptions()
 		require.NoError(t, err)
 		require.Equal(t, (*segmentgossip.PayloadType)(nil), s.segmentPayloadType)
+		require.Equal(t, (*segmentDriver)(nil), s.segmentDriver)
 		require.NoError(t, newRouter(t, opts))
-	})
-
-	// The node's options without the path (the flag off), then the path's: RouterOptions puts
-	// WithPhaseForwarding first, and the two cases below replace it.
-	s := &Service{cfg: &Config{QueueSize: 600}}
-	base, err := s.pubsubOptions()
-	require.NoError(t, err)
-	reset := features.InitWithReset(&features.Flags{EnableSegmentedPayloadGossip: true, SeacastUplinkMbps: 100})
-	defer reset()
-	setting, typ := s.seacastSetting(pubsub.NewAllowlistSubscriptionFilter(s.allTopicStrings()...))
-	require.NoError(t, segmentgossip.CheckSetting(setting))
-	path := segmentgossip.RouterOptions(setting, typ, gossipSubHeartbeatInterval, &segmentgossip.PathMetrics{})
-
-	t.Run("the ask window follows the uplink", func(t *testing.T) {
-		// seacast.md §4.13: IWANT_WINDOW (200 ms) times max(1, ASK_UPLINK / UPLINK), ASK_UPLINK 50 Mbps.
-		for _, c := range []struct {
-			mbps int
-			want time.Duration
-		}{{10, time.Second}, {50, 200 * time.Millisecond}, {100, 200 * time.Millisecond}} {
-			at := setting
-			at.UplinkMbps = c.mbps
-			opts := append(append([]pubsub.Option{}, base...), segmentgossip.RouterOptions(at, typ, gossipSubHeartbeatInterval, &segmentgossip.PathMetrics{})...)
-			ps, err := newPubSub(t, opts)
-			require.NoError(t, err)
-			require.Equal(t, c.want, ps.AskWindow(), "at %d Mbps", c.mbps)
-		}
-	})
-
-	t.Run("own chunks first", func(t *testing.T) {
-		// seacast.md §4.12's choose [X3]: the writer sends the node's own chunks first.
-		opts := append(append([]pubsub.Option{}, base...), segmentgossip.RouterOptions(setting, typ, gossipSubHeartbeatInterval, &segmentgossip.PathMetrics{})...)
-		ps, err := newPubSub(t, opts)
-		require.NoError(t, err)
-		require.Equal(t, true, ps.OwnChunksFirst(), "own chunks first")
-	})
-
-	t.Run("phase forwarding left out", func(t *testing.T) {
-		err := newRouter(t, append(append([]pubsub.Option{}, base...), path[1:]...))
-		require.ErrorContains(t, "WithPhaseForwarding", err)
-	})
-
-	t.Run("a phase matcher that takes the segment topic", func(t *testing.T) {
-		topic := typ.Topics()[0]
-		opts := append(append([]pubsub.Option{}, base...),
-			pubsub.WithPhaseForwarding(func(t string) bool { return t == topic }, setting.Params.RNode))
-		opts = append(opts, path[1:]...)
-		err := newRouter(t, opts)
-		require.ErrorContains(t, "is also matched by the phase path", err)
-		require.Equal(t, true, strings.Contains(err.Error(), topic))
 	})
 }
 

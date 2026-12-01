@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -44,19 +45,25 @@ type WaggleConfig struct {
 	// their lifetimes, and its gossip the lazy degree, factor, windows and retransmissions.
 	Gossip pubsub.GossipSubParams
 	// Limits is the deferred store's limit per peer and the live window, as the gossipsub path's.
-	Limits pubsub.SeacastLimits
+	Limits seacast.Limits
 	// UplinkMbps is the node's uplink, which stretches the ask window below askUplinkMbps as on the
 	// gossipsub path.
 	UplinkMbps int
 	// Counted, where set, is told of each rule the node applies, on the node's goroutine.
 	Counted func(seacast.Counter)
 	// Verify is level 1: the accept path's verdict on a chunk the node received. It runs on the
-	// node's goroutine and must neither call the node nor wait for it. The sender is not known there.
+	// node's goroutine, or on gossipsub off it as well (Validators), and must neither call the node
+	// nor wait for it. The sender is not known there.
 	Verify func(seg *ethpb.ExecutionPayloadSegment) ChunkVerdict
 	// Violation is told of each message a peer sent that breaks seacast-bindings.md §1 or §3, and
 	// Events of each of the node's notifications. Neither may block or call the node.
 	Violation func(peer.ID, error)
 	Events    func(seacast.NodeEvent)
+	// Validators and ValidateQueue are, on gossipsub, how many level 1 checks run at once off the
+	// router's loop and how many more wait for one of them (gossipsub.Config). The Waggle node
+	// doesn't read them.
+	Validators    int
+	ValidateQueue int
 }
 
 // WaggleAggregateConfig registers the PQ aggregates and their level 1 validator on Waggle.
@@ -85,7 +92,7 @@ func CheckWaggleUplink(uplinkMbps int) error {
 // own. The relations take the mesh's sizes and no backoff after a PRUNE. Not set: the switches of a
 // host's mesh (JoinPush, JoinedByLink, ForwardPerID) and of a decode (PushRebuilt, DropTombstones),
 // which the Waggle node runs neither. The node's heartbeat is the WaggleNode's (HostHeartbeat).
-func WaggleNodeConfig(p pubsub.TypeParams, cfg WaggleConfig) seacast.Config {
+func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
 	g := cfg.Gossip
 	// The node's holding lasts as long as the router's: the seen cache's lifetime, and at least the
 	// history's.
@@ -196,6 +203,31 @@ type WaggleNode struct {
 	b         *waggle.Binding
 	aggregate bool
 	heartbeat time.Duration
+	waiting   map[seacast.TypeID]*wagglePlace // each type's one place for a publish that waits for the node's goroutine
+}
+
+// wagglePlace is a type's place for a publish that waits for the node's goroutine, held by a
+// publish (Reserve) until it returns. A publish whose caller gave up before the goroutine took it
+// leaves nothing queued there (driver.Driver.Do), so its place is free once it returns.
+type wagglePlace struct {
+	mu   sync.Mutex
+	held bool
+}
+
+func (p *wagglePlace) take() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.held {
+		return false
+	}
+	p.held = true
+	return true
+}
+
+func (p *wagglePlace) free() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.held = false
 }
 
 // NewWaggleNode registers the payload type and optionally the aggregate type on the host's Waggle.
@@ -212,9 +244,9 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 			return nil, errors.New("segmentgossip: Waggle aggregates need the forward-all type, its topic and level 1")
 		}
 		registry.aggregate = &waggleAggregateType{t: a.Type, verify: a.Verify}
-		types = append(types, pubsub.SeacastTypeAggregate)
-		attached = map[seacast.TypeID]waggle.Attached{pubsub.SeacastTypeAggregate: registry.aggregate}
-		topics[pubsub.SeacastTypeAggregate] = a.TopicName
+		types = append(types, TypeAggregate)
+		attached = map[seacast.TypeID]waggle.Attached{TypeAggregate: registry.aggregate}
+		topics[TypeAggregate] = a.TopicName
 	}
 	b, err := waggle.New(h, w, waggle.Config{
 		Driver: driver.Config{
@@ -235,7 +267,11 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 	if err != nil {
 		return nil, err
 	}
-	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval}, nil
+	waiting := make(map[seacast.TypeID]*wagglePlace, len(types))
+	for _, t := range types {
+		waiting[t] = &wagglePlace{}
+	}
+	return &WaggleNode{b: b, aggregate: cfg.Aggregate != nil, heartbeat: cfg.Gossip.HeartbeatInterval, waiting: waiting}, nil
 }
 
 // Run subscribes to the node's topics and runs the node and its heartbeat until ctx ends.
@@ -283,9 +319,20 @@ func (n *WaggleNode) beat(ctx context.Context) {
 // Peers is the peers whose links are up.
 func (n *WaggleNode) Peers() []peer.ID { return n.b.Peers() }
 
-// Runs says whether the node runs type t: the payload always, the aggregate when configured.
-func (n *WaggleNode) Runs(t seacast.TypeID) bool {
-	return t == seacast.TypePayload || t == pubsub.SeacastTypeAggregate && n.aggregate
+// PeersOf is Peers, whatever t: on Waggle, a publish of either type counts the peers whose links are
+// up.
+func (n *WaggleNode) PeersOf(seacast.TypeID) []peer.ID { return n.Peers() }
+
+// Reserve takes type t's one place for a publish that waits for the node's goroutine, and returns
+// the function that gives it back. It returns false while another publish of t holds the place, or
+// when the node doesn't run t. Each type has its own place, so that a payload's publish and an
+// aggregate's don't turn each other away.
+func (n *WaggleNode) Reserve(t seacast.TypeID) (release func(), ok bool) {
+	pl := n.waiting[t]
+	if pl == nil || !pl.take() {
+		return nil, false
+	}
+	return pl.free, true
 }
 
 // Publish hands the node a group's segments, all of them, as the source's chunks, unless ctx ends
@@ -320,7 +367,8 @@ func (n *WaggleNode) PublishAggregate(ctx context.Context, segs []*segments.Segm
 }
 
 // publish publishes shards on the node's goroutine once open allows it, within ctx: a publish whose
-// ctx ends before the goroutine takes it never runs (driver.Driver.Do).
+// ctx ends before the goroutine takes it never runs (driver.Driver.Do); once the goroutine has
+// taken it, publish waits for it and reports what it did.
 func (n *WaggleNode) publish(ctx context.Context, shards []seacast.Chunk, open func() bool) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	err := n.b.Driver().Do(ctx, func(node *seacast.Node[peer.ID], now time.Time) {
@@ -350,7 +398,7 @@ func (r waggleRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
 	switch id {
 	case seacast.TypePayload:
 		return r.payload, true
-	case pubsub.SeacastTypeAggregate:
+	case TypeAggregate:
 		if r.aggregate != nil {
 			return r.aggregate, true
 		}

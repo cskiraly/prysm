@@ -11,76 +11,81 @@ import (
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
+	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/bindings/gossipsub"
 	"github.com/golang/snappy"
-	pubsub "github.com/libp2p/go-libp2p-pubsub"
-	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
-var (
-	_ pubsub.ObjectType       = (*segmentgossip.AggregateType)(nil)
-	_ pubsub.SeacastTyped     = (*segmentgossip.AggregateType)(nil)
-	_ pubsub.SeacastAttaching = (*segmentgossip.AggregateType)(nil)
-)
-
-// aggregateTypeScene is the vectors' group as a node holds it: the type with the group's record
-// open, the group's root, and each chunk's stored message, received as the frame alone, or with the
-// claim at the even indices when claimedStored.
+// aggregateTypeScene is the vectors' group as a node on gossipsub holds it: the type with the
+// group's record open, the aggregates over it, the group's root, each chunk's message as it came,
+// the frame alone or with the claim at the even indices when claimedStored, and each chunk as the
+// aggregates read it from its message.
 type aggregateTypeScene struct {
-	v      *aggregateVectors
-	t      *segmentgossip.AggregateType
-	root   string
-	claim  []byte
-	frames [][]byte
-	stored []*pubsub.Message
+	v        *aggregateVectors
+	t        *segmentgossip.AggregateType
+	a        gossipsub.Attached
+	root     string
+	claim    []byte
+	frames   [][]byte
+	messages [][]byte
+	chunks   []seacast.Chunk
 }
 
 func newAggregateTypeScene(t *testing.T, claimedStored bool, from peer.ID) *aggregateTypeScene {
 	v := loadAggregateVectors(t)
 	s := &aggregateTypeScene{v: v, claim: unhex(t, v.Claim), frames: vectorFrames(t, v)}
 	s.root = string(s.frames[0][:32])
-	s.t = segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{Topics: []string{v.Topic}, UplinkMbps: 50})
+	s.t = segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{UplinkMbps: 50})
+	s.a = segmentgossip.GossipAggregateOf(s.t)
+	require.Equal(t, true, s.t.Open(s.root, v.Topic, s.claim, v.N, v.K, from))
 	for i, f := range s.frames {
 		var attachment []byte
 		if claimedStored && i%2 == 0 {
 			attachment = s.claim
 		}
-		topic := v.Topic
-		s.stored = append(s.stored, &pubsub.Message{Message: &pubsubpb.Message{
-			Data: snappy.Encode(nil, segmentgossip.Attach(attachment, f)), Topic: &topic}})
+		data := snappy.Encode(nil, segmentgossip.Attach(attachment, f))
+		c, admit, err := s.a.Read("t-relay", data)
+		require.NoError(t, err)
+		require.Equal(t, true, admit)
+		require.Equal(t, aggregateGroupID(s.root), c.Group)
+		require.Equal(t, uint32(i), c.Index)
+		require.DeepEqual(t, f, c.Data, "chunk %d holds its frame alone", i)
+		s.messages = append(s.messages, data)
+		s.chunks = append(s.chunks, c)
 	}
-	require.Equal(t, true, s.t.Open(s.root, v.Topic, s.claim, v.N, v.K, from))
 	return s
 }
 
 // write is chunk i written to p, decompressed.
 func (s *aggregateTypeScene) write(t *testing.T, i int, p peer.ID) []byte {
 	t.Helper()
-	m := s.t.SeacastWrite(s.root, uint32(i), s.stored[i], p)
-	require.NotNil(t, m, "chunk %d to %s put off", i, p)
-	require.Equal(t, s.v.Topic, m.GetTopic())
-	dec, err := snappy.Decode(nil, m.GetData())
+	data, ok := s.a.Write(p, s.chunks[i])
+	require.Equal(t, true, ok, "chunk %d to %s put off", i, p)
+	dec, err := snappy.Decode(nil, data)
 	require.NoError(t, err)
 	return dec
 }
 
 // The group's record: until it is open the type places no root (so the binding takes an unseen root
-// for the payload's), and once open it answers with the group's topic, count, threshold and slot.
-// The slot is the wall slot of the group's first chunk (as Silver opens a group), here the
-// clock's 40, not the claim's 33.
+// for the payload's), and once open it places the root and answers with the group's topic, count,
+// threshold and slot. The slot is the wall slot of the group's first chunk (as Silver opens a group),
+// here the clock's 40, not the claim's 33.
 func TestAggregateTypeRecord(t *testing.T) {
 	v := loadAggregateVectors(t)
 	frames := vectorFrames(t, v)
 	root := string(frames[0][:32])
-	typ := segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{Topics: []string{v.Topic}, UplinkMbps: 50,
+	typ := segmentgossip.NewAggregateType(segmentgossip.AggregateConfig{UplinkMbps: 50,
 		CurrentSlot: func() uint64 { return 40 }})
+	a := segmentgossip.GossipAggregateOf(typ)
 	_, ok := typ.TopicOf(root)
 	require.Equal(t, false, ok)
 	_, ok = typ.SlotOf(root)
 	require.Equal(t, false, ok)
-	require.Equal(t, pubsub.SeacastTypeAggregate, typ.SeacastTypeID())
+	require.Equal(t, false, a.Places([32]byte(frames[0][:32])))
 	require.Equal(t, true, typ.Open(root, v.Topic, unhex(t, v.Claim), v.N, v.K, ""))
 	require.Equal(t, false, typ.Open(root, v.Topic, unhex(t, v.Claim), v.N, v.K, ""), "a record opened twice")
+	require.Equal(t, true, a.Places([32]byte(frames[0][:32])))
 	topic, ok := typ.TopicOf(root)
 	require.Equal(t, true, ok)
 	require.Equal(t, v.Topic, topic)
@@ -92,11 +97,12 @@ func TestAggregateTypeRecord(t *testing.T) {
 	require.NotEqual(t, v.Input.Slot, slot)
 	_, ok = typ.TopicOf(string(frames[0][1:33]))
 	require.Equal(t, false, ok, "a root never opened placed")
+	require.Equal(t, false, a.Places([32]byte(frames[0][1:33])), "a root never opened placed")
 }
 
 // The first chunk of a group written to a peer decompresses to u16 LE len(claim) || claim ||
 // frame, 2,799 on minimal; the second chunk to the same peer starts 0x0000, the frame alone. Another
-// peer gets the claim with its own first chunk. What the node stored, a copy with the claim or
+// peer gets the claim with its own first chunk. What the node received, a copy with the claim or
 // without, makes no difference.
 func TestAggregateTypeWritesTheClaimFirst(t *testing.T) {
 	for _, claimedStored := range []bool{false, true} {
@@ -118,7 +124,8 @@ func TestAggregateTypeWritesTheClaimFirst(t *testing.T) {
 	}
 }
 
-// The two messages of a chunk have one id, the vectors' for every chunk of the group.
+// The two messages of a chunk have one id, the vectors' for every chunk of the group, and it is the
+// chunk's id on the node (ChunkID).
 func TestAggregateTypeFormsHaveOneID(t *testing.T) {
 	s := newAggregateTypeScene(t, false, "")
 	for i := range s.frames {
@@ -132,17 +139,20 @@ func TestAggregateTypeFormsHaveOneID(t *testing.T) {
 		id, ok = segmentgossip.AggregateMessageID(s.v.Topic, plain)
 		require.Equal(t, true, ok)
 		require.Equal(t, s.v.MessageIDs[j], hex.EncodeToString([]byte(id)), "chunk %d without the claim", j)
+		id, err := s.a.ChunkID(s.v.Topic, s.chunks[i])
+		require.NoError(t, err)
+		require.Equal(t, s.v.MessageIDs[i], hex.EncodeToString([]byte(id)), "chunk %d on the node", i)
 	}
 }
 
 // A peer that sent us a chunk of the group (the sender of the chunk that opened the record, or
-// the node's word, SeacastTold) or a holding of it never gets the claim; the control, a peer of
+// the driver's word, Told) or a holding of it never gets the claim; the control, a peer of
 // neither, does.
 func TestAggregateTypeToldPeersGetNoClaim(t *testing.T) {
 	opener, sender, holder, other := peer.ID("t-opener"), peer.ID("t-sender"), peer.ID("t-holder"), peer.ID("t-other")
 	s := newAggregateTypeScene(t, false, opener)
-	s.t.SeacastTold(s.root, sender)
-	s.t.SeacastTold(s.root, holder)
+	s.a.Told(aggregateGroupID(s.root), sender)
+	s.a.Told(aggregateGroupID(s.root), holder)
 	for _, p := range []peer.ID{opener, sender, holder} {
 		for i := range s.frames {
 			require.DeepEqual(t, segmentgossip.Attach(nil, s.frames[i]), s.write(t, i, p), "chunk %d to %s", i, p)
@@ -167,13 +177,14 @@ func TestAggregateTypeCompressesEachChunkAtMostTwice(t *testing.T) {
 	require.Equal(t, int64(2*n), s.t.Compressions())
 }
 
-// The send loops write at once. Eight peers are written the whole group in their own orders
-// while another goroutine tells the type of other peers and asks for offers; go test -race with
-// GOMAXPROCS 2 finds no race. Each peer gets the claim once, and no chunk is compressed more than
-// twice.
+// The type takes writes from more than one goroutine at once. Eight peers are written the whole
+// group in their own orders while another goroutine tells the type of other peers and asks for
+// offers; go test -race with GOMAXPROCS 2 finds no race. Each peer gets the claim once, and no chunk
+// is compressed more than twice.
 func TestAggregateTypeConcurrentWrites(t *testing.T) {
 	s := newAggregateTypeScene(t, false, "")
 	n := len(s.frames)
+	g := aggregateGroupID(s.root)
 	claims := make([]int, 8)
 	var wg sync.WaitGroup
 	for k := range claims {
@@ -181,8 +192,8 @@ func TestAggregateTypeConcurrentWrites(t *testing.T) {
 		order := rand.New(rand.NewSource(int64(k))).Perm(n)
 		wg.Go(func() {
 			for _, i := range order {
-				m := s.t.SeacastWrite(s.root, uint32(i), s.stored[i], p)
-				dec, err := snappy.Decode(nil, m.GetData())
+				data, _ := s.a.Write(p, s.chunks[i])
+				dec, err := snappy.Decode(nil, data)
 				if err == nil && !bytes.Equal(dec[:2], []byte{0, 0}) {
 					claims[k]++
 				}
@@ -191,8 +202,8 @@ func TestAggregateTypeConcurrentWrites(t *testing.T) {
 	}
 	wg.Go(func() {
 		for k := range 200 {
-			s.t.SeacastTold(s.root, peer.ID(fmt.Sprintf("t-told-%d", k)))
-			_ = s.t.SeacastOfferable(s.root)
+			s.a.Told(g, peer.ID(fmt.Sprintf("t-told-%d", k)))
+			_ = s.a.Offerable(g)
 			_, _ = s.t.TopicOf(s.root)
 		}
 	})

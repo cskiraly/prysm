@@ -64,8 +64,8 @@ type TestP2P struct {
 	broadcastedPartials   []blocks.PartialDataColumn
 	broadcastedSegments   []*segments.SegmentMessage
 	seenGroups            []SeenSegmentGroup
-	committedGroups       []CommittedSegmentGroup
 	waggleAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
+	gossipAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
 	aggType               *segmentgossip.AggregateType // the aggregates' path, made at its first use
 	aggSlot               uint64
 	seenAggregates        []SeenAggregateGroup
@@ -349,24 +349,29 @@ func (p *TestP2P) SegmentWaggleAccept(digest [4]byte) func(context.Context, *eth
 	return p.waggleAccept[digest]
 }
 
-// CommittedSegmentGroup is one call of SegmentGroupCommitted.
-type CommittedSegmentGroup struct {
-	Group     [32]byte
-	Committed []byte
-}
-
-// SegmentGroupCommitted records the call.
-func (p *TestP2P) SegmentGroupCommitted(group [32]byte, committed []byte) {
+// JoinSegmentGossip records accept as the gossipsub node's level 1 at digest.
+func (p *TestP2P) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.committedGroups = append(p.committedGroups, CommittedSegmentGroup{Group: group, Committed: committed})
+	if p.gossipAccept == nil {
+		p.gossipAccept = map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult{}
+	}
+	p.gossipAccept[digest] = accept
+	return nil
 }
 
-// CommittedSegmentGroups returns the calls of SegmentGroupCommitted, in order.
-func (p *TestP2P) CommittedSegmentGroups() []CommittedSegmentGroup {
+// LeaveSegmentGossip forgets the level 1 at digest.
+func (p *TestP2P) LeaveSegmentGossip(digest [4]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.committedGroups
+	delete(p.gossipAccept, digest)
+}
+
+// SegmentGossipAccept is the level 1 JoinSegmentGossip took at digest, nil if none.
+func (p *TestP2P) SegmentGossipAccept(digest [4]byte) func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.gossipAccept[digest]
 }
 
 // aggregates is the PQ aggregates' path of the test service: a real aggregates' type under Silver's

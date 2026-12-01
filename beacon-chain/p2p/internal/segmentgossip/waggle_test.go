@@ -2,7 +2,10 @@ package segmentgossip_test
 
 import (
 	"bytes"
+	"context"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,7 +15,10 @@ import (
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/wire"
 	"github.com/golang/snappy"
+	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	wlibp2p "github.com/sukunrt/go-waggle/libp2p"
+	gw "github.com/sukunrt/go-waggle/waggle"
 )
 
 // TestChunkOfSegment: the Waggle node's chunk of a segment is the one whose encoding carries the
@@ -124,4 +130,93 @@ func TestWaggleTypeVerify(t *testing.T) {
 	require.Equal(t, seacast.VerdictReject, x.Verify(bad))
 	require.Equal(t, 4, calls, "a malformed chunk ran the accept path")
 	require.Equal(t, true, x.Authenticable(c.Group))
+}
+
+// TestWaggleTypeVerifyConcurrent: level 1 may run off the node's goroutine, several checks at once
+// (the gossipsub driver's Validators). Each check of an ignored copy runs the accept path and ignores
+// the copy, with no state shared between the checks.
+func TestWaggleTypeVerifyConcurrent(t *testing.T) {
+	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
+		CurrentSlot: func() uint64 { return 1 }, UplinkMbps: 50,
+	})
+	var calls atomic.Int32
+	x := segmentgossip.WaggleTypeOf(typ, func(*ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
+		calls.Add(1)
+		return segmentgossip.ChunkIgnore
+	})
+	c, err := segmentgossip.ChunkOfSegment(testSegment())
+	require.NoError(t, err)
+
+	const copies = 8
+	var wg sync.WaitGroup
+	verdicts := make([][2]seacast.Verdict, copies)
+	for i := range copies {
+		ci := c
+		ci.Data = append([]byte(nil), c.Data...)
+		wg.Go(func() {
+			verdicts[i] = [2]seacast.Verdict{x.Verify(ci), x.Verify(ci)}
+		})
+	}
+	wg.Wait()
+	for i, v := range verdicts {
+		require.Equal(t, [2]seacast.Verdict{seacast.VerdictIgnore, seacast.VerdictIgnore}, v, "copy %d", i)
+	}
+	require.Equal(t, int32(2*copies), calls.Load(), "the accept path's runs for %d copies, checked twice each", copies)
+}
+
+// TestWagglePublishGivesUp: a publish whose context ends while the node's goroutine is busy returns
+// at its deadline with the context's error, not once the goroutine is free, and the node never
+// publishes the group.
+func TestWagglePublishGivesUp(t *testing.T) {
+	h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, h.Close()) })
+	w := gw.NewWaggle(gw.WithOutboundSendStreams())
+	stop, err := wlibp2p.ConfigureHost(w, h)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		stop()
+		w.Close()
+	})
+	typ := segmentgossip.NewPayloadType(segmentgossip.PayloadConfig{
+		UplinkMbps:   50,
+		CurrentSlot:  func() uint64 { return 0 },
+		CurrentTopic: func() string { return "t" },
+	})
+	var verified atomic.Int32
+	n, err := segmentgossip.NewWaggleNode(h, w, typ, segmentgossip.WaggleConfig{
+		TopicName:  "t",
+		Gossip:     pubsub.DefaultGossipSubParams(),
+		UplinkMbps: 50,
+		Verify: func(*ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
+			verified.Add(1)
+			return segmentgossip.ChunkAccept
+		},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = n.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-ran
+	})
+
+	// The node's goroutine is freed after 2 s, or at the cleanup, before the node stops.
+	release := segmentgossip.HoldLoop(n)
+	var once sync.Once
+	free := func() { once.Do(release) }
+	t.Cleanup(free)
+	time.AfterFunc(2*time.Second, free)
+	pctx, pcancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer pcancel()
+	start := time.Now()
+	res, err := n.Publish(pctx, []*ethpb.ExecutionPayloadSegment{testSegment()})
+	took := time.Since(start)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, seacast.PublishResult{}, res)
+	require.Equal(t, true, took < time.Second, "the publish returned after %v, while the node was busy", took)
 }

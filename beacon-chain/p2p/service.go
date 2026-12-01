@@ -82,8 +82,9 @@ type Service struct {
 	partialColumnBroadcaster partialdatacolumnbroadcaster.Broadcaster
 	segmentPayloadType       *segmentgossip.PayloadType   // the payload on SEACAST's path; nil with the segment flag off
 	segmentAggregateType     *segmentgossip.AggregateType // the PQ aggregates on SEACAST's path; nil with their flag off
-	seacastMetrics           *segmentgossip.PathMetrics   // what the path's options count
+	upload                   *uploadTracer                // the bytes the router wrote
 	segmentWaggle            *segmentWaggle               // the segment path on Waggle; nil without --seacast-waggle
+	segmentDriver            *segmentDriver               // the segment path on gossipsub's router; nil with --seacast-waggle or without segments
 	joinedTopics             map[string]*pubsub.Topic
 	joinedTopicsLock         sync.RWMutex
 	subnetsLock              map[uint64]*sync.RWMutex
@@ -153,6 +154,7 @@ func NewService(ctx context.Context, cfg *Config) (*Service, error) {
 		subnetsLock:           make(map[uint64]*sync.RWMutex),
 		peerDisconnectionTime: cache.New(1*time.Second, 1*time.Minute),
 		custodyInfoSet:        make(chan struct{}),
+		upload:                newUploadTracer(),
 	}
 
 	if cfg.PartialDataColumns {
@@ -212,11 +214,7 @@ func NewService(ctx context.Context, cfg *Config) (*Service, error) {
 		s.segmentWaggle = sw
 	}
 	// The router is built: its written bytes are the ones exported, until Stop.
-	uploadBytesCollector.set(gs)
-	if s.seacastMetrics != nil {
-		// The router is built: its path's counters are the ones exported, until Stop.
-		seacastPathCollector.m.Store(s.seacastMetrics)
-	}
+	uploadBytesCollector.set(s.upload)
 
 	s.peers = peers.NewStatus(ctx, &peers.StatusConfig{
 		PeerLimit:             int(s.cfg.MaxPeers),
@@ -350,16 +348,13 @@ func (s *Service) Stop() error {
 	if s.dv5Listener != nil {
 		s.dv5Listener.Close()
 	}
-	if s.seacastMetrics != nil {
-		// Only this service's counters: a later service may have taken the collector over.
-		seacastPathCollector.m.CompareAndSwap(s.seacastMetrics, nil)
-	}
-	if s.pubsub != nil {
-		// Only this service's router: a later service may have taken the collector over.
-		uploadBytesCollector.clear(s.pubsub)
-	}
+	// Only this service's router: a later service may have taken the collector over.
+	uploadBytesCollector.clear(s.upload)
 	if s.segmentWaggle != nil {
 		s.segmentWaggle.close()
+	}
+	if s.segmentDriver != nil {
+		s.segmentDriver.close()
 	}
 
 	return nil

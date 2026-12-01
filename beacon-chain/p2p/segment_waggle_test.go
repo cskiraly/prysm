@@ -49,7 +49,7 @@ func TestSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	opts, err := s.pubsubOptions()
 	require.NoError(t, err)
 	require.NotNil(t, s.segmentPayloadType)
-	require.Equal(t, true, s.seacastMetrics == nil, "the router got the SEACAST path")
+	require.Equal(t, true, s.segmentDriver == nil, "the router got the SEACAST hooks")
 	require.NoError(t, newRouter(t, opts))
 	require.Equal(t, pubsub.DefaultGossipSubParams().MaxIHaveMessages, pubsubGossipParam().MaxIHaveMessages)
 
@@ -87,12 +87,13 @@ func TestAggregateSegmentsOnWaggleLeaveGossipsub(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, s.segmentAggregateType)
 	require.Equal(t, segmentgossip.AggregateRuleForwardAll, s.segmentAggregateType.Rule())
-	require.Equal(t, true, s.seacastMetrics == nil, "the router runs without SEACAST")
+	require.Equal(t, true, s.segmentDriver == nil, "the router runs with the SEACAST hooks")
 }
 
-// TestWagglePublisherTypes: a node on Waggle that runs both types publishes both; a node that runs the
-// payload alone turns an aggregate away as not enqueued, so that its caller sends it whole.
-func TestWagglePublisherTypes(t *testing.T) {
+// TestWagglePublishPlacePerType: a node on Waggle that runs both types keeps one publish place per
+// type, so a payload waiting for the node holds no aggregate back; a node that runs the payload alone
+// has no place for an aggregate.
+func TestWagglePublishPlacePerType(t *testing.T) {
 	seacastPQConfig(t)
 	t.Cleanup(features.InitWithReset(&features.Flags{
 		EnableSegmentedPayloadGossip:   true,
@@ -119,11 +120,22 @@ func TestWagglePublisherTypes(t *testing.T) {
 	require.NoError(t, s.JoinSegmentWaggle(payloadAlone, acceptAll, nil))
 
 	n := s.segmentWaggle.node(both)
-	require.Equal(t, true, n.Runs(seacast.TypePayload))
-	require.Equal(t, true, n.Runs(pubsub.SeacastTypeAggregate))
-	alone := s.segmentWaggle.node(payloadAlone)
-	require.Equal(t, true, alone.Runs(seacast.TypePayload))
-	require.Equal(t, false, alone.Runs(pubsub.SeacastTypeAggregate), "an aggregate on a node that runs the payload alone")
+	releasePayload, ok := n.Reserve(seacast.TypePayload)
+	require.Equal(t, true, ok, "the payload's place")
+	_, ok = n.Reserve(seacast.TypePayload)
+	require.Equal(t, false, ok, "a second payload while the first holds the place")
+	releaseAggregate, ok := n.Reserve(segmentgossip.TypeAggregate)
+	require.Equal(t, true, ok, "the aggregate's place while a payload holds the payload's")
+	_, ok = n.Reserve(segmentgossip.TypeAggregate)
+	require.Equal(t, false, ok, "a second aggregate while the first holds the place")
+	releasePayload()
+	releasePayload, ok = n.Reserve(seacast.TypePayload)
+	require.Equal(t, true, ok, "the payload's place once released, the aggregate's still held")
+	releasePayload()
+	releaseAggregate()
+
+	_, ok = s.segmentWaggle.node(payloadAlone).Reserve(segmentgossip.TypeAggregate)
+	require.Equal(t, false, ok, "an aggregate on a node that runs the payload alone")
 }
 
 // TestWaggleOnTheHostOnlyWithTheFlag: with the payload's segments on, a service without
@@ -338,7 +350,7 @@ func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 func waggleEvents(t *testing.T, counter string) float64 {
 	t.Helper()
 	m := &dto.Metric{}
-	require.NoError(t, segmentWaggleEvents.WithLabelValues(counter).Write(m))
+	require.NoError(t, segmentWaggleMetrics.events.WithLabelValues(counter).Write(m))
 	return m.GetCounter().GetValue()
 }
 
@@ -348,8 +360,9 @@ func waggleEvents(t *testing.T, counter string) float64 {
 // waits under its own deadline, and returns at it the same way. Once the node is free, it publishes
 // neither group its callers gave up on: in the second after, no segment of them reaches the other
 // service, and the node's Publish with an ended context publishes nothing. A caller whose context
-// has ended already gets ErrSegmentsNotEnqueued before its batch is converted. After a batch that
-// fails conversion, the next publish goes out.
+// has ended already gets ErrSegmentsNotEnqueued before its batch is converted. The node's place for
+// a publish is free again once the publishes given up on have returned, and after a batch that fails
+// conversion: the next publish goes out.
 func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	svcs, digest := waggleServices(t, 2)
 	src, other := svcs[0], svcs[1]
@@ -410,6 +423,16 @@ func TestBroadcastSegmentsWaggleKeepsTheDeadline(t *testing.T) {
 	// A segment without a descriptor fails conversion, so only the check before it gives this error.
 	require.ErrorIs(t, src.s.BroadcastSegments(ended, []*segments.SegmentMessage{{}}), ErrSegmentsNotEnqueued)
 
+	n := src.s.segmentWaggle.node(digest)
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if give, ok := n.Reserve(seacast.TypePayload); ok {
+			give()
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("the publish given up on never gave the node's place back")
+		}
+	}
 	require.ErrorContains(t, "could not convert", src.s.BroadcastSegments(t.Context(), []*segments.SegmentMessage{{}}))
 	require.NoError(t, src.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xff)), "the publish after a failed conversion")
 }

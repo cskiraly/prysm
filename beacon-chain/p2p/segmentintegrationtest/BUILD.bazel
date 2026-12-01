@@ -4,13 +4,6 @@ go_test(
     name = "go_default_test",
     size = "small",
     srcs = [
-        "seacast_coupling_test.go",
-        "seacast_msgid_test.go",
-        "seacast_offers_test.go",
-        "seacast_parks_test.go",
-        "seacast_path_test.go",
-        "seacast_scoring_test.go",
-        "seacast_v05_test.go",
         "two_node_test.go",
     ],
     deps = [

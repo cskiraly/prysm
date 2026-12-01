@@ -111,6 +111,7 @@ require (
 require leanvm.org/go v0.19.0
 
 require (
+	github.com/cskiraly/seacast-go/bindings/gossipsub v0.0.0-20261201103449-ef2f56db718c
 	github.com/cskiraly/seacast-go/bindings/waggle v0.2.0
 	github.com/sukunrt/go-waggle v0.0.0-20261028121716-7c26a9dc20d1
 )
@@ -304,7 +305,7 @@ require (
 
 require (
 	github.com/coreos/go-systemd v0.0.0-20191104093116-d3cd4ed1dbcf
-	github.com/cskiraly/seacast-go v0.4.0
+	github.com/cskiraly/seacast-go v0.4.1-0.20261201103449-ef2f56db718c
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/gballet/go-libpcsclite v0.0.0-20191108122812-4678299bea08 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
@@ -321,8 +322,9 @@ replace github.com/json-iterator/go => github.com/prestonvanloon/go v1.1.7-0.201
 
 replace github.com/tyler-smith/go-bip39 => ./third_party/go-bip39
 
-// The SEACAST fork of go-libp2p-pubsub, on upstream v0.19.0. go build and go test follow this
-// replace; Bazel does not (deps.bzl), so this branch builds and tests with go.
+// go-libp2p-pubsub with the router's hooks (RouterHooks), on upstream v0.19.0, which seacast-go's
+// gossipsub driver runs on. go build and go test follow this replace; Bazel does not (deps.bzl),
+// so this branch builds and tests with go.
 replace github.com/libp2p/go-libp2p-pubsub => ./third_party/go-libp2p-pubsub
 
 // go-waggle with WithOutboundSendStreams, the option that has a node send a topic on the streams it

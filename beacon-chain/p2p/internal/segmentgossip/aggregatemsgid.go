@@ -28,8 +28,21 @@ const (
 // segment topic does.
 func AggregateMessageID(topic string, decoded []byte) (string, bool) {
 	_, frame, ok := SplitAttached(decoded)
-	if !ok || len(frame) < attachedFixedLen ||
-		binary.LittleEndian.Uint32(frame[attachedProofAtAt:attachedProofAtAt+4]) != attachedFixedLen {
+	if !ok {
+		return "", false
+	}
+	return aggregateFrameID(topic, frame)
+}
+
+// isAttachedFrame says whether frame is an attached frame by its length and proof offset.
+func isAttachedFrame(frame []byte) bool {
+	return len(frame) >= attachedFixedLen &&
+		binary.LittleEndian.Uint32(frame[attachedProofAtAt:attachedProofAtAt+4]) == attachedFixedLen
+}
+
+// aggregateFrameID is AggregateMessageID of a message whose frame is frame, whatever its attachment.
+func aggregateFrameID(topic string, frame []byte) (string, bool) {
+	if !isAttachedFrame(frame) {
 		return "", false
 	}
 	h := sha256.New()
