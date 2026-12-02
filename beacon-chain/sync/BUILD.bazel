@@ -236,6 +236,7 @@ go_test(
         "rpc_send_request_test.go",
         "rpc_status_test.go",
         "rpc_test.go",
+        "segment_decoded_test.go",
         "segment_envelope_admission_test.go",
         "segment_fetch_metrics_test.go",
         "segment_payload_only_test.go",

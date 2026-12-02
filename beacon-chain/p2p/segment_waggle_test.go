@@ -116,8 +116,8 @@ func TestWagglePublishPlacePerType(t *testing.T) {
 		return pubsub.ValidationAccept
 	}
 	both, payloadAlone := [4]byte{1}, [4]byte{2}
-	require.NoError(t, s.JoinSegmentWaggle(both, acceptAll, acceptAggregate))
-	require.NoError(t, s.JoinSegmentWaggle(payloadAlone, acceptAll, nil))
+	require.NoError(t, s.JoinSegmentWaggle(both, acceptAll, acceptAggregate, nil))
+	require.NoError(t, s.JoinSegmentWaggle(payloadAlone, acceptAll, nil, nil))
 
 	n := s.segmentWaggle.node(both)
 	releasePayload, ok := n.Reserve(seacast.TypePayload)
@@ -167,7 +167,7 @@ func TestWaggleOnTheHostOnlyWithTheFlag(t *testing.T) {
 	require.Equal(t, true, serves(s), "/waggle/1.0 with the flag")
 	require.NoError(t, s.Stop())
 	require.Equal(t, false, serves(s), "/waggle/1.0 after Stop")
-	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil), errSegmentWaggleOff, "a join after Stop")
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil, nil), errSegmentWaggleOff, "a join after Stop")
 }
 
 func acceptAll(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
@@ -177,14 +177,15 @@ func acceptAll(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.Validatio
 // TestJoinSegmentWaggleNeedsTheFlag: a service without --seacast-waggle runs no node on Waggle.
 func TestJoinSegmentWaggleNeedsTheFlag(t *testing.T) {
 	s := &Service{}
-	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil), errSegmentWaggleOff)
+	require.ErrorIs(t, s.JoinSegmentWaggle([4]byte{1}, acceptAll, nil, nil), errSegmentWaggleOff)
 	s.LeaveSegmentWaggle([4]byte{1}) // a no-op
 }
 
 // waggleService is a p2p service with --seacast-waggle on a loopback host of its own, without a
 // gossipsub router, and the accept hook its sync service would give it: a reassembler, as the
 // payload's accept path verifies a segment, and the group noted when it opens. While hold is set,
-// the hook says so on entered and waits for hold to close.
+// the hook says so on entered and waits for hold to close. The groups the node decodes are kept in
+// decoded, in the order the node hands them over.
 type waggleService struct {
 	s     *Service
 	reasm *segments.Reassembler
@@ -196,6 +197,21 @@ type waggleService struct {
 	completed int
 	hold      chan struct{}
 	entered   chan struct{}
+	decoded   []DecodedSegmentGroup
+}
+
+// onDecoded keeps a group the node decoded.
+func (w *waggleService) onDecoded(p DecodedSegmentGroup) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.decoded = append(w.decoded, p)
+}
+
+// decodedGroups is the groups the node decoded, in order.
+func (w *waggleService) decodedGroups() []DecodedSegmentGroup {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.decoded)
 }
 
 func (w *waggleService) accept(_ context.Context, pb *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult {
@@ -271,7 +287,7 @@ func waggleServices(t *testing.T, count int) ([]*waggleService, [4]byte) {
 		reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 		require.NoError(t, err)
 		svcs[i] = &waggleService{s: s, reasm: reasm, calls: map[uint32]int{}, groups: map[string]int{}}
-		require.NoError(t, s.JoinSegmentWaggle(digest, svcs[i].accept, nil))
+		require.NoError(t, s.JoinSegmentWaggle(digest, svcs[i].accept, nil, svcs[i].onDecoded))
 	}
 	for i, a := range svcs {
 		for _, b := range svcs[i+1:] {
@@ -294,14 +310,9 @@ func waggleServices(t *testing.T, count int) ([]*waggleService, [4]byte) {
 // waggleTestSlot; seed tells groups apart.
 func waggleTestGroup(t *testing.T, count, threshold int, seed byte) []*segments.SegmentMessage {
 	t.Helper()
-	const size = 1024
 	hasher, err := segments.HasherByID(segments.HashSHA256)
 	require.NoError(t, err)
-	msg := make([]byte, threshold*size)
-	for i := range msg {
-		msg[i] = byte(i*7) ^ seed
-	}
-	segs, err := segments.BuildCodedSegmentMessages(msg, size, count-threshold, hasher)
+	segs, err := segments.BuildCodedSegmentMessages(waggleTestMessage(threshold, seed), waggleTestSegmentSize, count-threshold, hasher)
 	require.NoError(t, err)
 	require.NoError(t, segments.WithContext(segs, hasher, waggleTestSlot, bytes.Repeat([]byte{seed}, 32)))
 	require.Equal(t, count, len(segs))
@@ -309,12 +320,44 @@ func waggleTestGroup(t *testing.T, count, threshold int, seed byte) []*segments.
 	return segs
 }
 
+// requireDecodedOnce checks that the node of every service but the first, the source, decoded segs'
+// group once and handed over its key, its slot, its encoding and its message (waggleTestMessage at
+// threshold and seed), and that the source's node decoded nothing.
+func requireDecodedOnce(t *testing.T, svcs []*waggleService, segs []*segments.SegmentMessage, threshold int, seed byte) {
+	t.Helper()
+	want := DecodedSegmentGroup{
+		Group:     bytesutil.ToBytes32(segs[0].Group),
+		Slot:      waggleTestSlot,
+		Encoding:  segs[0].Descriptor.Encoding,
+		Committed: waggleTestMessage(threshold, seed),
+	}
+	for i, w := range svcs[1:] {
+		decoded := w.decodedGroups()
+		require.Equal(t, 1, len(decoded), "service %d's node decoded the group other than once", i+1)
+		require.DeepEqual(t, want, decoded[0])
+	}
+	require.Equal(t, 0, len(svcs[0].decodedGroups()), "the source decoded its own group")
+}
+
+// waggleTestSegmentSize is the segment size of waggleTestGroup's groups.
+const waggleTestSegmentSize = 1024
+
+// waggleTestMessage is the message waggleTestGroup cuts: threshold segments' worth of bytes.
+func waggleTestMessage(threshold int, seed byte) []byte {
+	msg := make([]byte, threshold*waggleTestSegmentSize)
+	for i := range msg {
+		msg[i] = byte(i*7) ^ seed
+	}
+	return msg
+}
+
 // TestBroadcastSegmentsOverWaggle: five services with --seacast-waggle on loopback hosts,
 // fully connected, each running the payload's node at the current fork digest. One service publishes
 // a coded group of 66 segments, 33 of them needed, through BroadcastSegments. Every other service's
 // accept hook completes the group once, and in the half second after the last completion no hook
-// has run twice on an index. No service has a gossipsub router, so a publish or a receive that
-// reached gossipsub would panic.
+// has run twice on an index. Every other service's node decodes the group once, and hands over the
+// group's key, its slot, its encoding and the message. No service has a gossipsub router, so a
+// publish or a receive that reached gossipsub would panic.
 func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 	const count, threshold = 66, 33
 	svcs, _ := waggleServices(t, 5)
@@ -339,6 +382,7 @@ func TestBroadcastSegmentsOverWaggle(t *testing.T) {
 		require.Equal(t, 1, maxCalls)
 		require.Equal(t, 0, rejected)
 	}
+	requireDecodedOnce(t, svcs, segs, threshold, 0xbb)
 	// The nodes' counters are exported: each receiver took in at least K chunks in frames, which
 	// the node's Accept counts.
 	got := waggleEvents(t, "Accept") - arrived
@@ -490,7 +534,7 @@ func TestSegmentWaggleLeaveWhileBusy(t *testing.T) {
 	require.Equal(t, true, time.Since(start) < deadline, "the publish waited %v", time.Since(start))
 
 	joined := make(chan error, 1)
-	go func() { joined <- src.s.JoinSegmentWaggle(digest, src.accept, nil) }()
+	go func() { joined <- src.s.JoinSegmentWaggle(digest, src.accept, nil, nil) }()
 	select {
 	case <-joined:
 		t.Fatal("the join returned while the old node was still stopping")

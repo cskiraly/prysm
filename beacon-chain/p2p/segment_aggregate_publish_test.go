@@ -45,7 +45,7 @@ func aggregatePublisher(t *testing.T, peered bool, extra ...pubsub.Option) (*Ser
 	acceptAggregate := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	require.NoError(t, svc.JoinSegmentGossip(digest, acceptAll, acceptAggregate))
+	require.NoError(t, svc.JoinSegmentGossip(digest, acceptAll, acceptAggregate, nil))
 	if !peered {
 		return svc, fullTopic, nil
 	}
@@ -57,7 +57,7 @@ func aggregatePublisher(t *testing.T, peered bool, extra ...pubsub.Option) (*Ser
 		default:
 		}
 		return pubsub.ValidationAccept
-	}))
+	}, nil))
 	require.NoError(t, p2.host.Connect(t.Context(), peer.AddrInfo{ID: svc.host.ID(), Addrs: svc.host.Addrs()}))
 	require.Eventually(t, func() bool {
 		for _, s := range []*Service{svc, p2} {
@@ -180,7 +180,7 @@ func TestBroadcastAggregateSegmentsPayloadPeerOnly(t *testing.T) {
 	digest, err := svc.currentForkDigest()
 	require.NoError(t, err)
 	payloadOnly := driverService(t, 33)
-	require.NoError(t, payloadOnly.JoinSegmentGossip(digest, acceptAll, nil))
+	require.NoError(t, payloadOnly.JoinSegmentGossip(digest, acceptAll, nil, nil))
 	require.NoError(t, payloadOnly.host.Connect(t.Context(), peer.AddrInfo{ID: svc.host.ID(), Addrs: svc.host.Addrs()}))
 	require.Eventually(t, func() bool {
 		n := svc.segmentDriver.node(digest)

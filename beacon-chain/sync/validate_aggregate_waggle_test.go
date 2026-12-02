@@ -100,6 +100,7 @@ func TestAggregateSegmentsOverWaggle(t *testing.T) {
 		func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 			return pubsub.ValidationIgnore
 		},
+		nil,
 	))
 
 	sent, err := src.BroadcastAggregateSegments(t.Context(), signed)

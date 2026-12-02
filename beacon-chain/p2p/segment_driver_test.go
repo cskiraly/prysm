@@ -115,7 +115,7 @@ func driverPeer(t *testing.T, extra ...pubsub.Option) (*waggleService, [4]byte) 
 	reasm, err := segments.NewReassembler(segments.ReassemblerConfig{AllowUnauthenticated: true})
 	require.NoError(t, err)
 	w := &waggleService{s: s, reasm: reasm, calls: map[uint32]int{}, groups: map[string]int{}}
-	require.NoError(t, s.JoinSegmentGossip(digest, w.accept, nil))
+	require.NoError(t, s.JoinSegmentGossip(digest, w.accept, nil, w.onDecoded))
 	return w, digest
 }
 
@@ -131,7 +131,8 @@ func gossipEvents(t *testing.T, counter string) float64 {
 // on loopback hosts, fully connected, each running the payload's node at the current fork digest.
 // One service publishes a coded group of 66 segments, 33 of them needed, through BroadcastSegments.
 // Every other service's accept hook completes the group once, and in the half second after the last
-// completion no hook has run twice on an index. Each receiver took in at least K chunks, as the
+// completion no hook has run twice on an index. Every other service's node decodes the group once,
+// and hands over the message (requireDecodedOnce). Each receiver took in at least K chunks, as the
 // nodes' exported counter has it, and the source's router wrote the segment topic's frames.
 func TestBroadcastSegmentsOverGossip(t *testing.T) {
 	const count, threshold = 66, 33
@@ -158,6 +159,7 @@ func TestBroadcastSegmentsOverGossip(t *testing.T) {
 		require.Equal(t, 1, maxCalls)
 		require.Equal(t, 0, rejected)
 	}
+	requireDecodedOnce(t, svcs, segs, threshold, 0xbb)
 	got := gossipEvents(t, "Accept") - arrived
 	t.Logf("chunks taken in, as exported: %.0f", got)
 	require.Equal(t, true, got >= float64((len(svcs)-1)*threshold), "%.0f chunks taken in, as exported", got)
@@ -176,7 +178,7 @@ func segmentTopicAt(s *Service, digest [4]byte) string {
 // leave there is a no-op.
 func TestJoinSegmentGossipNeedsTheFlag(t *testing.T) {
 	s := &Service{}
-	require.ErrorIs(t, s.JoinSegmentGossip([4]byte{1}, acceptAll, nil), errSegmentGossipOff)
+	require.ErrorIs(t, s.JoinSegmentGossip([4]byte{1}, acceptAll, nil, nil), errSegmentGossipOff)
 	s.LeaveSegmentGossip([4]byte{1})
 }
 
@@ -200,7 +202,7 @@ func TestSegmentGossipLeaveAndJoin(t *testing.T) {
 	require.Equal(t, false, joined, "the segment topic still joined after the leave returned")
 	require.ErrorIs(t, src.s.BroadcastSegments(t.Context(), waggleTestGroup(t, 8, 4, 0xe1)), ErrSegmentsNoPeers)
 
-	require.NoError(t, src.s.JoinSegmentGossip(digest, src.accept, nil))
+	require.NoError(t, src.s.JoinSegmentGossip(digest, src.accept, nil, nil))
 	require.Eventually(t, func() bool {
 		n := src.s.segmentDriver.node(digest)
 		return n != nil && n != old && len(n.Peers()) == 1
@@ -239,7 +241,7 @@ func TestSegmentGossipPublishPlacePerType(t *testing.T) {
 	acceptAggregate := func(context.Context, peer.ID, *pubsub.Message) pubsub.ValidationResult {
 		return pubsub.ValidationAccept
 	}
-	require.NoError(t, s.JoinSegmentGossip(digest, acceptAll, acceptAggregate))
+	require.NoError(t, s.JoinSegmentGossip(digest, acceptAll, acceptAggregate, nil))
 
 	n := s.segmentDriver.node(digest)
 	releasePayload, ok := n.Reserve(seacast.TypePayload)

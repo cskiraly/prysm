@@ -64,8 +64,9 @@ func newSegmentDriver(aggregates bool) *segmentDriver {
 // which are the node's relations; their messages reach the node, not the subscriptions. The callbacks
 // validate on workers, as many and with as long a queue as the router's validators have. A chunk
 // beyond both is validated on the router's event loop, so the callbacks must neither call the router
-// nor wait for it.
-func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error {
+// nor wait for it. decoded takes each coded payload group the node decodes, on the router's event
+// loop, under the same rule.
+func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx, decoded func(DecodedSegmentGroup)) error {
 	sd := s.segmentDriver
 	if sd == nil || s.segmentPayloadType == nil {
 		return errSegmentGossipOff
@@ -74,7 +75,7 @@ func (s *Service) JoinSegmentGossip(digest [4]byte, accept func(context.Context,
 	aggregateTopic := s.aggregateSegmentTopic(digest)
 	var cfg segmentgossip.WaggleConfig
 	n, started, err := sd.join(s.ctx, digest, errSegmentGossipOff, func(ctx context.Context) (*segmentgossip.GossipNode, error) {
-		cfg = s.segmentNodeConfig(ctx, digest, topic, aggregateTopic, segmentGossipMetrics, accept, acceptAggregate)
+		cfg = s.segmentNodeConfig(ctx, digest, topic, aggregateTopic, segmentGossipMetrics, accept, acceptAggregate, decoded)
 		// The router's own validators: pubsub's default workers, and the queue pubsubOptions sets.
 		cfg.Validators, cfg.ValidateQueue = runtime.NumCPU(), int(s.cfg.QueueSize)
 		topics := []string{topic}

@@ -72,8 +72,9 @@ func aggregateWaggleTopic(digest [4]byte) string {
 }
 
 // JoinSegmentWaggle runs the node at digest until LeaveSegmentWaggle or service shutdown.
-// The callbacks validate on the node's goroutine, which they must neither call nor wait for.
-func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error {
+// The callbacks validate on the node's goroutine, which they must neither call nor wait for. decoded
+// takes each coded payload group the node decodes, on that goroutine too.
+func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx, decoded func(DecodedSegmentGroup)) error {
 	sw := s.segmentWaggle
 	if sw == nil || s.segmentPayloadType == nil {
 		return errSegmentWaggleOff
@@ -81,7 +82,7 @@ func (s *Service) JoinSegmentWaggle(digest [4]byte, accept func(context.Context,
 	topic := segmentWaggleTopic(digest)
 	var cfg segmentgossip.WaggleConfig
 	n, started, err := sw.join(s.ctx, digest, errSegmentWaggleOff, func(ctx context.Context) (*segmentgossip.WaggleNode, error) {
-		cfg = s.segmentNodeConfig(ctx, digest, topic, aggregateWaggleTopic(digest), segmentWaggleMetrics, accept, acceptAggregate)
+		cfg = s.segmentNodeConfig(ctx, digest, topic, aggregateWaggleTopic(digest), segmentWaggleMetrics, accept, acceptAggregate, decoded)
 		n, err := segmentgossip.NewWaggleNode(s.host, sw.w, s.segmentPayloadType, cfg)
 		if err != nil {
 			return nil, errors.Wrap(err, "could not make the SEACAST node on Waggle")

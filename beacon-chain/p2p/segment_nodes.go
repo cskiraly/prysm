@@ -211,7 +211,8 @@ func (m segmentNodeMetrics) counted() func(seacast.Counter) {
 
 // segmentNodeConfig is the node's settings at digest, on the binding whose topic names are topic and
 // aggregateTopic, with accept and acceptAggregate as its level 1, which run until ctx ends.
-// acceptAggregate nil: the node runs the payload alone.
+// acceptAggregate nil: the node runs the payload alone. decoded takes each coded payload group the
+// node decodes, on the node's goroutine; nil: nothing takes them.
 func (s *Service) segmentNodeConfig(
 	ctx context.Context,
 	digest [4]byte,
@@ -219,6 +220,7 @@ func (s *Service) segmentNodeConfig(
 	m segmentNodeMetrics,
 	accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult,
 	acceptAggregate pubsub.ValidatorEx,
+	decoded func(DecodedSegmentGroup),
 ) segmentgossip.WaggleConfig {
 	cfg := segmentgossip.WaggleConfig{
 		Digest:     digest,
@@ -235,8 +237,13 @@ func (s *Service) segmentNodeConfig(
 			log.WithError(err).WithField("peer", p).Debug("Peer broke SEACAST's encoding")
 		},
 		Events: func(e seacast.NodeEvent) {
-			if e.Kind == seacast.EventFault {
+			switch e.Kind {
+			case seacast.EventFault:
 				m.faults.WithLabelValues(fmt.Sprint(e.Fault)).Inc()
+			case seacast.EventDecoded:
+				if p, ok := e.Payload.(*segmentgossip.DecodedPayload); ok && decoded != nil {
+					decoded(*p)
+				}
 			}
 		},
 	}

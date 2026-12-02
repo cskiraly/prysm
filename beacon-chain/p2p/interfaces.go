@@ -69,12 +69,13 @@ type (
 	// whose segment passed validation, and run the SEACAST node of a fork digest on its binding.
 	SegmentGossiper interface {
 		SegmentGroupSeen(group [32]byte, topic string, count, threshold int)
-		// JoinSegmentWaggle carries segments at a fork digest over Waggle with the supplied validators.
-		JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error
+		// JoinSegmentWaggle carries segments at a fork digest over Waggle with the supplied validators,
+		// and hands decoded each coded payload group the node decodes.
+		JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx, decoded func(DecodedSegmentGroup)) error
 		LeaveSegmentWaggle(digest [4]byte)
 		// JoinSegmentGossip carries segments at a fork digest over gossipsub's router with the supplied
-		// validators.
-		JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx) error
+		// validators, and hands decoded each coded payload group the node decodes.
+		JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx, decoded func(DecodedSegmentGroup)) error
 		LeaveSegmentGossip(digest [4]byte)
 	}
 

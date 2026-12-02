@@ -30,6 +30,7 @@ go_test(
         "codec_test.go",
         "context_test.go",
         "gf256_test.go",
+        "reassembler_admit_test.go",
         "reassembler_test.go",
         "rs_oracle_test.go",
         "rs_test.go",

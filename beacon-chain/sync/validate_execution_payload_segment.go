@@ -150,11 +150,13 @@ func (s *Service) joinSegmentGossip(nse params.NetworkScheduleEntry) {
 // join, with the accept path as the node's level 1: the node's side of the accept path, as
 // validateExecutionPayloadSegment is a plain gossipsub topic's. The node's level 1 is not told the
 // sender, so the per-peer budget on opening groups does not apply there. The place the path notes a
-// group under is the segment topic's gossip name at the digest.
+// group under is the segment topic's gossip name at the digest. The node decodes each coded group
+// itself and hands over the payload (segmentGroupDecoded), so its level 1 only checks a coded group's
+// chunks.
 func (s *Service) joinSegmentNode(
 	nse params.NetworkScheduleEntry,
 	binding string,
-	join func([4]byte, func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, pubsub.ValidatorEx) error,
+	join func([4]byte, func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, pubsub.ValidatorEx, func(p2p.DecodedSegmentGroup)) error,
 ) {
 	place := s.addDigestToTopic(p2p.ExecutionPayloadSegmentTopicFormat, nse.ForkDigest) + s.cfg.p2p.Encoding().ProtocolSuffix()
 	if s.subscriptionRequestExpired(nse) {
@@ -182,7 +184,7 @@ func (s *Service) joinSegmentNode(
 		ctx, cancel := context.WithTimeout(ctx, pubsubMessageTimeout)
 		defer cancel()
 		defer context.AfterFunc(s.ctx, cancel)()
-		v, err := s.acceptSegment(ctx, segmentArrival{place: place, digest: digest, chunk: chunk})
+		v, err := s.acceptSegment(ctx, segmentArrival{place: place, digest: digest, chunk: chunk, decodes: true})
 		if err != nil {
 			log.WithError(err).WithField("verdict", v.gossip()).Debugf("Payload segment from %s not accepted", binding)
 		}
@@ -212,7 +214,8 @@ func (s *Service) joinSegmentNode(
 			return res
 		}
 	}
-	if err := join(digest, accept, acceptAggregate); err != nil {
+	decoded := func(p p2p.DecodedSegmentGroup) { s.segmentGroupDecoded(digest, binding, p) }
+	if err := join(digest, accept, acceptAggregate, decoded); err != nil {
 		log.WithError(err).WithFields(s.subscribeLogFields(place, nse)).Errorf("Could not carry segments over %s", binding)
 	}
 }
@@ -229,6 +232,10 @@ type segmentArrival struct {
 	// as.
 	digest [4]byte
 	chunk  *ethpb.ExecutionPayloadSegment
+	// decodes is set where the binding's node decodes each coded group from the chunks it holds and hands
+	// over the payload (segmentGroupDecoded): the path then checks a coded group's chunks and neither
+	// buffers nor recovers them.
+	decodes bool
 }
 
 // acceptSegment is a payload chunk's accept path, whatever binding carried it. It runs from the chunk to a
@@ -284,7 +291,13 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 		}
 	}
 
-	complete, err := s.segmentReassembler.Add(hasher, seg)
+	var complete []byte
+	if a.decodes && seg.Descriptor.Version == segments.VersionCoded {
+		// The node decodes the group from the chunks it holds, and hands over the payload.
+		err = s.segmentReassembler.Admit(hasher, seg)
+	} else {
+		complete, err = s.segmentReassembler.Add(hasher, seg)
+	}
 	if err != nil {
 		if errors.Is(err, segmentauth.ErrFirstSeenConflict) {
 			// The interim authority's assumption is that at most one earlier slot's group is still
@@ -299,37 +312,56 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 	count, threshold := int(seg.Descriptor.Count), int(seg.Descriptor.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
 	s.cfg.p2p.SegmentGroupSeen(bytesutil.ToBytes32(seg.Group), a.place, count, threshold)
 	if complete == nil {
-		// Buffered a new segment, or one more of a group already delivered. Accept so it
-		// propagates: it is verified and belongs to an authenticated descriptor, which is
-		// the whole precondition for forwarding.
+		// Buffered a new segment, one more of a group already delivered, or a chunk of a group the
+		// node decodes itself. Accept so it propagates: it is verified and belongs to an
+		// authenticated descriptor, which is the whole precondition for forwarding.
 		return segmentAccept, nil
 	}
 
 	// This node holds what the root committed to. It asks for no more of the group: the router's
 	// group machine stops the group's asks once its decoder completes it (stop-pull).
+	v, _, err := s.admitRecoveredPayload(ctx, a.digest, seg.Slot, seg.Descriptor.Encoding, complete)
+	if errors.Is(err, errEnvelopeOfAnotherSlot) {
+		// Ignored, and counted and logged there: the segment itself is not at fault.
+		return v, nil
+	}
+	return v, err
+}
 
-	payload, err := decodeSegmentedPayload(seg.Descriptor.Encoding, complete)
+// errEnvelopeOfAnotherSlot is a group's payload whose envelope names a slot other than the one the
+// group's key binds.
+var errEnvelopeOfAnotherSlot = errors.New("the payload envelope is not of its group's slot")
+
+// admitRecoveredPayload takes the bytes a payload group's root commits to, recovered from the group
+// at digest, whose key binds slot: it undoes the descriptor's encoding enc, decodes the envelope of
+// the digest's fork, checks its slot, and gives it the envelope topic's checks. An envelope that
+// passes is imported on segmentWork. The verdict is on the bytes: Reject where they don't decode as
+// the descriptor says or don't make the fork's envelope, which only the builder can cause; Ignore at a
+// digest the node's schedule lacks, and for an envelope of another slot (errEnvelopeOfAnotherSlot);
+// Accept otherwise, whatever the admission's result, which comes second.
+func (s *Service) admitRecoveredPayload(ctx context.Context, digest [4]byte, slot uint64, enc segments.Encoding, committed []byte) (segmentVerdict, pubsub.ValidationResult, error) {
+	payload, err := decodeSegmentedPayload(enc, committed)
 	if err != nil {
 		// The bytes hashed to an authenticated root, so a failure here means the builder
 		// committed to something that does not decode as it said. Reject: it is attributable.
-		return segmentReject, err
+		return segmentReject, pubsub.ValidationIgnore, err
 	}
-	envelope, err := envelopeOfDigest(a.digest)
+	envelope, err := envelopeOfDigest(digest)
 	if err != nil {
 		// The node takes chunks only at digests its schedule has.
-		return segmentIgnore, err
+		return segmentIgnore, pubsub.ValidationIgnore, err
 	}
 	if err := envelope.UnmarshalSSZ(payload); err != nil {
 		// Likewise: the builder committed to something that is not its fork's envelope.
-		return segmentReject, err
+		return segmentReject, pubsub.ValidationIgnore, err
 	}
 	segmentReassembledCounter.Inc()
 	// The group's key binds its slot, so a payload of another slot was published under a false one.
 	// The node does not import it from this group.
-	if slot, ok := envelopeSlot(envelope); !ok || slot != seg.Slot {
+	if envSlot, ok := envelopeSlot(envelope); !ok || envSlot != slot {
 		segmentGroupRefusedCounter.WithLabelValues(segmentRefusedSlot).Inc()
-		log.WithFields(logrus.Fields{"groupSlot": seg.Slot, "payloadSlot": slot}).Debug("Reassembled payload envelope is not of its group's slot")
-		return segmentIgnore, nil
+		log.WithFields(logrus.Fields{"groupSlot": slot, "payloadSlot": envSlot}).Debug("Reassembled payload envelope is not of its group's slot")
+		return segmentIgnore, pubsub.ValidationIgnore, errEnvelopeOfAnotherSlot
 	}
 	// From here on the segment is accepted, so it reaches the binding's path.
 
@@ -349,7 +381,7 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 	if res != pubsub.ValidationAccept {
 		// Queued for its block, or refused.
 		log.WithError(err).WithFields(envelopeFields(ro)).Debug("Reassembled payload envelope not imported on completion")
-		return segmentAccept, nil
+		return segmentAccept, res, nil
 	}
 	// The envelope passed and is marked seen, so this node takes no other copy of it: the import
 	// starts here rather than at the delivery of this segment, which the router may still drop
@@ -365,7 +397,39 @@ func (s *Service) acceptOpenSegment(ctx context.Context, a segmentArrival) (segm
 			}
 		})
 	}
-	return segmentAccept, nil
+	return segmentAccept, res, nil
+}
+
+// segmentGroupDecoded takes the payload the SEACAST node at digest, on binding, decoded from a coded
+// group's chunks it holds, and admits and imports it as the accept path does a group it reassembled
+// (admitRecoveredPayload). The node calls it on its goroutine, once per group, so the work runs on
+// segmentWork, under the import's deadline, and only while the node takes chunks (segmentPathOpen).
+func (s *Service) segmentGroupDecoded(digest [4]byte, binding string, p p2p.DecodedSegmentGroup) {
+	s.segmentWork.Go(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.WithField("error", r).
+					WithField("recoveredAt", "segmentGroupDecoded").
+					WithField("binding", binding).
+					WithField("stack", string(debug.Stack())).
+					Error("Panic occurred")
+			}
+		}()
+		if v, _ := s.segmentPathOpen(); v != segmentAccept {
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, pubsubMessageTimeout)
+		defer cancel()
+		v, res, err := s.admitRecoveredPayload(ctx, digest, p.Slot, p.Encoding, p.Committed)
+		if err != nil || v != segmentAccept {
+			log.WithError(err).WithFields(logrus.Fields{
+				"group":    fmt.Sprintf("%#x", p.Group),
+				"slot":     p.Slot,
+				"verdict":  v.gossip(),
+				"admitted": res,
+			}).Debugf("Payload group decoded by the node on %s not imported", binding)
+		}
+	})
 }
 
 // importReassembledEnvelope imports an envelope its group completed, as the envelope topic's

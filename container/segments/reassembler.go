@@ -47,6 +47,9 @@ type group struct {
 	// recognised as belonging to a finished group rather than reopening it: a coded group
 	// keeps producing arrivals past its threshold, and a plain one still sees duplicates.
 	delivered bool
+	// elsewhere marks a group opened by Admit, whose message the caller recovers itself: it buffers
+	// nothing and delivers nothing.
+	elsewhere bool
 }
 
 // Reassembler collects verified segments until a message is complete.
@@ -97,35 +100,14 @@ func (r *Reassembler) Add(h Hasher, m *SegmentMessage) ([]byte, error) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pruneExpiredLocked()
-
-	g, ok := r.groups[key]
-	if !ok {
-		if len(r.groups) >= r.cfg.MaxGroups {
-			return nil, fmt.Errorf("%w: %d groups", ErrTooManyGroups, len(r.groups))
-		}
-		// Authenticate once per group, before the first segment is buffered, so an
-		// unauthenticated descriptor costs no memory and is never partially accepted.
-		if r.cfg.Auth != nil {
-			if err := r.cfg.Auth.AuthenticateDescriptor(m.Descriptor, []byte(key)); err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrUnauthenticatedDescriptor, err)
-			}
-		}
-		g = &group{
-			desc:    m.Descriptor,
-			segs:    make([][]byte, m.Descriptor.Count),
-			created: r.cfg.Now(),
-		}
-		r.groups[key] = g
-	} else if !descriptorsEqual(g.desc, m.Descriptor) {
-		// GroupID is derived from the descriptor, so this should be unreachable; checked
-		// anyway so a hash collision cannot silently mix two messages.
-		return nil, ErrDescriptorConflict
+	g, err := r.openLocked(key, m.Descriptor, false)
+	if err != nil {
+		return nil, err
 	}
 
 	// Verified against the pinned root, so the segment is genuine; the group just has no
 	// further use for it.
-	if g.delivered {
+	if g.delivered || g.elsewhere {
 		return nil, nil
 	}
 	idx := int(m.Index)
@@ -146,7 +128,6 @@ func (r *Reassembler) Add(h Hasher, m *SegmentMessage) ([]byte, error) {
 		return nil, nil
 	}
 	var msg []byte
-	var err error
 	if g.desc.Version == VersionCoded {
 		msg, err = RecoverAndVerify(g.desc, h, g.segs)
 		if err != nil {
@@ -165,6 +146,54 @@ func (r *Reassembler) Add(h Hasher, m *SegmentMessage) ([]byte, error) {
 	r.releaseLocked(g)
 	g.delivered = true
 	return msg, nil
+}
+
+// Admit verifies a segment as Add does, and opens its group as Add does, authenticating the
+// descriptor once, but buffers nothing and never reassembles: for a group whose message the caller
+// recovers itself, as a node that decodes the group from the segments it holds. Add takes no
+// segment of a group Admit opened, and Admit buffers none of a group Add opened.
+func (r *Reassembler) Admit(h Hasher, m *SegmentMessage) error {
+	if err := m.Verify(h); err != nil {
+		return err
+	}
+	key := string(m.Descriptor.GroupID(h))
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, err := r.openLocked(key, m.Descriptor, true)
+	return err
+}
+
+// openLocked is the group key names, opened with desc if it is not open: within the group cap, and
+// once its descriptor is authenticated. A group Admit opens (elsewhere) gets no buffers. Groups past
+// their TTL go first.
+func (r *Reassembler) openLocked(key string, desc *Descriptor, elsewhere bool) (*group, error) {
+	r.pruneExpiredLocked()
+	g, ok := r.groups[key]
+	if ok {
+		if !descriptorsEqual(g.desc, desc) {
+			// GroupID is derived from the descriptor, so this should be unreachable; checked
+			// anyway so a hash collision cannot silently mix two messages.
+			return nil, ErrDescriptorConflict
+		}
+		return g, nil
+	}
+	if len(r.groups) >= r.cfg.MaxGroups {
+		return nil, fmt.Errorf("%w: %d groups", ErrTooManyGroups, len(r.groups))
+	}
+	// Authenticate once per group, before the first segment is buffered, so an
+	// unauthenticated descriptor costs no memory and is never partially accepted.
+	if r.cfg.Auth != nil {
+		if err := r.cfg.Auth.AuthenticateDescriptor(desc, []byte(key)); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUnauthenticatedDescriptor, err)
+		}
+	}
+	g = &group{desc: desc, created: r.cfg.Now(), elsewhere: elsewhere}
+	if !elsewhere {
+		g.segs = make([][]byte, desc.Count)
+	}
+	r.groups[key] = g
+	return g, nil
 }
 
 // Complete reports whether a group's message has been reassembled and returned. False for a

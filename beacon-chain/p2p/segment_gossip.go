@@ -10,6 +10,12 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// DecodedSegmentGroup is a coded payload group as a SEACAST node's decode recovered it, from the
+// segments the node holds: the group's key, the slot the key binds, the descriptor's encoding and the
+// bytes the group's root commits to. The node hands it over once per group, after it stored and pushed
+// the segments it rebuilt.
+type DecodedSegmentGroup = segmentgossip.DecodedPayload
+
 // SegmentGroupSeen tells the payload's path the shape of a group and the topic its segments travel
 // on, once a segment of it passed validation or this node is about to publish it. The first time
 // while the path's record of the group stands, the group is logged with its key (seacast-lite.md §1's

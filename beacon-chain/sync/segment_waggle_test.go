@@ -20,11 +20,12 @@ import (
 
 // TestSegmentAcceptPathOverWaggle: with the segments on Waggle, the sync service hands the p2p service
 // the accept path at the current fork digest, as the Waggle node's level 1. Through it, a coded group's
-// K chunks are each accepted, without a sender, and the K-th imports the envelope; the path notes the
-// group under the segment topic's gossip name. A chunk whose group key is not its descriptor's is
-// rejected, and ignored where the validation's context has ended, as gossipsub's wrapper does, or
-// sync has stopped. As on gossipsub, a chunk is ignored before chain start, and at a digest other
-// than the current one, without reaching the path.
+// K chunks are each accepted, without a sender, and neither buffered nor recovered, since the node
+// decodes the group itself; the payload it hands over (SegmentDecoded) imports the envelope, once. The
+// path notes the group under the segment topic's gossip name. A chunk whose group key is not its
+// descriptor's is rejected, and ignored where the validation's context has ended, as gossipsub's
+// wrapper does, or sync has stopped. As on gossipsub, a chunk is ignored before chain start, and at a
+// digest other than the current one, without reaching the path.
 func TestSegmentAcceptPathOverWaggle(t *testing.T) {
 	testSegmentAcceptPathOverNode(t,
 		func(s *Service, nse params.NetworkScheduleEntry) { s.joinSegmentWaggle(nse) },
@@ -104,11 +105,18 @@ func testSegmentAcceptPathOverNode(
 		require.NoError(t, err)
 		require.Equal(t, pubsub.ValidationAccept, accept(chunk), "chunk %d", i)
 		s.segmentWork.Wait()
-		if i < k-1 {
-			require.Equal(t, 0, n.imported(env), "imported at chunk %d of %d", i, k)
-		}
+		require.Equal(t, 0, n.imported(env), "imported at chunk %d of %d", i, k)
 	}
-	require.Equal(t, 1, n.imported(env), "not imported at the %dth chunk", k)
+	require.Equal(t, 0, s.segmentReassembler.Bytes(), "the level 1 of a node that decodes buffered chunks")
+	decoded := p.SegmentDecoded(nse.ForkDigest)
+	require.NotNil(t, decoded)
+	payload := decodedPayloadOf(t, msgs)
+	decoded(payload)
+	s.segmentWork.Wait()
+	require.Equal(t, 1, n.imported(env), "the decoded payload not imported")
+	decoded(payload)
+	s.segmentWork.Wait()
+	require.Equal(t, 1, n.imported(env), "a payload handed over twice imported twice")
 	place := s.addDigestToTopic("/eth2/%x/execution_payload_segment", nse.ForkDigest) + s.cfg.p2p.Encoding().ProtocolSuffix()
 	seen := p.SeenSegmentGroups()
 	require.Equal(t, k, len(seen))

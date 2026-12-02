@@ -66,6 +66,7 @@ type TestP2P struct {
 	seenGroups            []SeenSegmentGroup
 	waggleAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
 	gossipAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
+	segmentDecoded        map[[4]byte]func(segmentgossip.DecodedPayload)
 	aggType               *segmentgossip.AggregateType // the aggregates' path, made at its first use
 	aggSlot               uint64
 	seenAggregates        []SeenAggregateGroup
@@ -324,14 +325,16 @@ func (p *TestP2P) SeenSegmentGroups() []SeenSegmentGroup {
 	return p.seenGroups
 }
 
-// JoinSegmentWaggle records accept as the Waggle node's level 1 at digest.
-func (p *TestP2P) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
+// JoinSegmentWaggle records accept as the Waggle node's level 1 at digest, and decoded as what takes
+// the node's decoded groups (SegmentDecoded).
+func (p *TestP2P) JoinSegmentWaggle(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx, decoded func(segmentgossip.DecodedPayload)) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.waggleAccept == nil {
 		p.waggleAccept = map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult{}
 	}
 	p.waggleAccept[digest] = accept
+	p.noteDecodedLocked(digest, decoded)
 	return nil
 }
 
@@ -340,6 +343,23 @@ func (p *TestP2P) LeaveSegmentWaggle(digest [4]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.waggleAccept, digest)
+	delete(p.segmentDecoded, digest)
+}
+
+// noteDecodedLocked records decoded as what takes the decoded groups of the node at digest.
+func (p *TestP2P) noteDecodedLocked(digest [4]byte, decoded func(segmentgossip.DecodedPayload)) {
+	if p.segmentDecoded == nil {
+		p.segmentDecoded = map[[4]byte]func(segmentgossip.DecodedPayload){}
+	}
+	p.segmentDecoded[digest] = decoded
+}
+
+// SegmentDecoded is what the last join at digest, on either binding, gave to take the node's decoded
+// groups; nil if none.
+func (p *TestP2P) SegmentDecoded(digest [4]byte) func(segmentgossip.DecodedPayload) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.segmentDecoded[digest]
 }
 
 // SegmentWaggleAccept is the level 1 JoinSegmentWaggle took at digest, nil if none.
@@ -349,14 +369,16 @@ func (p *TestP2P) SegmentWaggleAccept(digest [4]byte) func(context.Context, *eth
 	return p.waggleAccept[digest]
 }
 
-// JoinSegmentGossip records accept as the gossipsub node's level 1 at digest.
-func (p *TestP2P) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
+// JoinSegmentGossip records accept as the gossipsub node's level 1 at digest, and decoded as what
+// takes the node's decoded groups (SegmentDecoded).
+func (p *TestP2P) JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx, decoded func(segmentgossip.DecodedPayload)) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.gossipAccept == nil {
 		p.gossipAccept = map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult{}
 	}
 	p.gossipAccept[digest] = accept
+	p.noteDecodedLocked(digest, decoded)
 	return nil
 }
 
@@ -365,6 +387,7 @@ func (p *TestP2P) LeaveSegmentGossip(digest [4]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.gossipAccept, digest)
+	delete(p.segmentDecoded, digest)
 }
 
 // SegmentGossipAccept is the level 1 JoinSegmentGossip took at digest, nil if none.

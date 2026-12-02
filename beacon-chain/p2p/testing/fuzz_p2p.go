@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/encoder"
+	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/partialdatacolumnbroadcaster"
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/peers"
 	fieldparams "github.com/OffchainLabs/prysm/v7/config/fieldparams"
@@ -235,7 +236,7 @@ func (*FakeP2P) CustodyGroupCountFromPeer(peer.ID) uint64 {
 }
 
 // JoinSegmentWaggle -- fuzz target, no-op.
-func (*FakeP2P) JoinSegmentWaggle(_ [4]byte, _ func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
+func (*FakeP2P) JoinSegmentWaggle(_ [4]byte, _ func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx, _ func(segmentgossip.DecodedPayload)) error {
 	return nil
 }
 
@@ -243,7 +244,7 @@ func (*FakeP2P) JoinSegmentWaggle(_ [4]byte, _ func(context.Context, *ethpb.Exec
 func (*FakeP2P) LeaveSegmentWaggle(_ [4]byte) {}
 
 // JoinSegmentGossip -- fuzz target, no-op.
-func (*FakeP2P) JoinSegmentGossip(_ [4]byte, _ func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx) error {
+func (*FakeP2P) JoinSegmentGossip(_ [4]byte, _ func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, _ pubsub.ValidatorEx, _ func(segmentgossip.DecodedPayload)) error {
 	return nil
 }
 

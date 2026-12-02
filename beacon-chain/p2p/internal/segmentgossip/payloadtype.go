@@ -37,8 +37,9 @@ type groupShape struct {
 // message id), every peer with interest ALL and duty FORWARD. The node reads it through its binding's
 // object type (waggleType). A coded group is decoded at K (Decode), so that the node pushes the
 // segments it rebuilt to the mesh peers still short of K (seacast.md §4.6's push_rebuilt) and hands
-// the recovered bytes to its host (DecodedPayload); Prysm's accept path still rebuilds the payload
-// itself, for the import.
+// the recovered bytes to its host (DecodedPayload), which imports the payload from them. A plain
+// group, which the node doesn't decode, is recovered by Prysm's accept path, as is every group on a
+// path without a node.
 //
 // A group's shape (its N and K), the slot that keys it and its topic are recorded by NoteGroup: at
 // the source when it publishes the group, elsewhere when the group's first segment passes
