@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/internal/segmentgossip"
@@ -15,6 +16,19 @@ import (
 // bytes the group's root commits to. The node hands it over once per group, after it stored and pushed
 // the segments it rebuilt.
 type DecodedSegmentGroup = segmentgossip.DecodedPayload
+
+// DropSegmentGroup has the SEACAST node at digest drop the payload group whose key is group, on sync's
+// verdict on what the group decoded to, as it drops a group whose decode failed: it keeps, serves and
+// forwards none of the group's segments from then on, and drops the later ones at admission. The
+// holdings it sent stand. Nothing happens where no node runs at digest. It waits for the node's
+// goroutine, until ctx ends.
+func (s *Service) DropSegmentGroup(ctx context.Context, digest [4]byte, group [32]byte) error {
+	n := s.segmentNodeAt(digest)
+	if n == nil {
+		return nil
+	}
+	return n.DropPayloadGroup(ctx, group)
+}
 
 // SegmentGroupSeen tells the payload's path the shape of a group and the topic its segments travel
 // on, once a segment of it passed validation or this node is about to publish it. The first time

@@ -251,6 +251,11 @@ func (*FakeP2P) JoinSegmentGossip(_ [4]byte, _ func(context.Context, *ethpb.Exec
 // LeaveSegmentGossip -- fuzz target, no-op.
 func (*FakeP2P) LeaveSegmentGossip(_ [4]byte) {}
 
+// DropSegmentGroup -- fuzz target, no-op.
+func (*FakeP2P) DropSegmentGroup(_ context.Context, _ [4]byte, _ [32]byte) error {
+	return nil
+}
+
 // SegmentGroupSeen -- fuzz target, no-op.
 func (*FakeP2P) SegmentGroupSeen(_ [32]byte, _ string, _, _ int) {}
 

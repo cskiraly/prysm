@@ -76,6 +76,9 @@ type (
 		// JoinSegmentGossip carries segments at a fork digest over gossipsub's router with the supplied
 		// validators, and hands decoded each coded payload group the node decodes.
 		JoinSegmentGossip(digest [4]byte, accept func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult, acceptAggregate pubsub.ValidatorEx, decoded func(DecodedSegmentGroup)) error
+		// DropSegmentGroup has the node at a fork digest drop a payload group, on sync's verdict on
+		// what the group decoded to.
+		DropSegmentGroup(ctx context.Context, digest [4]byte, group [32]byte) error
 		LeaveSegmentGossip(digest [4]byte)
 	}
 

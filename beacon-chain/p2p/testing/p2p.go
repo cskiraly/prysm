@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,6 +68,7 @@ type TestP2P struct {
 	waggleAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
 	gossipAccept          map[[4]byte]func(context.Context, *ethpb.ExecutionPayloadSegment) pubsub.ValidationResult
 	segmentDecoded        map[[4]byte]func(segmentgossip.DecodedPayload)
+	droppedGroups         []DroppedSegmentGroup
 	aggType               *segmentgossip.AggregateType // the aggregates' path, made at its first use
 	aggSlot               uint64
 	seenAggregates        []SeenAggregateGroup
@@ -360,6 +362,27 @@ func (p *TestP2P) SegmentDecoded(digest [4]byte) func(segmentgossip.DecodedPaylo
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.segmentDecoded[digest]
+}
+
+// DroppedSegmentGroup is one call of DropSegmentGroup.
+type DroppedSegmentGroup struct {
+	Digest [4]byte
+	Group  [32]byte
+}
+
+// DropSegmentGroup records the call.
+func (p *TestP2P) DropSegmentGroup(_ context.Context, digest [4]byte, group [32]byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.droppedGroups = append(p.droppedGroups, DroppedSegmentGroup{Digest: digest, Group: group})
+	return nil
+}
+
+// DroppedSegmentGroups returns the calls of DropSegmentGroup, in order.
+func (p *TestP2P) DroppedSegmentGroups() []DroppedSegmentGroup {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.droppedGroups)
 }
 
 // SegmentWaggleAccept is the level 1 JoinSegmentWaggle took at digest, nil if none.

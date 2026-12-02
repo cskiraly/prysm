@@ -397,6 +397,14 @@ func (n *WaggleNode) AdvanceSlot(slot uint64, ended ...seacast.GroupID) error {
 	})
 }
 
+// DropPayloadGroup has the node drop the payload group whose key is key, on its host's verdict, as it
+// drops a group whose decode failed (DropTombstones): it expires the group, so that it keeps, serves
+// and forwards none of its chunks and drops the later ones at admission. The holdings it sent stand.
+func (n *WaggleNode) DropPayloadGroup(ctx context.Context, key [32]byte) error {
+	g := seacast.NewGroupID(seacast.TypePayload, key, 0)
+	return n.b.Driver().Do(ctx, func(node *seacast.Node[peer.ID], now time.Time) { node.Expire(now, g) })
+}
+
 type waggleRegistry struct {
 	payload   *waggleType
 	aggregate *waggleAggregateType

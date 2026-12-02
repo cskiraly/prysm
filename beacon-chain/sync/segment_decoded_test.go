@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/p2p"
+	p2ptest "github.com/OffchainLabs/prysm/v7/beacon-chain/p2p/testing"
 	mockSync "github.com/OffchainLabs/prysm/v7/beacon-chain/sync/initial-sync/testing"
 	"github.com/OffchainLabs/prysm/v7/beacon-chain/verification/segmentauth"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
@@ -13,6 +14,7 @@ import (
 	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/pkg/errors"
 )
 
 // decodedPayloadOf is the payload a node's decode of msgs' group hands over: the group's key, the slot
@@ -55,11 +57,14 @@ func largeEnvelope(t *testing.T, env *ethpb.SignedExecutionPayloadEnvelope) {
 
 // TestSegmentGroupDecoded: the payload a node decoded from a coded group imports once through
 // segmentGroupDecoded. Bytes that don't decode as the descriptor says, or don't make the fork's
-// envelope, import nothing, nor does a payload handed over while the node is syncing. A node's level 1
-// still recovers a plain group, which the node doesn't decode, and imports it at its last chunk.
+// envelope, import nothing, nor does a payload handed over while the node is syncing. A verdict every
+// node reaches has the node drop the group: those bytes, and an envelope its block's checks reject.
+// One that depends on the node's view drops nothing: a block not seen yet, a slot below the finalized
+// one, an envelope already imported. A node's level 1 still recovers a plain group, which the node
+// doesn't decode, and imports it at its last chunk.
 func TestSegmentGroupDecoded(t *testing.T) {
-	coded := func(t *testing.T) (*segmentNode, *ethpb.SignedExecutionPayloadEnvelope, []*segments.SegmentMessage) {
-		n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})
+	coded := func(t *testing.T, v mockExecutionPayloadEnvelopeVerifier) (*segmentNode, *ethpb.SignedExecutionPayloadEnvelope, []*segments.SegmentMessage) {
+		n := newSegmentNode(t, 1, v)
 		env, _ := n.block(t, 1)
 		largeEnvelope(t, env)
 		msgs, err := segmentauth.SegmentMessagesForEnvelope(env, segmentauth.DefaultParams())
@@ -71,35 +76,70 @@ func TestSegmentGroupDecoded(t *testing.T) {
 		n.s.segmentGroupDecoded(n.s.currentForkDigest(), "test", p)
 		n.s.segmentWork.Wait()
 	}
+	// drops is the groups the node was told to drop.
+	drops := func(t *testing.T, n *segmentNode) []p2ptest.DroppedSegmentGroup {
+		p, ok := n.p.(*p2ptest.TestP2P)
+		require.Equal(t, true, ok)
+		return p.DroppedSegmentGroups()
+	}
+	requireDropped := func(t *testing.T, n *segmentNode, p p2p.DecodedSegmentGroup) {
+		got := drops(t, n)
+		require.Equal(t, 1, len(got), "groups dropped")
+		require.Equal(t, p2ptest.DroppedSegmentGroup{Digest: n.s.currentForkDigest(), Group: p.Group}, got[0])
+	}
 
 	t.Run("a decoded payload imports once", func(t *testing.T) {
-		n, env, msgs := coded(t)
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{})
 		p := decodedPayloadOf(t, msgs)
 		decoded(n, p)
 		require.Equal(t, 1, n.imported(env))
 		decoded(n, p)
 		require.Equal(t, 1, n.imported(env))
+		require.Equal(t, 0, len(drops(t, n)), "a group dropped for an envelope already seen")
 	})
 	t.Run("bytes that don't decode as the descriptor says", func(t *testing.T) {
-		n, env, msgs := coded(t)
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{})
 		p := decodedPayloadOf(t, msgs)
 		p.Committed = append([]byte{}, p.Committed...)
 		p.Committed[0] ^= 0xff
 		decoded(n, p)
 		require.Equal(t, 0, n.imported(env))
+		requireDropped(t, n, p)
 	})
 	t.Run("bytes that are not the fork's envelope", func(t *testing.T) {
-		n, env, msgs := coded(t)
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{})
 		p := decodedPayloadOf(t, msgs)
 		p.Encoding = segments.EncodingRaw // the snappy frame read as an envelope
 		decoded(n, p)
 		require.Equal(t, 0, n.imported(env))
+		requireDropped(t, n, p)
+	})
+	t.Run("an envelope its block's checks reject", func(t *testing.T) {
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{errPayloadHash: errors.New("not the bid's block hash")})
+		p := decodedPayloadOf(t, msgs)
+		decoded(n, p)
+		require.Equal(t, 0, n.imported(env))
+		requireDropped(t, n, p)
+	})
+	t.Run("a block not seen yet", func(t *testing.T) {
+		// The envelope is queued for its block, which the test's chain has in forkchoice, so the queue
+		// imports it at once; what matters here is that nothing is dropped.
+		n, _, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{errBlockRootSeen: errors.New("not seen")})
+		decoded(n, decodedPayloadOf(t, msgs))
+		require.Equal(t, 0, len(drops(t, n)))
+	})
+	t.Run("a slot below the finalized one", func(t *testing.T) {
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{errSlotAboveFinalized: errors.New("finalized")})
+		decoded(n, decodedPayloadOf(t, msgs))
+		require.Equal(t, 0, n.imported(env))
+		require.Equal(t, 0, len(drops(t, n)))
 	})
 	t.Run("while the node syncs", func(t *testing.T) {
-		n, env, msgs := coded(t)
+		n, env, msgs := coded(t, mockExecutionPayloadEnvelopeVerifier{})
 		n.s.cfg.initialSync = &mockSync.Sync{IsSyncing: true}
 		decoded(n, decodedPayloadOf(t, msgs))
 		require.Equal(t, 0, n.imported(env))
+		require.Equal(t, 0, len(drops(t, n)))
 	})
 	t.Run("a plain group through a node's level 1", func(t *testing.T) {
 		n := newSegmentNode(t, 1, mockExecutionPayloadEnvelopeVerifier{})

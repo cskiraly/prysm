@@ -324,6 +324,13 @@ func (n *GossipNode) AdvanceSlot(slot uint64, ended ...seacast.GroupID) error {
 	})
 }
 
+// DropPayloadGroup has the node drop the payload group whose key is key, as WaggleNode's does. Before
+// the mux runs the node, it waits.
+func (n *GossipNode) DropPayloadGroup(ctx context.Context, key [32]byte) error {
+	g := seacast.NewGroupID(seacast.TypePayload, key, 0)
+	return n.do(ctx, func(node *seacast.Node[peer.ID], now time.Time) { node.Expire(now, g) })
+}
+
 func payloadShards(segs []*ethpb.ExecutionPayloadSegment) ([]seacast.Chunk, error) {
 	shards := make([]seacast.Chunk, 0, len(segs))
 	for _, seg := range segs {

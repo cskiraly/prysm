@@ -404,6 +404,13 @@ func (s *Service) admitRecoveredPayload(ctx context.Context, digest [4]byte, slo
 // group's chunks it holds, and admits and imports it as the accept path does a group it reassembled
 // (admitRecoveredPayload). The node calls it on its goroutine, once per group, so the work runs on
 // segmentWork, under the import's deadline, and only while the node takes chunks (segmentPathOpen).
+//
+// A verdict that every node reaches on the same group has the node drop the group (DropSegmentGroup),
+// so that it serves and forwards no more of it: bytes that don't decode as the descriptor says or
+// don't make the fork's envelope, and an envelope the envelope topic's checks reject against its
+// block, whose checks read only the block, its bid and the builder's key. A verdict that depends on
+// the node's own view drops nothing: a block not seen yet (the envelope is queued), an envelope
+// already seen, one below the finalized slot, and a lookup that failed.
 func (s *Service) segmentGroupDecoded(digest [4]byte, binding string, p p2p.DecodedSegmentGroup) {
 	s.segmentWork.Go(func() {
 		defer func() {
@@ -421,13 +428,21 @@ func (s *Service) segmentGroupDecoded(digest [4]byte, binding string, p p2p.Deco
 		ctx, cancel := context.WithTimeout(s.ctx, pubsubMessageTimeout)
 		defer cancel()
 		v, res, err := s.admitRecoveredPayload(ctx, digest, p.Slot, p.Encoding, p.Committed)
+		fields := logrus.Fields{
+			"group":    fmt.Sprintf("%#x", p.Group),
+			"slot":     p.Slot,
+			"verdict":  v.gossip(),
+			"admitted": res,
+		}
 		if err != nil || v != segmentAccept {
-			log.WithError(err).WithFields(logrus.Fields{
-				"group":    fmt.Sprintf("%#x", p.Group),
-				"slot":     p.Slot,
-				"verdict":  v.gossip(),
-				"admitted": res,
-			}).Debugf("Payload group decoded by the node on %s not imported", binding)
+			log.WithError(err).WithFields(fields).Debugf("Payload group decoded by the node on %s not imported", binding)
+		}
+		if v != segmentReject && res != pubsub.ValidationReject {
+			return
+		}
+		segmentGroupRefusedCounter.WithLabelValues(segmentRefusedDropped).Inc()
+		if err := s.cfg.p2p.DropSegmentGroup(ctx, digest, p.Group); err != nil {
+			log.WithError(err).WithFields(fields).Debugf("Could not have the node on %s drop a payload group", binding)
 		}
 	})
 }

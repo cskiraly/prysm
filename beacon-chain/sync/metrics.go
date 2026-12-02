@@ -417,3 +417,7 @@ const segmentRefusedFirstSeenFull = "first-seen-full"
 
 // segmentRefusedSlot labels a completed group whose payload is not of the slot its chunks name.
 const segmentRefusedSlot = "slot"
+
+// segmentRefusedDropped labels a group the node decoded whose payload every node would refuse, which
+// the node then drops (segmentGroupDecoded).
+const segmentRefusedDropped = "dropped"

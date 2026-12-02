@@ -31,6 +31,7 @@ type segmentNode interface {
 	Publish(ctx context.Context, segs []*ethpb.ExecutionPayloadSegment) (seacast.PublishResult, error)
 	PublishAggregate(ctx context.Context, segs []*segments.SegmentMessage, open func() bool) (seacast.PublishResult, error)
 	AdvanceSlot(slot uint64, ended ...seacast.GroupID) error
+	DropPayloadGroup(ctx context.Context, key [32]byte) error
 }
 
 var (
