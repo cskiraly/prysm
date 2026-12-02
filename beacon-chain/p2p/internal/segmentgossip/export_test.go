@@ -23,13 +23,6 @@ func HoldLoop(n *WaggleNode) (release func()) {
 	return func() { close(done) }
 }
 
-// HeldCount is the number of root's segments the type keeps for its decode (NoteHeld). For tests.
-func (t *PayloadType) HeldCount(root string) int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.groups[root].held)
-}
-
 // PutOffCount is the number of writes of root's group the type holds put off now; 0 without a
 // record. For tests.
 func (t *AggregateType) PutOffCount(root string) int {

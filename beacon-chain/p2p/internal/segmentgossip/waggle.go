@@ -439,7 +439,7 @@ func (*waggleType) Authenticable(seacast.GroupID) bool { return true }
 func (x *waggleType) SlotOf(g seacast.GroupID) (uint64, bool) { return x.t.SlotOf(rootOf(g)) }
 
 // Decode is the payload type's decode of the group (PayloadType.Decode).
-func (x *waggleType) Decode(g seacast.GroupID, held []uint32) func() (map[uint32]seacast.Chunk, bool) {
+func (x *waggleType) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
 	return x.t.Decode(rootOf(g), held)
 }
 
@@ -457,7 +457,7 @@ var (
 // Verify is level 1, the accept path's verdict. A chunk the accept path ignores is ignored by the node
 // too (VerdictIgnore): it goes without a fault for the peer and counts as the peer's answer, and a
 // later copy of it is checked again, since the reason to ignore it may have passed. A chunk that is
-// not a payload segment is rejected. An accepted segment is kept for its group's decode (NoteHeld).
+// not a payload segment is rejected.
 func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	seg, err := SegmentOfChunk(c)
 	if err != nil {
@@ -465,7 +465,6 @@ func (x *waggleType) Verify(c seacast.Chunk) seacast.Verdict {
 	}
 	switch x.verify(seg) {
 	case ChunkAccept:
-		x.t.NoteHeld(seg)
 		return seacast.VerdictAccept
 	case ChunkReject:
 		return seacast.VerdictReject

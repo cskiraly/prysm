@@ -371,8 +371,8 @@ func TestWaggleRepair(t *testing.T) {
 		dc := n.typ.Counts()
 		n.mu.Lock()
 		c := n.counted
-		t.Logf("node %d: completed %d, indices accepted %d, of them withheld by the source %d, rejected %d, faults %d; decodes %d, short %d, failed %d; rebuilt %d, repaired groups %d, repair pushes %d, peers not short %d",
-			i+1, completed, len(accepted), mine, len(rejected), n.faults.Load(), dc.Decodes.Load(), dc.Short.Load(), dc.Failed.Load(),
+		t.Logf("node %d: completed %d, indices accepted %d, of them withheld by the source %d, rejected %d, faults %d; decodes %d, failed %d; rebuilt %d, repaired groups %d, repair pushes %d, peers not short %d",
+			i+1, completed, len(accepted), mine, len(rejected), n.faults.Load(), dc.Decodes.Load(), dc.Failed.Load(),
 			c["CellRebuilt"], c["RepairGroup"], c["RepairPush"], c["RepairNotShort"])
 		pushes += c["RepairPush"]
 		n.mu.Unlock()

@@ -6,7 +6,6 @@ import (
 
 	"github.com/OffchainLabs/prysm/v7/config/params"
 	"github.com/OffchainLabs/prysm/v7/container/segments"
-	ethpb "github.com/OffchainLabs/prysm/v7/proto/prysm/v1alpha1"
 	seacast "github.com/cskiraly/seacast-go"
 )
 
@@ -31,19 +30,15 @@ type groupShape struct {
 	slot  uint64
 	topic string
 	sent  bool
-	// held is a copy of the first K segments of a coded group that passed level 1 (NoteHeld), until
-	// the group's decode takes them or the live window passes the group.
-	held map[uint32]*ethpb.ExecutionPayloadSegment
-	// decoded is set once the group's decode took its held segments; no segment is kept after it.
-	decoded bool
 }
 
 // PayloadType is the execution payload on SEACAST's path (seacast.md §6.1): one group per
 // payload, keyed by its group key (seacast-lite.md §1, the chunk's group field and the head of its
 // message id), every peer with interest ALL and duty FORWARD. The node reads it through its binding's
 // object type (waggleType). A coded group is decoded at K (Decode), so that the node pushes the
-// segments it rebuilt to the mesh peers still short of K (seacast.md §4.6's push_rebuilt); Prysm's
-// accept path still rebuilds the payload itself, for the import.
+// segments it rebuilt to the mesh peers still short of K (seacast.md §4.6's push_rebuilt) and hands
+// the recovered bytes to its host (DecodedPayload); Prysm's accept path still rebuilds the payload
+// itself, for the import.
 //
 // A group's shape (its N and K), the slot that keys it and its topic are recorded by NoteGroup: at
 // the source when it publishes the group, elsewhere when the group's first segment passes
@@ -135,13 +130,8 @@ func (t *PayloadType) Advance(slot uint64) {
 	}
 	t.slot, t.slotKnown = slot, true
 	for root, g := range t.groups {
-		switch {
-		case g.slot+t.recordSlots <= slot:
+		if g.slot+t.recordSlots <= slot {
 			delete(t.groups, root)
-		case g.held != nil && g.slot+liveWindow <= slot:
-			// The node expires the group at this slot, and decodes it no more.
-			g.held = nil
-			t.groups[root] = g
 		}
 	}
 }
