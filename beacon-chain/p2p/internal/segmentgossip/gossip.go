@@ -86,8 +86,9 @@ func NewGossipNode(mux *gossipsub.Mux, peers func(topic string) []peer.ID, t *Pa
 		Topics:   topics,
 		Attached: attached,
 		KeyType:  seacast.TypePayload,
-		// The payload type's decode runs off the router's loop, so that the node pushes what it rebuilds
-		// (PushRebuilt; seacast.md §4.6).
+		// The payload type's decode runs off the router's loop, so that the node imports the payload it
+		// decodes and announces what it rebuilds, which it also pushes with RepairPush (PushRebuilt;
+		// seacast.md §4.6).
 		Decode: true,
 		// The writers' room is the window in bytes, as on Waggle.
 		RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),

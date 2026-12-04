@@ -229,6 +229,8 @@ func (s *Service) segmentNodeConfig(
 		Gossip:     pubsubGossipParam(),
 		Limits:     seacast.DefaultLimits,
 		UplinkMbps: features.Get().SeacastUplinkMbps,
+		// The node pushes what a decode rebuilt only with --seacast-repair-push; it always announces it.
+		RepairPush: features.Get().SeacastRepairPush,
 		Counted:    m.counted(),
 		Verify: func(seg *ethpb.ExecutionPayloadSegment) segmentgossip.ChunkVerdict {
 			return waggleVerdict(accept(ctx, seg))

@@ -46,6 +46,7 @@ type Flags struct {
 	SeacastWholeCopies                  bool   // SeacastWholeCopies sends envelopes whole beside their segments, for networks where some nodes do not reassemble them; and aggregates beside their chunks.
 	EnableSegmentedAggregateGossip      bool   // EnableSegmentedAggregateGossip sends and rebuilds signed PQ aggregates as chunks on their own topic, as pq-silver does.
 	SeacastWaggle                       bool   // SeacastWaggle carries enabled SEACAST segment topics over Waggle.
+	SeacastRepairPush                   bool   // SeacastRepairPush pushes the payload chunks a decode rebuilt; without it the node only holds and announces them.
 	SeacastAggregateRule                string // SeacastAggregateRule names the rule the aggregates' path holds groups back by; empty is the default (segmentgossip.ParseAggregateRule).
 	WriteWalletPasswordOnWebOnboarding  bool   // WriteWalletPasswordOnWebOnboarding writes the password to disk after Prysm web signup.
 	EnableDoppelGanger                  bool   // EnableDoppelGanger enables doppelganger protection on startup for the validator.
@@ -301,6 +302,13 @@ func ConfigureBeaconChain(ctx *cli.Context) error {
 		}
 		logEnabled(SeacastWaggle)
 		cfg.SeacastWaggle = true
+	}
+	if ctx.Bool(SeacastRepairPush.Name) {
+		if !cfg.EnableSegmentedPayloadGossip {
+			return fmt.Errorf("--%s requires --%s", SeacastRepairPush.Name, EnableSegmentedPayloadGossip.Name)
+		}
+		logEnabled(SeacastRepairPush)
+		cfg.SeacastRepairPush = true
 	}
 	if rule := ctx.String(SeacastAggregateRule.Name); rule != "" {
 		cfg.SeacastAggregateRule = rule

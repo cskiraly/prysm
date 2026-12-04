@@ -64,6 +64,10 @@ type WaggleConfig struct {
 	// doesn't read them.
 	Validators    int
 	ValidateQueue int
+	// RepairPush turns PushRebuilt on: the node pushes the chunks a decode rebuilt to the peers still
+	// short of the group (seacast.md §4.6's push_rebuilt, --seacast-repair-push). Off, the node holds
+	// and announces them, and pushes none.
+	RepairPush bool
 }
 
 // WaggleAggregateConfig registers the PQ aggregates and their level 1 validator on Waggle.
@@ -89,10 +93,10 @@ func CheckWaggleUplink(uplinkMbps int) error {
 // WaggleNodeConfig is the node's settings as the gossipsub path's router sets its node
 // (RouterOptions): the payload type's budgets, the pull's window, promise, park and budgets, the
 // paced gossip, the lifetimes, and the router's switches that apply to a node with relations of its
-// own. The relations take the mesh's sizes and no backoff after a PRUNE. A decode's switches are set as
-// the router set them: the node pushes what a decode rebuilt (PushRebuilt, seacast.md §4.6's
-// push_rebuilt), and a failed decode expires its group (DropTombstones); they act where the binding
-// gives the node a decode worker. Not set: the switches of a host's mesh (JoinPush, JoinedByLink,
+// own. The relations take the mesh's sizes and no backoff after a PRUNE. A decode's switches: the node
+// holds and announces what a decode rebuilt, and pushes it only with RepairPush (PushRebuilt,
+// seacast.md §4.6's push_rebuilt), and a failed decode expires its group (DropTombstones); they act
+// where the binding gives the node a decode worker. Not set: the switches of a host's mesh (JoinPush, JoinedByLink,
 // ForwardPerID), which the Waggle node doesn't run. The node's heartbeat is the WaggleNode's
 // (HostHeartbeat).
 func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
@@ -150,7 +154,7 @@ func WaggleNodeConfig(p seacast.TypeParams, cfg WaggleConfig) seacast.Config {
 		ParkTTL:                 parkTTL,
 		Heartbeat:               g.HeartbeatInterval,
 		DeferWindow:             p.DeferWindow,
-		PushRebuilt:             true,
+		PushRebuilt:             cfg.RepairPush,
 		DropTombstones:          true,
 		Counted:                 cfg.Counted,
 	}
@@ -263,8 +267,9 @@ func NewWaggleNode(h host.Host, w *gw.Waggle, t *PayloadType, cfg WaggleConfig) 
 			// RTT_REF + TARGET (Window), with its timeout.
 			RoomBytes:   WaggleRoomBytes(cfg.UplinkMbps),
 			RoomTimeout: windowTimeout,
-			// The payload type's decode runs on a goroutine of its own, so that the node pushes what it
-			// rebuilds (PushRebuilt; seacast.md §4.6).
+			// The payload type's decode runs on a goroutine of its own, so that the node imports the
+			// payload it decodes and announces what it rebuilds, which it also pushes with RepairPush
+			// (PushRebuilt; seacast.md §4.6).
 			Decode: true,
 		},
 		Types:     types,

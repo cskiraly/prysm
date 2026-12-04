@@ -13,9 +13,10 @@ import (
 // The payload's level 2 (seacast.md §4.6's T.decode; card 10 of seacast-lite.md, "decode claim and
 // repair"). At its K-th segment a node that holds K of a coded group claims all N and decodes the group
 // from the chunks it holds. The decode recovers the bytes the group's root commits to and rebuilds the
-// other segments. The node pushes those to the mesh peers still short of K (push_rebuilt), so that the
-// segments a builder released to few peers, or not at all, are in the network again, and hands the
-// recovered bytes to its host (seacast.EventDecoded, with a DecodedPayload).
+// other segments. The node holds and announces those, and with RepairPush also pushes them to the mesh
+// peers still short of K (push_rebuilt), so that the segments a builder released to few peers, or not
+// at all, are in the network again, and hands the recovered bytes to its host (seacast.EventDecoded,
+// with a DecodedPayload).
 
 // DecodedPayload is what a coded group's decode hands the node's host (seacast.EventDecoded's Payload):
 // the bytes the group's root commits to, with the group's key, the slot the key binds and the

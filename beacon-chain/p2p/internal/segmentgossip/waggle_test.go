@@ -85,7 +85,14 @@ func TestWaggleNodeConfig(t *testing.T) {
 	require.Equal(t, true, c.IHaveLimits && c.LastResort && c.DiscardHoldings && c.OwnFirst)
 	require.Equal(t, true, c.SenderInForward && c.AckByHolding && c.OutstandingBeforeParked)
 	require.Equal(t, false, c.JoinPush || c.JoinedByLink || c.ForwardPerID)
-	require.Equal(t, true, c.PushRebuilt && c.DropTombstones)
+	// By default the node announces what a decode rebuilt and pushes none of it; RepairPush turns
+	// the push on, and nothing else.
+	require.Equal(t, false, c.PushRebuilt)
+	require.Equal(t, true, c.DropTombstones)
+	rp := segmentgossip.WaggleNodeConfig(typ.Params(), segmentgossip.WaggleConfig{Gossip: g, UplinkMbps: 50, RepairPush: true})
+	require.Equal(t, true, rp.PushRebuilt)
+	rp.PushRebuilt = false
+	require.DeepEqual(t, c, rp)
 	require.Equal(t, 200*time.Millisecond, c.Window)
 	require.Equal(t, 200*time.Millisecond, at(100).Window)
 	require.Equal(t, time.Second, at(10).Window)

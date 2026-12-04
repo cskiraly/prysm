@@ -229,8 +229,8 @@ func TestPayloadDecodeRefusesMisplacedChunks(t *testing.T) {
 
 // BenchmarkPayloadDecode is the decode's work from K held segments of a coded group at the payload's
 // layout (segmentauth.DefaultParams: 16 KiB segments, snappy, as many parity segments as data ones),
-// for payloads of random bytes: what a node spends off its goroutine before it pushes what it
-// rebuilt.
+// for payloads of random bytes: what a node spends off its goroutine before it announces, or pushes,
+// what it rebuilt.
 func BenchmarkPayloadDecode(b *testing.B) {
 	for _, size := range []int{512 << 10, 1 << 20, 2 << 20} {
 		b.Run(fmt.Sprintf("%d KiB", size>>10), func(b *testing.B) {

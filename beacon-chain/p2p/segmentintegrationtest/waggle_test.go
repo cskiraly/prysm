@@ -105,6 +105,13 @@ func (n *waggleNode) state() (completed int, maxCalls int, rejected map[uint32]i
 // the test's cleanup calls it too, so a test that fails early leaves nothing running.
 func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, func()) {
 	t.Helper()
+	return waggleNetworkWith(t, count, nil, digests...)
+}
+
+// waggleNetworkWith is waggleNetwork with set, where not nil, changing each node's WaggleConfig
+// before the node starts.
+func waggleNetworkWith(t *testing.T, count int, set func(*segmentgossip.WaggleConfig), digests ...[4]byte) ([]*waggleNode, func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	nodes := make([]*waggleNode, count)
@@ -138,7 +145,7 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 		if i < len(digests) {
 			digest = digests[i]
 		}
-		wn.n, err = segmentgossip.NewWaggleNode(h, w, typ, segmentgossip.WaggleConfig{
+		cfg := segmentgossip.WaggleConfig{
 			Digest:     digest,
 			TopicName:  string(digest[:]) + waggleTopicID,
 			Gossip:     waggleGossip(),
@@ -158,7 +165,11 @@ func waggleNetwork(t *testing.T, count int, digests ...[4]byte) ([]*waggleNode, 
 					}
 				}
 			},
-		})
+		}
+		if set != nil {
+			set(&cfg)
+		}
+		wn.n, err = segmentgossip.NewWaggleNode(h, w, typ, cfg)
 		require.NoError(t, err)
 		wg.Go(func() { _ = wn.n.Run(ctx) })
 		require.NoError(t, wn.n.AdvanceSlot(waggleSlot))
@@ -336,13 +347,13 @@ func TestWaggleBadChunk(t *testing.T) {
 
 // TestWaggleRepair: the source publishes only K of a coded group's segments, as a builder that
 // withholds the rest would, and one node's level 1 takes 30 ms a segment, as on a slow link or a busy
-// CPU, so that it is still short of K when the others decode. Every other node completes the group,
-// the nodes that decoded push what they rebuilt (seacast.md §4.6's push_rebuilt), and segments the
-// source never published reach a node's level 1: only a node that decoded the group has them. No
-// node rejects a segment or reports a fault.
+// CPU, so that it is still short of K when the others decode. With RepairPush (--seacast-repair-push)
+// every other node completes the group, the nodes that decoded push what they rebuilt (seacast.md
+// §4.6's push_rebuilt), and segments the source never published reach a node's level 1: only a node
+// that decoded the group has them. No node rejects a segment or reports a fault.
 func TestWaggleRepair(t *testing.T) {
 	params.SetupTestConfigCleanup(t)
-	nodes, stop := waggleNetwork(t, waggleNodes)
+	nodes, stop := waggleNetworkWith(t, waggleNodes, func(c *segmentgossip.WaggleConfig) { c.RepairPush = true })
 	defer stop()
 	awaitLinks(t, nodes, waggleNodes-1)
 	awaitUpkeep()
@@ -384,6 +395,58 @@ func TestWaggleRepair(t *testing.T) {
 	t.Logf("a group of %d segments, K %d: %d repair pushes, and %d of the withheld segments reached the nodes' level 1", len(segs), k, pushes, withheld)
 	require.Equal(t, true, pushes > 0, "no node pushed what it rebuilt")
 	require.Equal(t, true, withheld > 0, "no segment the source withheld reached a node")
+}
+
+// TestWaggleRepairOffered: TestWaggleRepair's withheld group with the nodes' default, the push of
+// rebuilt chunks off. The nodes still decode and complete the group, none pushes what it rebuilt, and
+// none rejects a segment or reports a fault. Every node here gets the K segments the source published,
+// so none needs to ask for a rebuilt one; the log says how many withheld segments a node took all the
+// same.
+func TestWaggleRepairOffered(t *testing.T) {
+	params.SetupTestConfigCleanup(t)
+	nodes, stop := waggleNetwork(t, waggleNodes)
+	defer stop()
+	awaitLinks(t, nodes, waggleNodes-1)
+	awaitUpkeep()
+	nodes[len(nodes)-1].slow.Store(int64(30 * time.Millisecond))
+
+	segs := waggleGroup(t)
+	k := int(segs[0].Descriptor.Required()) // lint:ignore uintcast -- bounded by segments.MaxSegments.
+	require.Equal(t, true, k < len(segs), "the group is not coded")
+	published := map[uint32]bool{}
+	for _, s := range segs[:k] {
+		published[s.Index] = true
+	}
+	publishWaggle(t, nodes[0], segs[:k], nil)
+	awaitCompleted(t, nodes)
+	time.Sleep(time.Second) // a push would follow the decodes
+	stop()                  // the counts below are final
+	withheld, decodes := 0, int64(0)
+	for i, n := range nodes[1:] {
+		completed, _, rejected, accepted := n.state()
+		mine := 0
+		for idx := range accepted {
+			if !published[idx] {
+				mine++
+			}
+		}
+		dc := n.typ.Counts()
+		n.mu.Lock()
+		c := n.counted
+		t.Logf("node %d: completed %d, indices accepted %d, of them withheld by the source %d, rejected %d, faults %d; decodes %d, failed %d; repaired groups %d, repair pushes %d",
+			i+1, completed, len(accepted), mine, len(rejected), n.faults.Load(), dc.Decodes.Load(), dc.Failed.Load(),
+			c["RepairGroup"], c["RepairPush"])
+		require.Equal(t, int64(0), c["RepairGroup"], "node %d counted a repaired group", i+1)
+		require.Equal(t, int64(0), c["RepairPush"], "node %d pushed what it rebuilt", i+1)
+		n.mu.Unlock()
+		decodes += dc.Decodes.Load()
+		require.Equal(t, 1, completed, "node %d", i+1)
+		require.Equal(t, 0, len(rejected), "node %d", i+1)
+		require.Equal(t, int64(0), n.faults.Load(), "node %d", i+1)
+		withheld += mine
+	}
+	t.Logf("a group of %d segments, K %d: %d decodes, and %d of the withheld segments reached the nodes' level 1", len(segs), k, decodes, withheld)
+	require.Equal(t, true, decodes > 0, "no node decoded the group")
 }
 
 // TestWaggleLinks: a node at another fork digest, connected to the others, has a link

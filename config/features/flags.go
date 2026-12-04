@@ -184,6 +184,14 @@ var (
 		Usage: "Experimental: carries payload segments and enabled PQ aggregate segments over Waggle (/waggle/1.0). " +
 			"Requires --enable-segmented-payload-gossip.",
 	}
+	// SeacastRepairPush turns on the push of the chunks a decode rebuilt (seacast.md §4.6's
+	// push_rebuilt). Without it a node holds and announces them, and pushes none. Hidden: it is for
+	// experiments, until a push budget for rebuilt chunks is settled.
+	SeacastRepairPush = &cli.BoolFlag{
+		Name:   "seacast-repair-push",
+		Usage:  "Pushes the payload chunks a decode rebuilt to the peers still short of them; without it they are only announced.",
+		Hidden: true,
+	}
 	// SeacastAggregateRule names the rule the aggregates' path holds groups back by: "silver" (the
 	// default) or "forward-all", a control that holds none. Hidden: it is for experiments.
 	SeacastAggregateRule = &cli.StringFlag{
@@ -347,6 +355,7 @@ var BeaconChainFlags = combinedFlags([]cli.Flag{
 	SeacastWholeCopies,
 	EnableSegmentedAggregateGossip,
 	SeacastWaggle,
+	SeacastRepairPush,
 	SeacastAggregateRule,
 	BlobSaveFsync,
 	DisableQUIC,

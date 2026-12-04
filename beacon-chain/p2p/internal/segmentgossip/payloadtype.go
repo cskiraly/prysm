@@ -35,9 +35,10 @@ type groupShape struct {
 // PayloadType is the execution payload on SEACAST's path (seacast.md §6.1): one group per
 // payload, keyed by its group key (seacast-lite.md §1, the chunk's group field and the head of its
 // message id), every peer with interest ALL and duty FORWARD. The node reads it through its binding's
-// object type (waggleType). A coded group is decoded at K (Decode), so that the node pushes the
-// segments it rebuilt to the mesh peers still short of K (seacast.md §4.6's push_rebuilt) and hands
-// the recovered bytes to its host (DecodedPayload), which imports the payload from them. A plain
+// object type (waggleType). A coded group is decoded at K (Decode), so that the node announces the
+// segments it rebuilt, pushes them with RepairPush to the mesh peers still short of K (seacast.md
+// §4.6's push_rebuilt), and hands the recovered bytes to its host (DecodedPayload), which imports
+// the payload from them. A plain
 // group, which the node doesn't decode, is recovered by Prysm's accept path, as is every group on a
 // path without a node.
 //

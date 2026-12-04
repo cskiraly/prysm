@@ -2,6 +2,7 @@ package features
 
 import (
 	"flag"
+	"slices"
 	"testing"
 
 	validatorflags "github.com/OffchainLabs/prysm/v7/cmd/validator/flags"
@@ -197,6 +198,30 @@ func TestConfigureBeaconChain_SeacastWaggle(t *testing.T) {
 	require.NoError(t, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
 	assert.Equal(t, true, Get().SeacastWaggle)
 	assert.Equal(t, true, Get().EnableSegmentedAggregateGossip)
+}
+
+// TestConfigureBeaconChain_SeacastRepairPush: the push of rebuilt payload chunks is off unless asked
+// for, the flag needs the segment path, and it is hidden and among the beacon node's flags.
+func TestConfigureBeaconChain_SeacastRepairPush(t *testing.T) {
+	t.Cleanup(InitWithReset(&Flags{}))
+	app := cli.App{}
+	set := flag.NewFlagSet("test", 0)
+	set.Bool(SeacastRepairPush.Name, true, "test")
+	require.ErrorContains(t, EnableSegmentedPayloadGossip.Name, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
+
+	set = flag.NewFlagSet("test", 0)
+	set.Bool(EnableSegmentedPayloadGossip.Name, true, "test")
+	require.NoError(t, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
+	assert.Equal(t, false, Get().SeacastRepairPush, "the default")
+
+	set = flag.NewFlagSet("test", 0)
+	set.Bool(EnableSegmentedPayloadGossip.Name, true, "test")
+	set.Bool(SeacastRepairPush.Name, true, "test")
+	require.NoError(t, ConfigureBeaconChain(cli.NewContext(&app, set, nil)))
+	assert.Equal(t, true, Get().SeacastRepairPush)
+
+	assert.Equal(t, true, SeacastRepairPush.Hidden)
+	assert.Equal(t, true, slices.Contains(BeaconChainFlags, cli.Flag(SeacastRepairPush)), "not a beacon node flag")
 }
 
 func TestValidateNetworkFlags(t *testing.T) {
