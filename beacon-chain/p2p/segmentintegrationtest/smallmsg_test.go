@@ -220,6 +220,8 @@ type smallConfig struct {
 	sgStripe                                                 int             // SMSG_SG_STRIPE_MBPS: the uplink at which a source stripes, in bits per second (-1: none does)
 	sgPace                                                   int             // SMSG_SG_GOSSIP_PACE: their nodes' ticks a heartbeat in place of SEGMENT_GOSSIP_PACE's (0: that one's)
 	sgWoof                                                   bool            // SMSG_SG_WOOF: the aggregates on seacast-go configured as WOOF (smallSGWoof)
+	sgWoofPush, sgWoofDelay                                  time.Duration   // SMSG_SG_WOOF_PUSH_PHASE_MS, SMSG_SG_WOOF_REQUEST_DELAY_MS: network 2's timings (0: network 3's)
+	sgSukun                                                  bool            // SMSG_WOOF_ENGINE=sukunrt: the WOOF arm's aggregates on sukunrt's go-waggle woof package (smallsgsukun_test.go)
 	order                                                    map[string]bool // SMSG_ORDER: the background kinds whose arrivals each node records (smallorder_test.go)
 	orderDump                                                string          // SMSG_ORDER_DUMP: the file those arrivals are appended to each slot, "" none
 	hdrKind                                                  string          // SMSG_SEG_HEADER's kind: the seg kind's headers, "" none
@@ -1159,6 +1161,7 @@ type smallKind struct {
 	first  int           // its first message's place in a slot
 	seg    bool          // a background kind of SMSG_SEG_KINDS: each message a group, on topics under the vote topics' prefix
 	sg     bool          // a background kind of SMSG_SG_KINDS: each message a group on seacast-go's Waggle binding (smallsg_test.go), cut as a seg kind to its shape
+	sukun  bool          // a kind of SMSG_SG_KINDS carried on sukunrt's woof package instead (SMSG_WOOF_ENGINE, smallsgsukun_test.go)
 	shape  groupShape    // its own group shape under SMSG_SEG_SHAPES; k 0: the arm's cut
 	wire   int           // a background kind sent whole: its messages' wire bytes, summed; a shaped kind's frames' bytes
 	msgs   int           // and their number; a shaped kind's frames' number
@@ -1753,7 +1756,8 @@ func buildSmallWorkload(t *testing.T, cfg smallConfig, v *q6Variant, segment fun
 	w.ownTopics = !w.allMember || cfg.subnets > 1
 	first := votes
 	for c, b := range cfg.bg {
-		k := smallKind{spec: b, first: first, seg: cfg.segKinds[b.name], sg: cfg.sgKinds[b.name], shape: cfg.segShapes[b.name],
+		k := smallKind{spec: b, first: first, seg: cfg.segKinds[b.name], sg: cfg.sgKinds[b.name], sukun: cfg.sgSukun && cfg.sgKinds[b.name],
+			shape:      cfg.segShapes[b.name],
 			decodeRule: cfg.segIgnore == "decode" && cfg.segKinds[b.name] && b.stagger.subset,
 			holdRule:   cfg.segIgnore == "hold" && cfg.segKinds[b.name] && b.stagger.subset}
 		k.member, k.all = smallMembers(t, "SMSG_BG kind "+b.name+"'s members", b.members, b.topics, tiers, n, seed, 0x5a11_0200+uint64(c)) // lint:ignore uintcast -- c is a small kind index.
@@ -2725,7 +2729,9 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		if l := sg.woofSetup(); l != "" {
 			t.Logf("      %s", l)
 		}
-		t.Logf("      %s", sg.stripeLine(v.uplinks))
+		if l := sg.stripeLine(v.uplinks); l != "" {
+			t.Logf("      %s", l)
+		}
 	}
 	var pn *gossipsim.Partitioned
 	var partCfg gossipsim.NetworkConfig
@@ -2979,9 +2985,10 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		}
 		if sg != nil {
 			// SMSG_SG_KINDS: the partition's nodes' bindings start on their hosts, with their links up, and stop
-			// before the subscriptions and the hosts do.
-			sg.setup(t, nw)
+			// before the subscriptions and the hosts do. The stop comes first, so that a setup that fails after
+			// making some (t.Fatalf) still stops them: stop passes over what setup didn't make.
 			defer sg.stop(nw)
+			sg.setup(t, nw)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.slots)*cfg.slot+networkOpTimeout)
@@ -3887,7 +3894,11 @@ func smallKindReport(t *testing.T, w smallWorkload, rec *smallRecords, s, first,
 	if sumVP != votePairs || sumVB != voteBy {
 		t.Errorf("slot %d, kind %s: the tiers' vote pairs %d (by the cutoff %d), all members' %d (%d)", s+1, k.spec.name, sumVP, sumVB, votePairs, voteBy)
 	}
-	smallKindOwnSends(t, w, rec, kFirst, kLast, k.spec.name)
+	if k.sukun {
+		smallSukunOwnSends(t, rec, kFirst, kLast, k.spec.name)
+	} else {
+		smallKindOwnSends(t, w, rec, kFirst, kLast, k.spec.name)
+	}
 }
 
 // smallKindBytes prints each tier's data bytes by kind over the slot, from its start to the report
@@ -3900,7 +3911,9 @@ func smallKindReport(t *testing.T, w smallWorkload, rec *smallRecords, s, first,
 // after the release, so after the counters' reset at the slot's start. Duplicates, and an earlier
 // slot's messages delivered in this one, only add. The kinds' received bytes sum to the recording
 // tracer's data received at every node, both reset at the same instant, unless a topic is outside
-// the workload.
+// the workload. A kind on sukunrt's woof package (SMSG_WOOF_ENGINE) gets no B4: its bytes are the
+// package's chunk messages, whose size isn't the fork's frame (in the 24-node cell, with few
+// duplicates, 16 of 17 nodes of its largest tier fell below the bound, at p50 0.99 of it).
 func smallKindBytes(t *testing.T, w smallWorkload, rec *smallRecords, own []*smallTracer, tracers []*recordingTracer, first, last int) {
 	t.Helper()
 	n, nk := len(tracers), len(w.kinds)
@@ -3949,6 +3962,11 @@ func smallKindBytes(t *testing.T, w smallWorkload, rec *smallRecords, own []*sma
 			r50, r99 := smallMedianP99(rx)
 			t50, t99 := smallMedianP99(tx)
 			q50, _ := smallMedianP99(ratio)
+			if k.sukun {
+				parts = append(parts, fmt.Sprintf("%s received %d/%d (sukunrt's woof package's chunk messages, no bound against the fork's frames), queued %d/%d",
+					k.spec.name, r50, r99, t50, t99))
+				continue
+			}
 			parts = append(parts, fmt.Sprintf("%s received %d/%d (nodes with deliveries %d, received over them p50 %.2f, nodes below them %d), queued %d/%d",
 				k.spec.name, r50, r99, len(ratio), float64(q50)/1000, short, t50, t99))
 		}

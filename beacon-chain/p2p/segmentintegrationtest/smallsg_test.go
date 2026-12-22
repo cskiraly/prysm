@@ -154,12 +154,14 @@ func smallSGTopic(t seacast.TypeID) string { return fmt.Sprintf("seacast/%d", t)
 // STRIPE_UPLINK unset (seacast.StripeUplink, 1000 Mbps), none at off; SMSG_SG_GOSSIP_PACE=<k> the nodes' ticks a
 // heartbeat (their paced gossip and their beat's ticks, seacastGoPath.pace) in place of SEGMENT_GOSSIP_PACE's, which
 // also paces the fork's router (gossipPaceOpts) and so can't be set beside the gs arm, SEGMENT_GOSSIP_PACE's unset; and
-// SMSG_SG_WOOF=1, the aggregates alone configured as WOOF (smallsgwoof_test.go).
+// SMSG_SG_WOOF=1, the aggregates alone configured as WOOF, with SMSG_SG_WOOF_PUSH_PHASE_MS and
+// SMSG_SG_WOOF_REQUEST_DELAY_MS its network 2 timings (smallsgwoof_test.go).
 func smallSGKindsFromEnv(t *testing.T, cfg *smallConfig, armName string) {
 	t.Helper()
 	names := os.Getenv("SMSG_SG_KINDS")
 	if names == "" {
-		for _, k := range []string{"SMSG_SG_FANIN", "SMSG_SG_SENDQ", "SMSG_SG_STRIPE_MBPS", "SMSG_SG_GOSSIP_PACE", "SMSG_SG_WOOF"} {
+		for _, k := range []string{"SMSG_SG_FANIN", "SMSG_SG_SENDQ", "SMSG_SG_STRIPE_MBPS", "SMSG_SG_GOSSIP_PACE", "SMSG_SG_WOOF",
+			"SMSG_SG_WOOF_PUSH_PHASE_MS", "SMSG_SG_WOOF_REQUEST_DELAY_MS", "SMSG_WOOF_ENGINE"} {
 			if os.Getenv(k) != "" {
 				t.Fatalf("%s is a setting of SMSG_SG_KINDS' kinds, and needs it", k)
 			}
@@ -390,6 +392,9 @@ type smallSG struct {
 	// woofChunkBytes the aggregates' largest chunk's data bytes, which the setup line names beside the window's.
 	woof           *smallSGWoofDiag
 	woofChunkBytes int
+	// sk is sukunrt's woof package carrying the aggregates in place of the binding, under SMSG_WOOF_ENGINE=sukunrt (nil:
+	// not; smallsgsukun_test.go). With it no binding starts, and woof and aggs stay nil.
+	sk *smallSGSukun
 
 	// Each node's settings (opts), and from setup its Waggle, binding and their stops, written by its partition.
 	cfgs       []waggle.Config
@@ -472,7 +477,7 @@ func newSmallSG(t *testing.T, cfg smallConfig, w *smallWorkload, rec *smallRecor
 		}
 	}
 	slices.Sort(sg.types)
-	if slices.Contains(sg.types, smallSGTypeAggregate) {
+	if slices.Contains(sg.types, smallSGTypeAggregate) && !cfg.sgSukun { // EIP-8529 has no aggregate rule
 		sg.aggs = make([]*smallSGAggregate, n)
 		aggSet := func(k int) *[]uint64 { return rec.aggSet[k].Load() }
 		for i := range n {
@@ -581,7 +586,17 @@ func newSmallSG(t *testing.T, cfg smallConfig, w *smallWorkload, rec *smallRecor
 		}
 		sg.chunks[k], sg.groupOf[cs[0].Group] = cs, k
 	}
-	if cfg.sgWoof {
+	if cfg.sgSukun {
+		// sukunrt's woof package carries the aggregates (smallsgsukun_test.go), each one's proof the cut's chunks in order:
+		// no binding, so neither the WOOF arm's checks of its writes nor a seacast-go source that stripes.
+		data := make([][][]byte, len(sg.chunks))
+		for k, cs := range sg.chunks {
+			for _, ch := range cs {
+				data[k] = append(data[k], ch.Data)
+			}
+		}
+		sg.sk, sg.stripe = newSmallSGSukun(data, n, w.perSlot, smallSGWoofTimes{cfg.sgWoofPush, cfg.sgWoofDelay}, cfg.slot), -1
+	} else if cfg.sgWoof {
 		// The window comes from the chunk ceiling pq-silver gives seacast-rs's woof(chunk_bytes), not from these chunks,
 		// whose largest the setup line names; the source doesn't stripe (SMSG_SG_STRIPE_MBPS is refused).
 		for k := range sg.chunks {
@@ -592,6 +607,7 @@ func newSmallSG(t *testing.T, cfg smallConfig, w *smallWorkload, rec *smallRecor
 			}
 		}
 		sg.woof, sg.stripe = newSmallSGWoofDiag(n, len(sg.chunks)), -1
+		sg.woof.times = smallSGWoofTimes{cfg.sgWoofPush, cfg.sgWoofDelay} // network 2's timings, zero for network 3
 	}
 	for i := range own {
 		own[i].sgRouted = &sg.routerPath
@@ -621,6 +637,9 @@ func (sg *smallSG) setPace(k int) {
 
 // kindsLine says which kinds go on seacast-go, their types, shapes and topics, and the nodes' settings.
 func (sg *smallSG) kindsLine() string {
+	if sg.sk != nil {
+		return sg.sk.kindsLine()
+	}
 	var kinds []string
 	for c, kd := range sg.w.kinds {
 		if !kd.sg {
@@ -685,6 +704,9 @@ func (sg *smallSG) stripes(bps int) bool { return sg.stripe >= 0 && bps >= sg.st
 
 // stripeLine says at which uplink a node's source stripes, and which nodes do, by their uplinks.
 func (sg *smallSG) stripeLine(uplinks []int) string {
+	if sg.sk != nil {
+		return "" // no seacast-go source
+	}
 	from := "the spec's STRIPE_UPLINK, SMSG_SG_STRIPE_MBPS unset"
 	if v := os.Getenv("SMSG_SG_STRIPE_MBPS"); v != "" {
 		from = "SMSG_SG_STRIPE_MBPS=" + v
@@ -725,6 +747,9 @@ func (sg *smallSG) stripeLine(uplinks []int) string {
 // settings are then the WOOF arm's (smallSGWoofConfig), and the writer's SendOnce is on.
 func (sg *smallSG) opts(i, r, bps int) {
 	sg.born[i] = time.Now()
+	if sg.sk != nil {
+		return // no binding: the node's woof settings are the engine's (smallSGSukunConfig), made at setup
+	}
 	cfg := sg.cp.nodeConfig(i, r, bps)
 	cfg.Stripe = sg.stripes(bps)
 	reg := smallSGRegistry{sg}
@@ -736,7 +761,7 @@ func (sg *smallSG) opts(i, r, bps int) {
 		Counted: func(c seacast.Counter) { ctrs[c].Add(1) }}
 	nc := waggleNodeConfig(cfg)
 	if sg.woof != nil {
-		smallSGWoofConfig(&nc, &wc, sg.woof.window)
+		smallSGWoofConfig(&nc, &wc, sg.woof.window, sg.woof.times)
 		wc.Popped = sg.woof.popHook(i, sg.messageOf, func(k int) int { return sg.w.pub[k] })
 	}
 	sg.offersOnly[i] = nc.SourceOffersPublish && nc.SourceR == 0 && nc.RNode == 0 // Publish's r: SourceR, else RNode
@@ -1016,6 +1041,8 @@ func (sg *smallSG) setup(t *testing.T, nw *simNetwork) {
 	pp := &smallSGPart{}
 	pp.ctx, pp.cancel = context.WithCancel(context.Background())
 	sg.parts[part] = pp
+	// The first slot's start, setup's end: the slots of sukunrt's woof package count from it.
+	genesis := start.Add(smallSGSetupWaits + smallSGBeatPad(smallSGSetupWaits, sg.cp.hb))
 	time.Sleep(seacastGoWaggleIdentify)
 	sg.idxOnce.Do(func() {
 		sg.idx = make(map[peer.ID]int, nw.Len())
@@ -1046,7 +1073,7 @@ func (sg *smallSG) setup(t *testing.T, nw *simNetwork) {
 		if !nw.Owns(i) {
 			continue
 		}
-		gwi := gw.NewWaggle(gw.WithOutboundSendStreams())
+		gwi := smallSGWaggle(sg.sk != nil) // the stream mode: the engine's is go-waggle's default (smallSGWaggle)
 		stop, err := wlibp2p.ConfigureHost(gwi, h)
 		if err != nil {
 			t.Fatalf("SMSG_SG_KINDS: node %d: setting Waggle up: %v", i, err)
@@ -1056,6 +1083,15 @@ func (sg *smallSG) setup(t *testing.T, nw *simNetwork) {
 	time.Sleep(seacastGoWaggleAdd)
 	for i, h := range nw.Hosts {
 		if !nw.Owns(i) {
+			continue
+		}
+		if sg.sk != nil {
+			// sukunrt's woof package on the node's go-waggle in place of the binding, started after the links' check.
+			tap := smallSGSukunTap{first: sg.first[i], own: sg.own[i], tracer: sg.tracers[i], kind: sg.w.kind, pub: sg.w.pub,
+				later: sg.rec.later}
+			if err := sg.sk.add(i, sg.ws[i], genesis, sg.rec, tap); err != nil {
+				t.Fatalf("SMSG_WOOF_ENGINE: node %d's topic: %v", i, err)
+			}
 			continue
 		}
 		b, err := waggle.New(h, sg.ws[i], sg.cfgs[i])
@@ -1072,7 +1108,13 @@ func (sg *smallSG) setup(t *testing.T, nw *simNetwork) {
 	up := 0
 	for i := range want {
 		have := map[peer.ID]bool{}
-		for _, q := range sg.bindings[i].Peers() {
+		var peers []peer.ID
+		if sg.sk != nil {
+			peers = sg.sk.peers(i) // the topic's peers with a stream to send on, read before the node starts
+		} else {
+			peers = sg.bindings[i].Peers()
+		}
+		for _, q := range peers {
 			have[q] = true
 		}
 		for _, q := range want[i] {
@@ -1085,6 +1127,12 @@ func (sg *smallSG) setup(t *testing.T, nw *simNetwork) {
 	}
 	if up != sg.links[part] {
 		t.Fatalf("SMSG_SG_KINDS: partition %d: %d of %d links up after %v", part, up, sg.links[part], seacastGoWaggleLinks)
+	}
+	if sg.sk != nil {
+		// Every link is up before a woof node starts: its first look at the topic's peers finds them all, so none is a peer
+		// it adds after the peer's announcement.
+		sg.linksUp[part] = up
+		sg.sk.start(nw.Owns)
 	}
 	time.Sleep(seacastGoWaggleRelations)
 	if d := time.Since(start); d != smallSGSetupWaits {
@@ -1143,6 +1191,15 @@ func (sg *smallSG) advance(t *testing.T, nw *simNetwork, s int) {
 
 // publish publishes message k's group at node pub through its binding's driver.
 func (sg *smallSG) publish(ctx context.Context, k, pub int) error {
+	if sg.sk != nil {
+		sg.published.Add(1)
+		if err := sg.sk.publish(k, pub); err != nil {
+			sg.refused.Add(1)
+			return fmt.Errorf("SMSG_WOOF_ENGINE: message %d's publish at node %d: %w", k, pub, err)
+		}
+		sg.admitted.Add(1)
+		return nil
+	}
 	col := sg.colReads != nil && sg.w.kind[k] == sg.colKind
 	if col { // the cutoff before any chunk leaves, so that every read of the column finds it
 		sg.colCut[k].Store(sg.rec.pub[k].Load() - int64(sg.w.offset[k]) + int64(sg.w.kinds[sg.colKind].spec.cutoff))
@@ -1187,6 +1244,9 @@ func (sg *smallSG) publishResult(k, pub int, res seacast.PublishResult) error {
 // report.
 func (sg *smallSG) take(t *testing.T, nw *simNetwork) {
 	t.Helper()
+	if sg.sk != nil {
+		return // no binding: the links are setup's, and the woof nodes keep no relations
+	}
 	part := smallSGPartOf(nw)
 	pp := sg.parts[part]
 	up := 0
@@ -1272,6 +1332,9 @@ func (sg *smallSG) takeColumns(t *testing.T, ctx context.Context, i int, b *wagg
 // every partition's take.
 func (sg *smallSG) line(t *testing.T, s int) string {
 	t.Helper()
+	if sg.sk != nil {
+		return sg.sukunLine(s)
+	}
 	up, links := 0, 0
 	for p := range sg.links {
 		up, links = up+sg.linksUp[p], links+sg.links[p]
@@ -1678,7 +1741,11 @@ func (sg *smallSG) firstLine(s int) string {
 		}
 		parts = append(parts, fmt.Sprintf("kind %s: %s", kd.spec.name, strings.Join(tiers, "; ")))
 	}
-	return fmt.Sprintf("seacast-go first chunks, slot %d: %s", s+1, strings.Join(parts, " | "))
+	head := "seacast-go first chunks"
+	if sg.sk != nil {
+		head = "sukunrt's woof first chunks"
+	}
+	return fmt.Sprintf("%s, slot %d: %s", head, s+1, strings.Join(parts, " | "))
 }
 
 // stop ends the partition's bindings and beats, then go-waggle on its hosts.
@@ -1689,6 +1756,9 @@ func (sg *smallSG) stop(nw *simNetwork) {
 	}
 	pp.cancel()
 	pp.runs.Wait()
+	if sg.sk != nil {
+		sg.sk.stop(nw.Owns) // each woof node with its topic, before go-waggle
+	}
 	for i := range sg.n {
 		if !nw.Owns(i) {
 			continue

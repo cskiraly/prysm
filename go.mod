@@ -67,6 +67,7 @@ require (
 	github.com/prometheus/prom2json v1.3.0
 	github.com/prysmaticlabs/fastssz v0.0.0-20260421202104-7a6eb71e6e45
 	github.com/prysmaticlabs/prombbolt v0.0.0-20210126082820-9b7adba6db7c
+	github.com/quic-go/quic-go v0.64.1
 	github.com/r3labs/sse/v2 v2.10.0
 	github.com/rs/cors v1.7.0
 	github.com/schollz/progressbar/v3 v3.3.4
@@ -254,7 +255,6 @@ require (
 	github.com/prometheus/procfs v0.21.1 // indirect
 	github.com/prysmaticlabs/protoc-gen-go-cast v0.0.0-20230228205207-28762a7b9294 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	github.com/quic-go/quic-go v0.64.1 // indirect
 	github.com/quic-go/webtransport-go v0.13.0 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
@@ -306,7 +306,6 @@ require (
 	github.com/cskiraly/seacast-go v0.7.0
 	github.com/cskiraly/seacast-go/bindings/gossipsub v0.2.0
 	github.com/cskiraly/seacast-go/bindings/waggle v0.3.0
-	github.com/sukunrt/go-waggle v0.0.0-20261028121716-7c26a9dc20d1
 	github.com/fatih/color v1.18.0 // indirect
 	github.com/gballet/go-libpcsclite v0.0.0-20191108122812-4678299bea08 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
@@ -314,6 +313,7 @@ require (
 	github.com/go-playground/validator/v10 v10.13.0
 	github.com/peterh/liner v1.2.0 // indirect
 	github.com/prysmaticlabs/gohashtree v0.0.5-beta
+	github.com/sukunrt/go-waggle v0.0.0-20261028121716-7c26a9dc20d1
 	golang.org/x/sys v0.47.0
 	k8s.io/klog/v2 v2.120.1 // indirect
 	k8s.io/utils v0.0.0-20230726121419-3b25d923346b // indirect
@@ -347,7 +347,9 @@ replace github.com/cskiraly/seacast-go/bindings/gossipsub => ../seacast-go/bindi
 
 replace github.com/cskiraly/seacast-go/bindings/waggle => ../seacast-go/bindings/waggle
 
-// go-waggle at sukunrt/go-waggle#1's commit, as the Waggle path of the devnets' Prysm pins it: on
-// 7c26a9d, a reader's buffer grows to the largest message read instead of taking 10 MiB when its
+// go-waggle in the sibling checkout: sukunrt/go-waggle#1's commit (ae42343), as the Waggle path of the
+// devnets' Prysm pins it, plus the woof package of sukunrt/go-waggle's woof branch (4172edd5d9) with
+// its woof.go and wire.go unchanged, which the WOOF arm's SMSG_WOOF_ENGINE=sukunrt runs. On 7c26a9d,
+// ae42343 grows a reader's buffer to the largest message read instead of taking 10 MiB when its
 // stream opens, and resetting a stream stops a reader waiting for room in the topic's queue.
-replace github.com/sukunrt/go-waggle => github.com/cskiraly/go-waggle v0.0.0-20261129225821-ae42343e1c53
+replace github.com/sukunrt/go-waggle => ../go-waggle

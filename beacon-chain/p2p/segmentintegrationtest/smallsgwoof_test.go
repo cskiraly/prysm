@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +29,12 @@ import (
 // TOTAL_PROOF_CHUNKS, no code). Each node's binding runs the aggregates alone without relations, so that every topic
 // peer is joined and in the relation (seacast.Config.LoneType), with smallSGWoofConfig's node settings and the
 // writer's SendOnce; the rest is the Waggle arm's. The arm checks its own rules as it runs (smallSGWoofDiag).
+//
+// SMSG_SG_WOOF_PUSH_PHASE_MS=<ms> and SMSG_SG_WOOF_REQUEST_DELAY_MS=<ms> make it dn2's network 2 (KW1's timings, 250
+// and 100): EIP-8529's PUSH_PHASE, within which a relay pushes each chunk it forwards to 2 peers (R_NODE 2), counted
+// from its first chunk of the group, and REQUEST_DELAY, before which a node asks for no chunk of a group it learned of
+// (seacast.Config.PushPhase and StartDelay). Each is a whole number of milliseconds >= 0,
+// zero unset (network 3's), and needs SMSG_SG_WOOF=1 (smallSGWoofTimings).
 
 // smallSGWoofChunks is EIP-8529's TOTAL_PROOF_CHUNKS, and smallSGWoofShape the aggregates' shape under SMSG_SG_WOOF:
 // those chunks, no parity.
@@ -55,15 +63,55 @@ const (
 	smallSGWoofChunkCeiling = (1 << 20) / smallSGWoofChunks
 )
 
-// smallSGWoofFromEnv reads SMSG_SG_WOOF into cfg.sgWoof once SMSG_SG_KINDS (names) is read, and refuses a WOOF cell
-// that smallSGWoofCheck refuses.
+// smallSGWoofFromEnv reads SMSG_SG_WOOF into cfg.sgWoof once SMSG_SG_KINDS (names) is read, the timings into
+// cfg.sgWoofPush and cfg.sgWoofDelay, and SMSG_WOOF_ENGINE into cfg.sgSukun, and refuses a WOOF cell that
+// smallSGWoofCheck, smallSGWoofTimings or smallSGSukunCheck refuses.
 func smallSGWoofFromEnv(t *testing.T, cfg *smallConfig, names string) {
 	t.Helper()
 	on, err := smallSGWoofCheck(os.Getenv, cfg.sgKinds, names)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.sgWoof = on
+	times, err := smallSGWoofTimings(os.Getenv, on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sukun, err := smallSGSukunCheck(os.Getenv, on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.sgWoof, cfg.sgWoofPush, cfg.sgWoofDelay, cfg.sgSukun = on, times.push, times.delay, sukun
+}
+
+// smallSGWoofTimes is network 2's timings: EIP-8529's PUSH_PHASE (push) and REQUEST_DELAY (delay). Zero is network 3's.
+type smallSGWoofTimes struct{ push, delay time.Duration }
+
+// set says whether either timing is set.
+func (w smallSGWoofTimes) set() bool { return w.push > 0 || w.delay > 0 }
+
+// smallSGWoofTimings reads SMSG_SG_WOOF_PUSH_PHASE_MS and SMSG_SG_WOOF_REQUEST_DELAY_MS through getenv, with woof
+// whether SMSG_SG_WOOF is on: each a whole number of milliseconds >= 0, zero unset. Either set without the WOOF arm is
+// refused.
+func smallSGWoofTimings(getenv func(string) string, woof bool) (smallSGWoofTimes, error) {
+	var w smallSGWoofTimes
+	for _, s := range []struct {
+		name string
+		to   *time.Duration
+	}{{"SMSG_SG_WOOF_PUSH_PHASE_MS", &w.push}, {"SMSG_SG_WOOF_REQUEST_DELAY_MS", &w.delay}} {
+		v := getenv(s.name)
+		if v == "" {
+			continue
+		}
+		if !woof {
+			return smallSGWoofTimes{}, fmt.Errorf("%s is a setting of the WOOF arm, and needs SMSG_SG_WOOF=1", s.name)
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return smallSGWoofTimes{}, fmt.Errorf("bad %s %q (want milliseconds, a whole number >= 0)", s.name, v)
+		}
+		*s.to = time.Duration(n) * time.Millisecond
+	}
+	return w, nil
 }
 
 // smallSGWoofCheck reads SMSG_SG_WOOF through getenv, with kinds the cell's seacast-go kinds (SMSG_SG_KINDS, names):
@@ -98,21 +146,29 @@ func smallSGWoofWindow(chunkBytes int) time.Duration {
 }
 
 // smallSGWoofConfig sets nc and wc, the Waggle arm's node and writer settings, to the WOOF preset's, for a node whose
-// one type is the aggregates, with ask window and promise window:
+// one type is the aggregates, with ask window and promise window, and network 2's timings (times; zero, network 3's):
 //   - no relations of its own: the binding takes every link as joined on the one type, so every topic peer is in the
 //     relation and is told of each chunk a node takes (host_relations, AllJoined announce);
 //   - the source pushes each chunk to 2 peers (PUSH_PEERS) and offers every other peer the rest at publish (Paced,
-//     SourceOffersPublish), without striping; no other node pushes (PUSH_PHASE 0: the aggregates' R_NODE 0);
+//     SourceOffersPublish), without striping; no other node pushes (PUSH_PHASE 0: the aggregates' R_NODE 0), or, with
+//     a push phase, a relay pushes each chunk it forwards to 2 peers (R_NODE 2) until the phase has run since its first
+//     chunk of the group, and offers it after (seacast.Config.PushPhase);
+//   - with a request delay, a node asks for no chunk of a group before the delay has run since it learned of the group
+//     (seacast.Config.StartDelay);
 //   - a node asks a peer for one index of a group at a time and the next when a chunk comes (MAX_REQUESTS_PER_PEER 1
 //     with refill: OneAskPerPeer, no AskCap), the rarest first (RarestAsks); an ask's window and the peer's promise
 //     are the request timeout (REQUEST_TIMEOUT), and a peer that misses it is not parked (ParkTTL 0);
 //   - choose_push's ties go by a hash of the chunk and the peer (HashRank);
 //   - gossip retransmission 1, no serve limit, and no IHAVE limits;
 //   - the writer writes a chunk to a peer once, pushed or served (send_once: WriterConfig.SendOnce).
-func smallSGWoofConfig(nc *seacast.Config, wc *seacast.WriterConfig, window time.Duration) {
+func smallSGWoofConfig(nc *seacast.Config, wc *seacast.WriterConfig, window time.Duration, times smallSGWoofTimes) {
 	wc.SendOnce = true
 	nc.Relations = false
 	nc.RNodes = map[seacast.TypeID]int{smallSGTypeAggregate: 0}
+	if times.push > 0 {
+		nc.RNodes[smallSGTypeAggregate] = 2 // PUSH_PEERS, within the push phase
+	}
+	nc.PushPhase, nc.StartDelay = times.push, times.delay
 	nc.SourceR = 2
 	nc.Paced = true
 	nc.SourceOffersPublish = true
@@ -149,6 +205,7 @@ func smallSGWoofConfig(nc *seacast.Config, wc *seacast.WriterConfig, window time
 // Each node's record of writes is under its own lock.
 type smallSGWoofDiag struct {
 	window time.Duration
+	times  smallSGWoofTimes // network 2's timings, which the setup and slot lines name when set
 	mu     []sync.Mutex
 	// written is each node's chunks written, by message and peer, a bit for each index.
 	written []map[smallSGWoofPair]uint64
@@ -312,19 +369,32 @@ func (sg *smallSG) messageOf(g seacast.GroupID) int {
 	return -1
 }
 
-// woofSetup is the WOOF arm's settings for the cell's setup lines; "" without SMSG_SG_WOOF.
+// woofSetup is the WOOF arm's settings for the cell's setup lines; "" without SMSG_SG_WOOF. Without the timings it is
+// network 3's line, word for word (TestSmallSGWoofSetup).
 func (sg *smallSG) woofSetup() string {
+	if sg.sk != nil {
+		return sg.sk.setupLine()
+	}
 	if sg.woof == nil {
 		return ""
 	}
+	push, delay := "no other node pushing (R_NODE 0)", ""
+	if p := sg.woof.times.push; p > 0 {
+		push = fmt.Sprintf("each relay's push of a chunk it forwards to 2 peers (R_NODE 2) within %v of its first chunk of "+
+			"the group, and offers after (PUSH_PHASE, SMSG_SG_WOOF_PUSH_PHASE_MS)", p)
+	}
+	if d := sg.woof.times.delay; d > 0 {
+		delay = fmt.Sprintf(", no ask before %v from when the node learned of the group (REQUEST_DELAY, "+
+			"SMSG_SG_WOOF_REQUEST_DELAY_MS)", d)
+	}
 	return fmt.Sprintf("seacast-go configured as WOOF (SMSG_SG_WOOF; seacast-rs's TypeParams::woof, EIP-8529): the aggregates alone "+
 		"on the binding, no relations (every topic peer joined and told of each chunk), the source's push to 2 peers with "+
-		"offers at publish, no other node pushing (R_NODE 0), one ask per peer and group with refill, rarest first, ask window = "+
+		"offers at publish, %s, one ask per peer and group with refill, rarest first%s, ask window = "+
 		"promise %v (500 ms + 16 us x %d B: MAX_STARK_PROOF_SIZE / 64, the chunk ceiling pq-silver gives TypeParams::woof; the "+
 		"cell's largest chunk carries %d B), no parking, gossip retransmission 1, no serve limit, no IHAVE limits, push ties by "+
 		"a hash of chunk and peer, the writer's send_once; pq-silver's claim and rule as on the aggregates' arm; "+
 		"SEGMENT_IWANT_DISCIPLINE_MS, SEGMENT_IHAVE_PARK_PROMISE_MS, SEGMENT_IHAVE_PARK_TTL_MS and SEGMENT_MAX_IHAVE_MESSAGES "+
-		"don't act on seacast-go's nodes", sg.woof.window, smallSGWoofChunkCeiling, sg.woofChunkBytes)
+		"don't act on seacast-go's nodes", push, delay, sg.woof.window, smallSGWoofChunkCeiling, sg.woofChunkBytes)
 }
 
 // woofCounts is the WOOF arm's counts since setup, over every node, for the slot's seacast-go line: its node counters,
@@ -336,15 +406,29 @@ func (sg *smallSG) woofCounts(t *testing.T) string {
 	return woofLine(sg.woof, func(name string) int64 { return sg.cp.total(t, name) }, relinks, most)
 }
 
-// woofLine is woofCounts' line from the arm's checks d, the node counters by name (total), and the relinks.
+// woofLine is woofCounts' line from the arm's checks d, the node counters by name (total), and the relinks. With
+// network 2's timings (d.times) it ends with their counts: the forwards past a relay's push phase, which push nothing
+// (PushPhaseOver), the offers kept unasked within the request delay (StartDeferred), and the delays ended with an ask of
+// the group's ledger (StartEnded). With a push phase the relays push too, and seacast-go's Unpushed counts every node's
+// pushes taken back, theirs included: the line says so, and doesn't count the sources' pushes left planned, which it
+// would take from Unpushed.
 func woofLine(d *smallSGWoofDiag, total func(string) int64, relinks, most int) string {
 	pt := d.pushCounts()
 	kept, cancelled := d.pops[seacast.PopKept].Load(), d.pops[seacast.PopCancelled].Load()
 	sentOnce, projected := d.pops[seacast.PopSentOnce].Load(), d.pops[seacast.PopProjected].Load()
 	plan, unpushed := total("SourcePlan"), total("Unpushed")
-	outside := ""
+	unpushedText, leftText := fmt.Sprint(unpushed), fmt.Sprint(plan-kept-cancelled-sentOnce-projected-unpushed)
+	if d.times.push > 0 {
+		unpushedText += ", the relays' pushes included"
+		leftText = "not counted with the relays pushing"
+	}
+	outside, timed := "", ""
 	if n := d.outside.Load(); n > 0 {
 		outside = fmt.Sprintf("; chunk or ask indices outside the shape %d", n)
+	}
+	if d.times.set() {
+		timed = fmt.Sprintf("; network 2's timings: forwards past the push phase %d; offers deferred within the request "+
+			"delay %d, delays ended %d", total("PushPhaseOver"), total("StartDeferred"), total("StartEnded"))
 	}
 	return fmt.Sprintf("WOOF counts: one-ask held %d, freed %d; retries %d, deferred %d; promises broken %d; last resorts %d; "+
 		"send_once drops %d; chunks written again to a peer %d; asks naming more than one index %d%s; "+
@@ -352,20 +436,19 @@ func woofLine(d *smallSGWoofDiag, total func(string) int64, relinks, most int) s
 		"the chunks pushed twice %d, once %d, "+
 		"never %d, more than twice %d; the chunks pushed fewer than twice, a group's fewest %d and most %d, by index (index "+
 		"in groups) %s; the sources' pushes at the writer's pop: kept %d, cancelled %d, sent once %d, projected %d; taken "+
-		"back unwritten (refused at the driver's queue to the peer, or retired with its link: seacast-go's Unpushed) %d; "+
+		"back unwritten (refused at the driver's queue to the peer, or retired with its link: seacast-go's Unpushed) %s; "+
 		"left at the snapshot (exact accounting needs both 0): planned and neither popped nor taken back (still queued, "+
-		"or discarded with an expired group) %d, popped as kept and not reported written %d; drops over every write: the writer's "+
-		"Cancel %d, send_once %d, expired %d; relinks at most %d (link notices past each peer's first; most at a node %d)",
+		"or discarded with an expired group) %s, popped as kept and not reported written %d; drops over every write: the writer's "+
+		"Cancel %d, send_once %d, expired %d; relinks at most %d (link notices past each peer's first; most at a node %d)%s",
 		total("OneAskHeld"), total("OneAskFreed"), total("Retry"), total("RetryDeferred"), total("PromiseBroken"),
 		total("LastResort"), total("SentOnce"), d.again.Load(), d.multi.Load(), outside, pt.pushes, plan,
 		smallSGWoofChunks*2*pt.msgs, pt.chunks, pt.msgs, pt.by[2], pt.by[1], pt.by[0], pt.by[3], pt.shortMin, pt.shortMax,
-		pt.shortIndices(), kept, cancelled, sentOnce, projected, unpushed, plan-kept-cancelled-sentOnce-projected-unpushed,
-		kept-int64(pt.pushes), total("Cancelled"), total("SentOnce"), total("ExpiredDiscard"), relinks, most)
+		pt.shortIndices(), kept, cancelled, sentOnce, projected, unpushedText, leftText, kept-int64(pt.pushes), total("Cancelled"), total("SentOnce"), total("ExpiredDiscard"), relinks, most, timed)
 }
 
 // smallSGWoofCounters is the node counters woofCounts reads by name.
 var smallSGWoofCounters = []string{"OneAskHeld", "OneAskFreed", "Retry", "RetryDeferred", "PromiseBroken", "LastResort",
-	"SentOnce", "SourcePlan", "Cancelled", "ExpiredDiscard", "Unpushed"}
+	"SentOnce", "SourcePlan", "Cancelled", "ExpiredDiscard", "Unpushed", "PushPhaseOver", "StartDeferred", "StartEnded"}
 
 // woofRelinks is the relinks over every node, as their aggregates' types count them (smallSGAggregate.relinks), and
 // the most at one node.
@@ -485,7 +568,7 @@ func TestSmallSGWoofConfig(t *testing.T) {
 		AskOnOffer: true, Retry: true, LastResort: true, Gossip: true}
 	nc := waggleNodeConfig(base)
 	wc := seacast.WriterConfig{Cancel: true, Rarest: true, Project: true, FanIn: 3}
-	smallSGWoofConfig(&nc, &wc, window)
+	smallSGWoofConfig(&nc, &wc, window, smallSGWoofTimes{})
 	r3, has3 := nc.RNodes[smallSGTypeAggregate]
 	for _, c := range []struct {
 		name      string
@@ -511,6 +594,8 @@ func TestSmallSGWoofConfig(t *testing.T) {
 		{"ServeLimit", nc.ServeLimit, 0},
 		{"IHaveLimits", nc.IHaveLimits, false},
 		{"the writer's SendOnce", wc.SendOnce, true},
+		{"PushPhase", nc.PushPhase, time.Duration(0)},
+		{"StartDelay", nc.StartDelay, time.Duration(0)},
 		// The Waggle arm's, kept.
 		{"RNode", nc.RNode, 8},
 		{"AskOnOffer", nc.AskOnOffer, true},
@@ -525,6 +610,58 @@ func TestSmallSGWoofConfig(t *testing.T) {
 	} {
 		if c.got != c.want {
 			t.Errorf("%s is %v, want %v", c.name, c.got, c.want)
+		}
+	}
+
+	// Network 2's timings: with a push phase the aggregates' R_NODE is 2 (PUSH_PEERS) and the phase PushPhase, and the
+	// delay is StartDelay; a delay alone leaves R_NODE 0. Everything else is network 3's, as above.
+	for _, c := range []struct {
+		times  smallSGWoofTimes
+		rNode3 int
+	}{{smallSGWoofTimes{250 * time.Millisecond, 100 * time.Millisecond}, 2}, {smallSGWoofTimes{0, 100 * time.Millisecond}, 0},
+		{smallSGWoofTimes{250 * time.Millisecond, 0}, 2}} {
+		nc2, wc2 := waggleNodeConfig(base), seacast.WriterConfig{Cancel: true, Rarest: true, Project: true, FanIn: 3}
+		smallSGWoofConfig(&nc2, &wc2, window, c.times)
+		if r := nc2.RNodes[smallSGTypeAggregate]; r != c.rNode3 || len(nc2.RNodes) != 1 || nc2.PushPhase != c.times.push ||
+			nc2.StartDelay != c.times.delay {
+			t.Errorf("timings %+v: R_NODE %d of %d types, PushPhase %v, StartDelay %v; want %d of 1, %v, %v", c.times, r,
+				len(nc2.RNodes), nc2.PushPhase, nc2.StartDelay, c.rNode3, c.times.push, c.times.delay)
+		}
+		nc2.RNodes, nc2.PushPhase, nc2.StartDelay = nc.RNodes, 0, 0
+		if !reflect.DeepEqual(nc2, nc) || !reflect.DeepEqual(wc2, wc) {
+			t.Errorf("timings %+v: another setting differs from network 3's", c.times)
+		}
+	}
+}
+
+// TestSmallSGWoofTimings: the timings unset are zero; each is a whole number of milliseconds >= 0; any other value is
+// refused, and either set without SMSG_SG_WOOF.
+func TestSmallSGWoofTimings(t *testing.T) {
+	const push, delay = "SMSG_SG_WOOF_PUSH_PHASE_MS", "SMSG_SG_WOOF_REQUEST_DELAY_MS"
+	for _, c := range []struct {
+		name   string
+		env    map[string]string
+		woof   bool
+		want   smallSGWoofTimes
+		refuse string
+	}{
+		{"unset", nil, true, smallSGWoofTimes{}, ""},
+		{"unset, no WOOF", nil, false, smallSGWoofTimes{}, ""},
+		{"KW1's", map[string]string{push: "250", delay: "100"}, true, smallSGWoofTimes{250 * time.Millisecond, 100 * time.Millisecond}, ""},
+		{"zeros", map[string]string{push: "0", delay: "0"}, true, smallSGWoofTimes{}, ""},
+		{"delay alone", map[string]string{delay: "100"}, true, smallSGWoofTimes{0, 100 * time.Millisecond}, ""},
+		{"push without WOOF", map[string]string{push: "250"}, false, smallSGWoofTimes{}, push + " is a setting of the WOOF arm"},
+		{"delay without WOOF", map[string]string{delay: "100"}, false, smallSGWoofTimes{}, delay + " is a setting of the WOOF arm"},
+		{"negative push", map[string]string{push: "-1"}, true, smallSGWoofTimes{}, "bad " + push},
+		{"fractional delay", map[string]string{delay: "1.5"}, true, smallSGWoofTimes{}, "bad " + delay},
+		{"a unit", map[string]string{push: "250ms"}, true, smallSGWoofTimes{}, "bad " + push},
+	} {
+		got, err := smallSGWoofTimings(func(k string) string { return c.env[k] }, c.woof)
+		switch {
+		case c.refuse == "" && (err != nil || got != c.want):
+			t.Errorf("%s: %+v, %v; want %+v", c.name, got, err, c.want)
+		case c.refuse != "" && (err == nil || !strings.Contains(err.Error(), c.refuse) || got != smallSGWoofTimes{}):
+			t.Errorf("%s: %+v, %v; want refused with %q", c.name, got, err, c.refuse)
 		}
 	}
 }
@@ -708,6 +845,62 @@ func TestSmallSGWoofLine(t *testing.T) {
 	if strings.Contains(line, "outside the shape") {
 		t.Errorf("the line names indices outside the shape at 0:\n%s", line)
 	}
+	// Network 3's line reads no timing counter (total fails on one the map lacks) and names none; network 2's ends with
+	// them.
+	if strings.Contains(line, "timings") {
+		t.Errorf("network 3's line names the timings:\n%s", line)
+	}
+	// With a push phase, Unpushed has the relays' pushes too: the line says so and leaves the sources' planned pushes
+	// uncounted; the rest is as above. A delay alone changes neither.
+	d.times = smallSGWoofTimes{250 * time.Millisecond, 100 * time.Millisecond}
+	ctr["PushPhaseOver"], ctr["StartDeferred"], ctr["StartEnded"] = 14, 15, 16
+	line2 := woofLine(d, total, 12, 13)
+	if want := "most at a node 13); network 2's timings: forwards past the push phase 14; offers deferred within the " +
+		"request delay 15, delays ended 16"; !strings.HasSuffix(line2, want) {
+		t.Errorf("network 2's line doesn't end with %q:\n%s", want, line2)
+	}
+	for _, want := range []string{"seacast-go's Unpushed) 11, the relays' pushes included;", "discarded with an expired group) " +
+		"not counted with the relays pushing, popped as kept and not reported written 3;", "kept 130, cancelled 3, sent once 2, projected 1;"} {
+		if !strings.Contains(line2, want) {
+			t.Errorf("network 2's line lacks %q:\n%s", want, line2)
+		}
+	}
+	d.times = smallSGWoofTimes{0, 100 * time.Millisecond}
+	if l := woofLine(d, total, 12, 13); !strings.Contains(l, "discarded with an expired group) 4, popped as kept") ||
+		strings.Contains(l, "relays") || !strings.Contains(l, "network 2's timings") {
+		t.Errorf("a delay alone: the line's snapshot or timings differ:\n%s", l)
+	}
+}
+
+// smallSGWoofSetupNet3 is network 3's WOOF setup line at a largest chunk of 4,161 B, word for word as a
+// 24-node trial of seacast-go printed it (seed 1024).
+const smallSGWoofSetupNet3 = "seacast-go configured as WOOF (SMSG_SG_WOOF; seacast-rs's TypeParams::woof, EIP-8529): the aggregates " +
+	"alone on the binding, no relations (every topic peer joined and told of each chunk), the source's push to 2 peers with " +
+	"offers at publish, no other node pushing (R_NODE 0), one ask per peer and group with refill, rarest first, ask window = " +
+	"promise 762.144ms (500 ms + 16 us x 16384 B: MAX_STARK_PROOF_SIZE / 64, the chunk ceiling pq-silver gives " +
+	"TypeParams::woof; the cell's largest chunk carries 4161 B), no parking, gossip retransmission 1, no serve limit, no " +
+	"IHAVE limits, push ties by a hash of chunk and peer, the writer's send_once; pq-silver's claim and rule as on the " +
+	"aggregates' arm; SEGMENT_IWANT_DISCIPLINE_MS, SEGMENT_IHAVE_PARK_PROMISE_MS, SEGMENT_IHAVE_PARK_TTL_MS and " +
+	"SEGMENT_MAX_IHAVE_MESSAGES don't act on seacast-go's nodes"
+
+// TestSmallSGWoofSetup: without the timings, the setup line is network 3's, word for word. With KW1's, it names the
+// relays' push within the phase in place of R_NODE 0, and the request delay after "rarest first", and is otherwise the
+// same.
+func TestSmallSGWoofSetup(t *testing.T) {
+	sg := &smallSG{woof: newSmallSGWoofDiag(1, 1), woofChunkBytes: 4161}
+	if got := sg.woofSetup(); got != smallSGWoofSetupNet3 {
+		t.Errorf("network 3's setup line:\n%s\nwant\n%s", got, smallSGWoofSetupNet3)
+	}
+	sg.woof.times = smallSGWoofTimes{250 * time.Millisecond, 100 * time.Millisecond}
+	pushed := "each relay's push of a chunk it forwards to 2 peers (R_NODE 2) within 250ms of its first chunk of the group, " +
+		"and offers after (PUSH_PHASE, SMSG_SG_WOOF_PUSH_PHASE_MS)"
+	delayed := "rarest first, no ask before 100ms from when the node learned of the group (REQUEST_DELAY, " +
+		"SMSG_SG_WOOF_REQUEST_DELAY_MS), ask window"
+	want := strings.Replace(strings.Replace(smallSGWoofSetupNet3, "no other node pushing (R_NODE 0)", pushed, 1),
+		"rarest first, ask window", delayed, 1)
+	if got := sg.woofSetup(); got != want {
+		t.Errorf("network 2's setup line:\n%s\nwant\n%s", got, want)
+	}
 }
 
 // TestSmallSGWoofOpts: opts gives a WOOF node the arm's settings, the window at the chunk ceiling, and the writer's
@@ -737,6 +930,18 @@ func TestSmallSGWoofOpts(t *testing.T) {
 	sg.cfgs[1].Driver.Writer.Popped(seacast.End{}, push, seacast.PopKept, 0)
 	if got := sg.woof.pops[seacast.PopKept].Load(); got != 1 {
 		t.Errorf("after node 1's pop of node 0's push: kept pops %d, want 1", got)
+	}
+	if nc.PushPhase != 0 || nc.StartDelay != 0 || nc.RNodes[smallSGTypeAggregate] != 0 {
+		t.Errorf("network 3's node 0: PushPhase %v, StartDelay %v, R_NODE %d; want 0, 0, 0", nc.PushPhase, nc.StartDelay,
+			nc.RNodes[smallSGTypeAggregate])
+	}
+	// Network 2's timings reach the node's settings.
+	sg.woof.times = smallSGWoofTimes{250 * time.Millisecond, 100 * time.Millisecond}
+	sg.opts(0, 8, 1000*1000*1000)
+	if nc := sg.cfgs[0].Driver.Node; nc.PushPhase != 250*time.Millisecond || nc.StartDelay != 100*time.Millisecond ||
+		nc.RNodes[smallSGTypeAggregate] != 2 {
+		t.Errorf("network 2's node 0: PushPhase %v, StartDelay %v, R_NODE %d; want 250ms, 100ms, 2", nc.PushPhase,
+			nc.StartDelay, nc.RNodes[smallSGTypeAggregate])
 	}
 }
 
