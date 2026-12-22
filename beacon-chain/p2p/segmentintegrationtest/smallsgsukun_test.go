@@ -223,10 +223,20 @@ func (sk *smallSGSukun) message(i int, sent bool, id woof.AggregateID, kind woof
 			tap.tracer.ExternalRecv(size, chunk, false)
 		}
 	}
+	var tl *smallTimeline // the slot timeline: a metadata message as control, a chunk message of a known id as data
+	if tap.own != nil {
+		tl = tap.own.tl
+	}
+	if !chunk {
+		tl.externalCtl(i, 0, int64(size), sent) // woof_meta, the engine's one control type (timelineExtra)
+	}
 	k, ok := sk.idOf[id]
 	if !ok {
 		sk.foreign.Add(1)
 		return
+	}
+	if chunk {
+		tl.externalData(i, tap.kind[k], int64(size), sent)
 	}
 	switch {
 	case sent && chunk:

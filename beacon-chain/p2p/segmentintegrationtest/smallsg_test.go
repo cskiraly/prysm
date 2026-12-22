@@ -132,13 +132,52 @@ func (a smallSGPayloadLike) ChunkID(c seacast.Chunk) (string, error) {
 }
 
 // smallSGRefused is the knobs a cell with SMSG_SG_KINDS cannot run: the Q6 cell's own seacast-go arm, which would
-// claim subnet 0's topic, the votes'; the slot timeline, which counts RPCs and would miss the kinds' bytes; and the
-// repair trace, which reads the Q6 arm's writes. The Q6 arm's own refusals (seacastGoRefused) don't apply here. That
-// arm runs seacast-go through the router's hooks, so knobs that act on every RPC in a node's queue, or that need HAVE
-// options its router leaves out, would act on seacast-go's traffic or fail. Over Waggle, seacast-go's traffic never
-// enters the router's queue, and the slot test's router keeps its own options for the fork's kinds. The node
-// settings read none of those knobs, and smallRefuse refuses the ones about a source's publish.
-var smallSGRefused = []string{"SEGMENT_SEACASTGO_PAYLOAD", "SEGMENT_SEACASTGO_WAGGLE", "SMSG_TIMELINE_MS", "SEGMENT_REPAIR_LATE"}
+// claim subnet 0's topic, the votes'; and the repair trace, which reads the Q6 arm's writes. The Q6 arm's own refusals
+// (seacastGoRefused) don't apply here. That arm runs seacast-go through the router's hooks, so knobs that act on every
+// RPC in a node's queue, or that need HAVE options its router leaves out, would act on seacast-go's traffic or fail.
+// Over Waggle, seacast-go's traffic never enters the router's queue, and the slot test's router keeps its own options
+// for the fork's kinds. The node settings read none of those knobs, and smallRefuse refuses the ones about a source's
+// publish. The slot timeline (SMSG_TIMELINE_MS) runs: read and wrote count the binding's messages in it, and the
+// engine's hook the woof package's (smalltimeline_test.go).
+var smallSGRefused = []string{"SEGMENT_SEACASTGO_PAYLOAD", "SEGMENT_SEACASTGO_WAGGLE", "SEGMENT_REPAIR_LATE"}
+
+// smallSGCtlTypes are the binding's control types in the slot timeline, by wire message (smallSGCtlType): a HAVE
+// with its offer flag is an offer, one without a holding (a claim's too).
+var smallSGCtlTypes = []string{"sg_join", "sg_graft", "sg_prune", "sg_have", "sg_offer", "sg_want", "sg_other"}
+
+// smallSGCtlType is m's index in smallSGCtlTypes; a chunk is no control, and has none.
+func smallSGCtlType(m wire.Message) int {
+	switch m := m.(type) {
+	case wire.Join:
+		return 0
+	case wire.Graft:
+		return 1
+	case wire.Prune:
+		return 2
+	case wire.Have:
+		if m.Offer {
+			return 4
+		}
+		return 3
+	case wire.Want:
+		return 5
+	}
+	return 6
+}
+
+// timelineExtra is the slot timeline's control types outside gossipsub: the binding's (smallSGCtlTypes), or the woof
+// engine's metadata; none without SMSG_SG_KINDS.
+func (sg *smallSG) timelineExtra() smallTimelineExtra {
+	switch {
+	case sg == nil:
+		return smallTimelineExtra{}
+	case sg.sk != nil:
+		return smallTimelineExtra{types: []string{"woof_meta"},
+			note: "outside gossipsub: sukunrt's woof package; data is each chunk message whole (chunk, proof, id and framing), sent when the package hands it to go-waggle and received when it reaches the package; a chunk message of an aggregate outside the cell counts in no kind; woof_meta is its metadata messages of any aggregate, counted alike"}
+	}
+	return smallTimelineExtra{types: smallSGCtlTypes,
+		note: "outside gossipsub: seacast-go's Waggle binding; data is a chunk's pieces when the node reads it, and when its write is done the bytes the binding wrote as its data, which for the aggregates include the 2800-byte claim pq-silver's rule attaches to a group's first chunk to a peer not yet told of it, so their tx_data exceeds their rx_data; a chunk of a group outside the cell counts in no kind; sg_* is each other message by its wire type, received as the node reads it; the binding has no hook for the control it sends, so sg_* tx_ctl counts each message when its receiver reads it, for the sender, in the bin of that read (not when the sender wrote it)"}
+}
 
 // smallSGTopic is a type's Waggle topic.
 func smallSGTopic(t seacast.TypeID) string { return fmt.Sprintf("seacast/%d", t) }
@@ -841,19 +880,29 @@ func (sg *smallSG) event(i int, e seacast.NodeEvent) {
 
 // read counts one message node i read from peer p: a chunk's data as its kind's bytes received and as a frame received
 // (a duplicate when the node read the chunk before), anything else as control. Under SMSG_ORDER a chunk of a kind it
-// names is also an arrival, whose write the slot's line resolves.
+// names is also an arrival, whose write the slot's line resolves. The slot timeline counts a chunk of the cell's groups
+// as its kind's bytes received (a chunk of another group in no kind), and the control by its wire type, also as sent
+// by p at this read: the binding has no hook for the control a node writes.
 func (sg *smallSG) read(i int, p peer.ID, m wire.Message, op *pb.ObjectPieces) {
 	c, isChunk := m.(wire.Chunk)
 	if sg.woof != nil {
 		sg.woof.read(m, sg.groupOf)
 	}
 	sg.colRead(i, m)
+	tl := sg.own[i].tl
 	if !isChunk {
 		sg.colDiag(i, p, m, false)
 		n := proto.Size(op)
 		sg.ctrl.Add(1)
 		sg.ctrlBytes.Add(int64(n))
 		sg.tracers[i].ExternalRecv(n, false, false)
+		if tl != nil {
+			typ := smallSGCtlType(m)
+			tl.externalCtl(i, typ, int64(n), false)
+			if j := sg.peerIdx(p); j >= 0 {
+				tl.externalCtl(j, typ, int64(n), true)
+			}
+		}
 		return
 	}
 	n := len(op.GetPieces())
@@ -870,6 +919,7 @@ func (sg *smallSG) read(i int, p peer.ID, m wire.Message, op *pb.ObjectPieces) {
 	}
 	if k, ok := sg.groupOf[c.Group]; ok {
 		sg.own[i].rxKind[sg.w.kind[k]].Add(int64(n))
+		tl.externalData(i, sg.w.kind[k], int64(n), false)
 		sg.first[i][k].CompareAndSwap(0, time.Now().UnixNano())
 		if sg.order != nil && sg.order.on[sg.w.kind[k]] {
 			sg.order.add(i, int32(k), int32(c.Index), p, orderPending) // lint:ignore uintcast -- k is below the cell's message count, an index below 256.
@@ -990,7 +1040,8 @@ func (sg *smallSG) peerIdx(p peer.ID) int {
 
 // wrote counts the chunks node i wrote to peer p: their data as their kind's bytes queued and as sent, and a
 // publisher's writes of its own group as its own sends (pushes and answers by their write marks). Under SMSG_ORDER it
-// records each chunk of a kind it names, with its kind of write.
+// records each chunk of a kind it names, with its kind of write. The slot timeline counts a chunk of the cell's
+// groups as its kind's bytes queued: the bytes the binding wrote as its data, an attachment (a claim) included.
 func (sg *smallSG) wrote(i int, p peer.ID, cs []driver.WrittenChunk) {
 	if sg.woof != nil {
 		sg.woof.wrote(i, p, cs, sg.messageOf, func(k int) int { return sg.w.pub[k] })
@@ -1003,6 +1054,7 @@ func (sg *smallSG) wrote(i int, p peer.ID, cs []driver.WrittenChunk) {
 			continue
 		}
 		sg.own[i].txKind[sg.w.kind[k]].Add(int64(c.Bytes))
+		sg.own[i].tl.externalData(i, sg.w.kind[k], int64(c.Bytes), true)
 		if sg.order != nil && sg.order.on[sg.w.kind[k]] {
 			// lint:ignore uintcast -- k is below the cell's message count, an index below 256.
 			sg.order.wrote(i, sg.peerIdx(p), int32(k), int32(c.Index), int8(seacastGoWriteKind(c.Marks)))

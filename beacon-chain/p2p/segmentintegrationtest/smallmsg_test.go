@@ -2744,9 +2744,12 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	// subscriptions, and the counts over every partition's goroutines.
 	// SMSG_TIMELINE_MS (smalltimeline_test.go): the slots' traffic and arrivals over time, counted by each node's
 	// tracer; set before any bubble runs.
-	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts)
+	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts, sg.timelineExtra())
 	for i := range own {
 		own[i].tl = tl
+	}
+	if tl != nil && pn != nil {
+		partCfg.LinkTap = tl.link // each node's access link, as it carries the packets
 	}
 	cpus := make([]*smallCPU, n)
 	views := make([]smallNodeView, n)
