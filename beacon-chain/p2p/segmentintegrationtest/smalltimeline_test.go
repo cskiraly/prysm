@@ -26,10 +26,6 @@ import (
 //     the wire lines' traced control counts.
 //   - arrivals: each (message, member) pair's delivery, the publisher excluded, as the kind lines count the pairs:
 //     the records' arrival, in the bin of its delay from the message's slot's start.
-//   - link: each node's packets as its access link carried them (simnet's LinkTap, a partitioned cell only): sent
-//     as a packet leaves the node's uplink, after its rate limit, and received as one leaves its downlink. The data
-//     and control series above date a message or chunk when the node queues it to send, or when it has arrived
-//     whole; the link series date the bytes when the link carries them, all kinds and headers together.
 //
 // A bin b holds what happened in (b·ms, (b+1)·ms] after the slot's start, bin 0 also the start itself, so a count by
 // the cutoff (at most the slot's start plus the cutoff) is a sum of whole bins when the cutoff is a multiple of ms.
@@ -38,8 +34,7 @@ import (
 // header's "after the last slot"), and so are arrivals after their slot's end.
 //
 // The CSV has one row per (slot, tier, series, bin) with a nonzero value: slot (1-based), tier, nodes (the tier's),
-// series (rx_data, tx_data, rx_ctl, tx_ctl, arrivals, rx_link, tx_link), what (a kind, a control type, or "all" for
-// the link), t_ms (the bin's end, in ms
+// series (rx_data, tx_data, rx_ctl, tx_ctl, arrivals), what (a kind, or a control type), t_ms (the bin's end, in ms
 // after the slot's start), and value (bytes, or pairs), summed over the tier's nodes. Its first lines, starting
 // with "#", give the bin, the kinds' releases and cutoffs, and the counts outside the bins.
 
@@ -63,10 +58,6 @@ type smallTimeline struct {
 	afterRx, afterTx atomic.Int64
 	// Each node's counters, flat: data [slot][kind][bin] and control [slot][type][bin].
 	rx, tx, crx, ctx [][]atomic.Int64
-	// Each node's link counters, [slot][bin], and the link's bytes after the last slot's end (nil without
-	// partitions: the link tap needs them).
-	lrx, ltx                 [][]atomic.Int64
-	afterLinkRx, afterLinkTx atomic.Int64
 }
 
 // newSmallTimeline reads SMSG_TIMELINE_MS and SMSG_TIMELINE_OUT; nil when the first is unset.
@@ -97,16 +88,8 @@ func newSmallTimeline(t *testing.T, cfg smallConfig, n, kinds, parts int) *small
 		tl.rx[i], tl.tx[i] = make([]atomic.Int64, nd), make([]atomic.Int64, nd)
 		tl.crx[i], tl.ctx[i] = make([]atomic.Int64, nc), make([]atomic.Int64, nc)
 	}
-	link := "no link counts (they need SMSG_PARTS)"
-	if parts > 0 {
-		tl.lrx, tl.ltx = make([][]atomic.Int64, n), make([][]atomic.Int64, n)
-		for i := range n {
-			tl.lrx[i], tl.ltx[i] = make([]atomic.Int64, cfg.slots*tl.bins), make([]atomic.Int64, cfg.slots*tl.bins)
-		}
-		link = "each node's link bytes, sent and received, as the link carried them"
-	}
-	t.Logf("timeline (SMSG_TIMELINE_MS): bins of %v over each of %d slots (%d a slot), data by kind and control by type, sent and received, and each kind's arrivals; %s; written to %s at the end; counters %d MiB",
-		bin, cfg.slots, tl.bins, link, out, n*2*(nd+nc+cfg.slots*tl.bins)*8>>20)
+	t.Logf("timeline (SMSG_TIMELINE_MS): bins of %v over each of %d slots (%d a slot), data by kind and control by type, sent and received, and each kind's arrivals; written to %s at the end; counters %d MiB",
+		bin, cfg.slots, tl.bins, out, n*2*(nd+nc)*8>>20)
 	return tl
 }
 
@@ -133,29 +116,6 @@ func (tl *smallTimeline) binOf(d int64) int {
 		return 0
 	}
 	return int((d+tl.bin-1)/tl.bin) - 1
-}
-
-// link adds bytes that node i's access link carried now to the slot's bins: up as they left its uplink, down as
-// they left its downlink. gossipsim's LinkTap; it runs on the link's goroutine.
-func (tl *smallTimeline) link(i int, up bool, bytes int) {
-	s := int(tl.cur.Load())
-	if s < 0 || i < 0 || i >= len(tl.ltx) {
-		return
-	}
-	b := tl.binOf(time.Now().UnixNano() - tl.start.Load())
-	if b >= tl.bins {
-		if up {
-			tl.afterLinkTx.Add(int64(bytes))
-		} else {
-			tl.afterLinkRx.Add(int64(bytes))
-		}
-		return
-	}
-	if up {
-		tl.ltx[i][s*tl.bins+b].Add(int64(bytes))
-	} else {
-		tl.lrx[i][s*tl.bins+b].Add(int64(bytes))
-	}
 }
 
 // count adds node i's rpc to the slot's bins, sent or received.
@@ -249,17 +209,14 @@ func smallVarintLen(n int) int {
 // smallTimelineSums is one slot's bins summed over each tier's nodes: data and control, received and sent, by tier.
 type smallTimelineSums struct {
 	rx, tx, crx, ctx map[string][]int64 // tier -> [kind or type][bin], flat
-	lrx, ltx         map[string][]int64 // tier -> [bin]; empty without the link counts
 }
 
 func (tl *smallTimeline) sums(w *smallWorkload, s int) smallTimelineSums {
 	nc := len(smallTimelineCtl)
-	out := smallTimelineSums{rx: map[string][]int64{}, tx: map[string][]int64{}, crx: map[string][]int64{}, ctx: map[string][]int64{},
-		lrx: map[string][]int64{}, ltx: map[string][]int64{}}
+	out := smallTimelineSums{rx: map[string][]int64{}, tx: map[string][]int64{}, crx: map[string][]int64{}, ctx: map[string][]int64{}}
 	for _, name := range w.classes {
 		out.rx[name], out.tx[name] = make([]int64, tl.nk*tl.bins), make([]int64, tl.nk*tl.bins)
 		out.crx[name], out.ctx[name] = make([]int64, nc*tl.bins), make([]int64, nc*tl.bins)
-		out.lrx[name], out.ltx[name] = make([]int64, tl.bins), make([]int64, tl.bins)
 	}
 	for i := range tl.rx {
 		name := w.class[i]
@@ -271,12 +228,6 @@ func (tl *smallTimeline) sums(w *smallWorkload, s int) smallTimelineSums {
 		for j := range nc * tl.bins {
 			out.crx[name][j] += tl.crx[i][c0+j].Load()
 			out.ctx[name][j] += tl.ctx[i][c0+j].Load()
-		}
-		if tl.ltx != nil {
-			for b := range tl.bins {
-				out.lrx[name][b] += tl.lrx[i][s*tl.bins+b].Load()
-				out.ltx[name][b] += tl.ltx[i][s*tl.bins+b].Load()
-			}
 		}
 	}
 	return out
@@ -307,10 +258,6 @@ func (tl *smallTimeline) write(t *testing.T, w *smallWorkload, rec *smallRecords
 	ms := tl.bin / int64(time.Millisecond)
 	fmt.Fprintf(bw, "# timeline: bins of %d ms, %d a slot, %d slots; partitions whose start of the slots differs from partition 0's: %d\n", ms, tl.bins, tl.slots, differ)
 	fmt.Fprintf(bw, "# after the last slot's end (not in the bins): data and control received %d, sent %d\n", tl.afterRx.Load(), tl.afterTx.Load())
-	if tl.ltx != nil {
-		fmt.Fprintf(bw, "# link: rx_link and tx_link are each node's packets as its access link carried them (all kinds, headers included), sent as they left its uplink and received as they left its downlink; after the last slot's end, received %d, sent %d\n",
-			tl.afterLinkRx.Load(), tl.afterLinkTx.Load())
-	}
 	for _, k := range w.kinds {
 		fmt.Fprintf(bw, "# kind %s: release %d ms, cutoff %d ms after the slot's start\n", k.spec.name, k.spec.at.Milliseconds(), k.spec.cutoff.Milliseconds())
 	}
@@ -374,18 +321,6 @@ func (tl *smallTimeline) write(t *testing.T, w *smallWorkload, rec *smallRecords
 					row(s, name, "tx_ctl", what, b, sum.ctx[name][typ*tl.bins+b])
 				}
 			}
-			var lrx, ltx, lrxMax, ltxMax int64
-			for b := range sum.ltx[name] {
-				lrx += sum.lrx[name][b]
-				ltx += sum.ltx[name][b]
-				lrxMax, ltxMax = max(lrxMax, sum.lrx[name][b]), max(ltxMax, sum.ltx[name][b])
-				row(s, name, "rx_link", "all", b, sum.lrx[name][b])
-				row(s, name, "tx_link", "all", b, sum.ltx[name][b])
-			}
-			if tl.ltx != nil {
-				t.Logf("        timeline, slot %d, tier %s: the link carried %d B received and %d B sent in the bins; the fullest bin %d B received, %d B sent",
-					s+1, name, lrx, ltx, lrxMax, ltxMax)
-			}
 			parts := ""
 			for c, k := range w.kinds {
 				within := int64(0)
@@ -418,6 +353,6 @@ func (tl *smallTimeline) write(t *testing.T, w *smallWorkload, rec *smallRecords
 	if err := f.Close(); err != nil {
 		t.Errorf("timeline: %v", err)
 	}
-	t.Logf("timeline: wrote %s; partitions whose start of the slots differs from partition 0's %d; after the last slot's end, data and control received %d, sent %d; the link received %d, sent %d",
-		tl.out, differ, tl.afterRx.Load(), tl.afterTx.Load(), tl.afterLinkRx.Load(), tl.afterLinkTx.Load())
+	t.Logf("timeline: wrote %s; partitions whose start of the slots differs from partition 0's %d; after the last slot's end, data and control received %d, sent %d",
+		tl.out, differ, tl.afterRx.Load(), tl.afterTx.Load())
 }

@@ -207,15 +207,15 @@ func cellBlockRoot(slot primitives.Slot) [32]byte {
 	return sha256.Sum256(b[:])
 }
 
-// applyStructuredPrefixes puts a structural prefix on every segment of a group, in place.
+// putStructuredPrefixes puts a structural prefix on every segment of a group, in place.
 //
-// No-op unless the cell enables structured ids, so every existing arm keeps its exact wire bytes
-// and its measured byte totals. When enabled, each segment grows by the 77-byte prefix -- 0.23%
-// of a 32 KiB segment, but it is real wire cost and lands in the arm's byte accounting.
-func applyStructuredPrefixes(msgs []*ethpb.ExecutionPayloadSegment, slot primitives.Slot, group []byte) {
-	if !structuredIDsEnabled() {
-		return
-	}
+// The cut's builders call it when their prefix flag is set: segmentedArm and codedArm set it when
+// the cell enables structured ids, so every existing arm keeps its exact wire bytes and its
+// measured byte totals; SMSG_SG_KINDS' groups have it whatever the ids, since seacast-go reads a
+// chunk's group from it, also beside the whole arm, which keeps Prysm's message ids
+// (smallsg_test.go). Each segment grows by the prefix, segIDPrefixLen = 81 B -- 0.25% of a 32 KiB
+// segment, but it is real wire cost and lands in the arm's byte accounting.
+func putStructuredPrefixes(msgs []*ethpb.ExecutionPayloadSegment, slot primitives.Slot, group []byte) {
 	root := cellBlockRoot(slot)
 	var g [32]byte
 	copy(g[:], group)
@@ -262,6 +262,12 @@ func structuredIDOpts() []pubsub.Option {
 	}
 	var genesisValidatorsRoot [32]byte
 	opts := []pubsub.Option{pubsub.WithMessageIdFn(msgIDFn(genesisValidatorsRoot[:]))}
+	if seacastGoPayloadSet() {
+		// SEGMENT_SEACASTGO_PAYLOAD: the payload is the cell's one topic, run by seacast-go's node through the router
+		// hooks. The HAVE options below act on every RPC in a node's queue, the hooks' included (the dispatch filter,
+		// the hose's gating, the rarest first), and the cell has no other topic for them: they stay out.
+		return opts
+	}
 	// SEGMENT_HAVE_BITMAP=1: one HAVE bitmap per group in place of one IDONTWANT per segment
 	// (scheduled-diffusion-plan.md §7c, D1). The group root keys the bitmap, the index is its bit.
 	// SEGMENT_HAVE_BITMAP=1|idontwant (D1: the IDONTWANT bitmap), ihave (D1b: the IHAVE bitmap,
@@ -345,6 +351,15 @@ func structuredIDOpts() []pubsub.Option {
 			// SEGMENT_HAVE_RAREST=1: the writer pops the rarest queued frame first (§7c D3).
 			if os.Getenv("SEGMENT_HAVE_RAREST") != "" {
 				opts = append(opts, pubsub.WithHaveRarestDispatch())
+			}
+			// SEGMENT_OWN_FIRST=1: a source's own chunks first, over the whole queue, then by rarity
+			// (protocol-v2 §4.12, X3 recommended, experimental); SEGMENT_ANSWERS_FIRST=1: queued answers
+			// next, before any other push (§4.12's ANSWERS_FIRST, an option off in every setting).
+			if os.Getenv("SEGMENT_OWN_FIRST") != "" {
+				opts = append(opts, pubsub.WithOwnChunksFirst())
+			}
+			if os.Getenv("SEGMENT_ANSWERS_FIRST") != "" {
+				opts = append(opts, pubsub.WithAnswersFirst())
 			}
 		}
 	}
