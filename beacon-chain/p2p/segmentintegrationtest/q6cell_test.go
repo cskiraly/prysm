@@ -103,6 +103,15 @@ func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape gro
 // forms. params.SetupTestConfigCleanup must have run.
 func q6CellFromEnv(t *testing.T) q6Cell {
 	t.Helper()
+	return q6CellFromEnvShaped(t, false)
+}
+
+// q6CellFromEnvShaped is q6CellFromEnv for a caller that builds coded groups of its own (shaped:
+// the slot test, whose SMSG_SEG_SHAPES gives a kind parity), which SEGMENT_RS_CODE codes too
+// (codedArmPrefixed): its check then takes them as the coded group the knob needs, whatever the
+// arm's parity. The caller checks its shapes itself.
+func q6CellFromEnvShaped(t *testing.T, shaped bool) q6Cell {
+	t.Helper()
 	var c q6Cell
 	// Which arms to run. "phase" is variant A over the forked gossipsub's phase forwarding
 	// (WithPhaseForwarding): push max(0, r - IDONTWANT-holders) mesh peers, immediate IHAVE
@@ -445,10 +454,12 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	// SEGMENT_RS_CODE is checked whether or not this cell codes anything, and a cell that sets it
 	// and builds no coded group fails: its tag would name a code it did not run. The line is
 	// printed only with the knob set: without it the cell is, and logs, what it was before the
-	// knob existed.
+	// knob existed. The slot test's shapes (SMSG_SEG_SHAPES) code a kind's groups with it too
+	// (codedArmPrefixed), whatever the arm: there (shaped) a shape with parity is a coded group as
+	// well. No other caller reads the shapes, so for them it isn't.
 	if code, name := rsCodeFromEnv(t); os.Getenv("SEGMENT_RS_CODE") != "" {
-		if parity == 0 {
-			t.Fatalf("SEGMENT_RS_CODE=%s needs a coded group (a segmented arm and SEGMENT_PARITY)", name)
+		if parity == 0 && !shaped {
+			t.Fatalf("SEGMENT_RS_CODE=%s needs a coded group (a segmented arm and SEGMENT_PARITY, or in the slot test a shape with parity in SMSG_SEG_SHAPES)", name)
 		}
 		t.Logf("coded groups: Reed-Solomon code %s (descriptor version %d, at most %d chunks a group)", name, code, rsCodeMaxChunks(code))
 	}
@@ -707,6 +718,23 @@ func rsCodeFromEnv(t *testing.T) (uint8, string) {
 		t.Fatalf("bad SEGMENT_RS_CODE %q (want gf8, leo8 or leo16)", v)
 		return 0, ""
 	}
+}
+
+// segShapesCoded is whether an SMSG_SEG_SHAPES value (<kind>:<K>+<P>,..) gives a kind parity, P above 0, for the slot
+// test's q6CellFromEnvShaped. An item it can't read counts as uncoded; the slot test's smallSegShapesFromEnv refuses
+// it, and any item that names no kind of the cell, after the cell is read.
+func segShapesCoded(spec string) bool {
+	for item := range strings.SplitSeq(spec, ",") {
+		_, kp, ok := strings.Cut(item, ":")
+		if !ok {
+			continue
+		}
+		_, p, ok := strings.Cut(kp, "+")
+		if n, err := strconv.Atoi(p); ok && err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // rsCodeMaxChunks is the bound on a coded group's chunk count under a code.

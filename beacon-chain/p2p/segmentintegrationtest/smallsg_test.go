@@ -194,13 +194,15 @@ func smallSGTopic(t seacast.TypeID) string { return fmt.Sprintf("seacast/%d", t)
 // heartbeat (their paced gossip and their beat's ticks, seacastGoPath.pace) in place of SEGMENT_GOSSIP_PACE's, which
 // also paces the fork's router (gossipPaceOpts) and so can't be set beside the gs arm, SEGMENT_GOSSIP_PACE's unset; and
 // SMSG_SG_WOOF=1, the aggregates alone configured as WOOF, with SMSG_SG_WOOF_PUSH_PHASE_MS and
-// SMSG_SG_WOOF_REQUEST_DELAY_MS its network 2 timings (smallsgwoof_test.go).
+// SMSG_SG_WOOF_REQUEST_DELAY_MS its network 2 timings (smallsgwoof_test.go); and SMSG_SG_R, with SMSG_SG_R_FAST and
+// SMSG_SG_FAST_MBPS, the push degrees of the SEACAST row beside the whole arm (smallsgseacast_test.go).
 func smallSGKindsFromEnv(t *testing.T, cfg *smallConfig, armName string) {
 	t.Helper()
 	names := os.Getenv("SMSG_SG_KINDS")
 	if names == "" {
 		for _, k := range []string{"SMSG_SG_FANIN", "SMSG_SG_SENDQ", "SMSG_SG_STRIPE_MBPS", "SMSG_SG_GOSSIP_PACE", "SMSG_SG_WOOF",
-			"SMSG_SG_WOOF_PUSH_PHASE_MS", "SMSG_SG_WOOF_REQUEST_DELAY_MS", "SMSG_WOOF_ENGINE"} {
+			"SMSG_SG_WOOF_PUSH_PHASE_MS", "SMSG_SG_WOOF_REQUEST_DELAY_MS", "SMSG_WOOF_ENGINE", "SMSG_SG_R", "SMSG_SG_R_FAST",
+			"SMSG_SG_FAST_MBPS"} {
 			if os.Getenv(k) != "" {
 				t.Fatalf("%s is a setting of SMSG_SG_KINDS' kinds, and needs it", k)
 			}
@@ -291,13 +293,21 @@ func smallSGKindsFromEnv(t *testing.T, cfg *smallConfig, armName string) {
 		cfg.sgKinds[name] = true
 	}
 	smallSGWoofFromEnv(t, cfg, names)
+	sc, err := smallSGSeacastFromEnv(os.Getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := smallSGSeacastCheck(sc, armName, cfg.sgWoof, cfg.sgKinds, os.Getenv); err != nil {
+		t.Fatal(err)
+	}
+	cfg.sgSeacast = sc
 	if err := smallSGArmCheck(os.Getenv, armName, cfg.sgWoof); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.sgKinds) == 1 && !cfg.sgKinds["payload"] && !cfg.sgWoof {
-		// A lone type runs only without relations (seacast.Config.LoneType), which the WOOF arm alone sets.
+	if len(cfg.sgKinds) == 1 && !cfg.sgKinds["payload"] && !cfg.sgWoof && sc == nil {
+		// A lone type runs only without relations (seacast.Config.LoneType), which the WOOF arm and the SEACAST row set.
 		t.Fatalf("SMSG_SG_KINDS: %s alone; the Waggle binding runs a type other than the payload alone only without relations "+
-			"(SMSG_SG_WOOF)", names)
+			"(SMSG_SG_WOOF, or SMSG_SG_R beside the whole arm)", names)
 	}
 }
 
@@ -305,12 +315,14 @@ func smallSGKindsFromEnv(t *testing.T, cfg *smallConfig, armName string) {
 // woof SMSG_SG_WOOF's value; nil if it can. It runs beside two arms:
 //   - the phase arm with structured ids (SEGMENT_STRUCTURED_IDS), as its cells have always run. The kinds' prefix no
 //     longer needs them; the requirement stays so that no phase cell changes;
-//   - the whole arm as stock gossipsub (the kit's gs arm), with Prysm's message ids and the WOOF arm alone: dn2's
-//     networks 2 and 3, whose every other kind runs as in stage 1.
+//   - the whole arm as stock gossipsub (the kit's gs arm), with Prysm's message ids and the WOOF arm (dn2's networks 2
+//     and 3, whose every other kind runs as in stage 1) or the SEACAST
+//     row (SMSG_SG_R, smallsgseacast_test.go).
 //
 // Either way the kinds' frames carry the structured prefix their groups come from (putStructuredPrefixes). Beside the
-// whole arm only the WOOF arm runs, since every other seacast-go setting takes the node's push degree, and the whole
-// arm gives none (q6Variant.pushDegree: 0). SEGMENT_WHOLE_PHASE_R and SMSG_T0_KINDS would make it one of the t0 arms.
+// whole arm only those two run, since every other seacast-go setting takes the node's push degree, and the whole arm
+// gives none (q6Variant.pushDegree: 0): the WOOF arm sets its own, the SEACAST row takes SMSG_SG_R's.
+// SEGMENT_WHOLE_PHASE_R and SMSG_T0_KINDS would make it one of the t0 arms.
 func smallSGArmCheck(getenv func(string) string, armName string, woof bool) error {
 	ids := getenv("SEGMENT_STRUCTURED_IDS") != ""
 	switch armName {
@@ -322,9 +334,9 @@ func smallSGArmCheck(getenv func(string) string, armName string, woof bool) erro
 		if ids {
 			return errors.New("SMSG_SG_KINDS beside the whole arm keeps Prysm's message ids: unset SEGMENT_STRUCTURED_IDS")
 		}
-		if !woof {
-			return errors.New("SMSG_SG_KINDS beside the whole arm runs the WOOF arm alone (SMSG_SG_WOOF=1): the other " +
-				"seacast-go settings take the node's push degree, which the whole arm doesn't give")
+		if !woof && getenv("SMSG_SG_R") == "" {
+			return errors.New("SMSG_SG_KINDS beside the whole arm runs the WOOF arm (SMSG_SG_WOOF=1) or the SEACAST row " +
+				"(SMSG_SG_R): the other seacast-go settings take the node's push degree, which the whole arm doesn't give")
 		}
 		for _, k := range []string{"SEGMENT_WHOLE_PHASE_R", "SMSG_T0_KINDS"} {
 			if getenv(k) != "" {
@@ -434,6 +446,8 @@ type smallSG struct {
 	// sk is sukunrt's woof package carrying the aggregates in place of the binding, under SMSG_WOOF_ENGINE=sukunrt (nil:
 	// not; smallsgsukun_test.go). With it no binding starts, and woof and aggs stay nil.
 	sk *smallSGSukun
+	// seacast is the SEACAST row's push degrees beside the whole arm, under SMSG_SG_R (nil: not; smallsgseacast_test.go).
+	seacast *smallSGSeacast
 
 	// Each node's settings (opts), and from setup its Waggle, binding and their stops, written by its partition.
 	cfgs       []waggle.Config
@@ -503,7 +517,7 @@ func newSmallSG(t *testing.T, cfg smallConfig, w *smallWorkload, rec *smallRecor
 		return nil
 	}
 	sg := &smallSG{cp: newSeacastGoPath(t, n), w: w, rec: rec, own: own, tracers: tracers, n: n, seed: seed,
-		fanIn: cfg.sgFanIn, sendQ: cfg.sgSendQ, stripe: cfg.sgStripe, first: make([][]atomic.Int64, n),
+		fanIn: cfg.sgFanIn, sendQ: cfg.sgSendQ, stripe: cfg.sgStripe, seacast: cfg.sgSeacast, first: make([][]atomic.Int64, n),
 		chunks: make([][]seacast.Chunk, len(w.msgs)), groupOf: map[seacast.GroupID]int{},
 		cfgs: make([]waggle.Config, n), born: make([]time.Time, n), offersOnly: make([]bool, n), ws: make([]*gw.Waggle, n),
 		bindings: make([]*waggle.Binding, n), stops: make([]func(), n), parts: make([]*smallSGPart, max(parts, 1)),
@@ -710,6 +724,9 @@ func (sg *smallSG) kindsLine() string {
 	if sg.woof != nil {
 		nodes = "each node one binding without relations, the Q6 arm's node settings as WOOF sets them (the next line)"
 	}
+	if sg.seacast != nil {
+		nodes = "each node one binding without relations, the Q6 arm's node settings at the SEACAST row's push degrees (the next line)"
+	}
 	pace := "gossip unpaced, a beat a heartbeat (no SMSG_SG_GOSSIP_PACE or SEGMENT_GOSSIP_PACE)"
 	if sg.cp.pace > 0 {
 		pace = fmt.Sprintf("gossip paced at %d ticks a heartbeat (%s)", sg.cp.pace, sg.paceFrom)
@@ -783,11 +800,15 @@ func (sg *smallSG) stripeLine(uplinks []int) string {
 
 // opts keeps node i's binding settings at push degree r and uplink bps, at its router's making (perNodeOpts, in its
 // partition's bubble): the router runs no hooks, and its heartbeat's grid starts now. Under SMSG_SG_WOOF the node
-// settings are then the WOOF arm's (smallSGWoofConfig), and the writer's SendOnce is on.
+// settings are then the WOOF arm's (smallSGWoofConfig), and the writer's SendOnce is on. Under SMSG_SG_R (the SEACAST
+// row) r is the row's degree at bps in place of the arm's, and the node runs without relations.
 func (sg *smallSG) opts(i, r, bps int) {
 	sg.born[i] = time.Now()
 	if sg.sk != nil {
 		return // no binding: the node's woof settings are the engine's (smallSGSukunConfig), made at setup
+	}
+	if sg.seacast != nil {
+		r = sg.seacast.degree(bps) // the whole arm gives none
 	}
 	cfg := sg.cp.nodeConfig(i, r, bps)
 	cfg.Stripe = sg.stripes(bps)
@@ -802,6 +823,9 @@ func (sg *smallSG) opts(i, r, bps int) {
 	if sg.woof != nil {
 		smallSGWoofConfig(&nc, &wc, sg.woof.window, sg.woof.times)
 		wc.Popped = sg.woof.popHook(i, sg.messageOf, func(k int) int { return sg.w.pub[k] })
+	}
+	if sg.seacast != nil {
+		nc.Relations = false // the lone type: every link joined, a relation both ways (seacast.Config.LoneType)
 	}
 	sg.offersOnly[i] = nc.SourceOffersPublish && nc.SourceR == 0 && nc.RNode == 0 // Publish's r: SourceR, else RNode
 	if sg.colKind > 0 {
