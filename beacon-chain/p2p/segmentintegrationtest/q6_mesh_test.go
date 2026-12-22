@@ -88,11 +88,19 @@ func TestQ6RealisticMesh(t *testing.T) {
 	}
 	params.SetupTestConfigCleanup(t)
 	cell := q6CellFromEnv(t)
+	// The memory savers and the sampler (memprof_test.go) stay off unless SEGMENT_INTERN,
+	// SEGMENT_STREAMED_READ, SEGMENT_CHUNKED_WRITE, SEGMENT_INTERN_EARLY or SEGMENT_MEMPROF is set.
+	// The sampler starts outside every bubble, before the first one.
+	startMemProf(t)
+	memKnobs(t)
 
+	run := 0
 	for _, oneWay := range latencies {
 		for _, rate := range rates {
 			for _, n := range sizes {
 				for _, armName := range cell.arms {
+					run++
+					memPhase(fmt.Sprintf("run%d", run))
 					runDiffusion(t, diffusionParams{
 						n:        n,
 						rate:     rate,
@@ -100,6 +108,8 @@ func TestQ6RealisticMesh(t *testing.T) {
 						deadline: failureDeadline(t),
 						seed:     meshGraphSeed(t),
 					}, cell.variant(t, armName, rate, oneWay, n))
+					// memCheck's lines say "slot"; here each is one run of this loop, in order.
+					memCheck(t, run)
 				}
 			}
 		}

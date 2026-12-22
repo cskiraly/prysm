@@ -58,7 +58,7 @@ diff --git a/BUILD.bazel b/BUILD.bazel
          "trace.go",
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/adversaries.go fork/adversaries.go
 --- base/adversaries.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/adversaries.go	2026-11-30 04:45:57.576976800 +0100
++++ fork/adversaries.go	2026-12-01 22:13:24.855653432 +0100
 @@ -0,0 +1,434 @@
 +package pubsub
 +
@@ -496,7 +496,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/adversaries.go fork/adversa
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/chunkwrite.go fork/chunkwrite.go
 --- base/chunkwrite.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/chunkwrite.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/chunkwrite.go	2026-12-01 22:13:24.855653432 +0100
 @@ -0,0 +1,158 @@
 +package pubsub
 +
@@ -658,7 +658,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/chunkwrite.go fork/chunkwri
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/chunkwrite_test.go fork/chunkwrite_test.go
 --- base/chunkwrite_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/chunkwrite_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/chunkwrite_test.go	2026-12-01 22:13:24.855653432 +0100
 @@ -0,0 +1,227 @@
 +package pubsub
 +
@@ -888,8 +888,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/chunkwrite_test.go fork/chu
 +	})
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/comm.go fork/comm.go
---- base/comm.go	2026-11-30 04:45:57.572312744 +0100
-+++ fork/comm.go	2026-11-30 04:45:57.580803255 +0100
+--- base/comm.go	2026-12-01 22:13:24.850988793 +0100
++++ fork/comm.go	2026-12-01 22:13:24.859382416 +0100
 @@ -120,14 +120,28 @@
  		return
  	}
@@ -1019,7 +1019,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/comm.go fork/comm.go
  			p.logger.Debug("error writing message to peer", "peer", s.Conn().RemotePeer(), "err", err)
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/controlcoalesce.go fork/controlcoalesce.go
 --- base/controlcoalesce.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/controlcoalesce.go	2026-11-30 04:45:57.577382307 +0100
++++ fork/controlcoalesce.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,150 @@
 +package pubsub
 +
@@ -1173,7 +1173,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/controlcoalesce.go fork/con
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/deadline.go fork/deadline.go
 --- base/deadline.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/deadline.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/deadline.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,291 @@
 +package pubsub
 +
@@ -1468,7 +1468,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/deadline.go fork/deadline.g
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/deadline_test.go fork/deadline_test.go
 --- base/deadline_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/deadline_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/deadline_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,97 @@
 +package pubsub
 +
@@ -1569,7 +1569,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/deadline_test.go fork/deadl
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/dispatchcredits_test.go fork/dispatchcredits_test.go
 --- base/dispatchcredits_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/dispatchcredits_test.go	2026-11-30 04:45:57.577382307 +0100
++++ fork/dispatchcredits_test.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,166 @@
 +package pubsub
 +
@@ -1738,8 +1738,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/dispatchcredits_test.go for
 +	})
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/extensions.go fork/extensions.go
---- base/extensions.go	2026-11-30 04:45:57.572496297 +0100
-+++ fork/extensions.go	2026-11-30 04:45:57.577382307 +0100
+--- base/extensions.go	2026-12-01 22:13:24.851193167 +0100
++++ fork/extensions.go	2026-12-01 22:13:24.856139792 +0100
 @@ -87,13 +87,13 @@
  	peerExtensions    map[peer.ID]PeerExtensions // peer's extensions
  	sentExtensions    map[peer.ID]struct{}
@@ -1772,8 +1772,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/extensions.go fork/extensio
  			Partial: rpc,
  		},
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub.go
---- base/gossipsub.go	2026-11-30 04:45:57.572622232 +0100
-+++ fork/gossipsub.go	2026-11-30 04:45:57.580803255 +0100
+--- base/gossipsub.go	2026-12-01 22:13:24.851324898 +0100
++++ fork/gossipsub.go	2026-12-01 22:13:24.859382416 +0100
 @@ -593,44 +593,128 @@
  	peers      map[peer.ID]protocol.ID // peer protocols
  	extensions *extensionsState
@@ -2204,10 +2204,10 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
 +			*candidates = append(*candidates, mid)
  		}
 +		return
- 	}
++	}
 +	if gs.haveSeen(mid) || gs.expiredID(mid) {
 +		return // held, or of a group past its lifetime (v0.5's D′): no offer, no ask
-+	}
+ 	}
 +	// An announce names the id a HAVE bitmap cannot; learn it so the bitmap's holders count
 +	// for this message before it arrives.
 +	gs.haveLearnID(mid)
@@ -2874,7 +2874,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  	// push control messages that need to be retried
  	ctl := rpc.GetControl()
  	if ctl != nil {
-@@ -1829,21 +2448,83 @@
+@@ -1829,21 +2448,88 @@
  	}
  }
  
@@ -2898,7 +2898,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
 +	}
 +	if h := gs.p.hose; h != nil && h.cfg.FrameSlots && !urgent && len(rpc.Publish) > 1 {
 +		return gs.sendFrameByFrame(rpc, p, q)
- 	}
++	}
 +	// Sized once, here on the router goroutine, before the first queue sees it: the same RPC
 +	// goes to every peer of a publish, and the queues read the size under their own locks.
 +	if rpc.size == 0 {
@@ -2918,7 +2918,12 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
 +	}
 +	// An IWANT answer is exempt from the dispatch-time cancel and projection (havebitmap.go):
 +	// the asker proved it lacks the frame after any bitmap it sent.
-+	rpc.solicited = gs.sendingSolicited
++	// Written only when it changes: a publish RPC goes to every peer as one object, and the
++	// queues it already sits in read the flag on their writers' goroutines. It is always false
++	// there; only an answer, built for its one peer, sets it.
++	if rpc.solicited != gs.sendingSolicited {
++		rpc.solicited = gs.sendingSolicited
+ 	}
  	var err error
 -	if urgent {
 +	switch {
@@ -2963,7 +2968,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  }
  
  func (gs *GossipSubRouter) heartbeatTimer() {
-@@ -1903,6 +2584,7 @@
+@@ -1903,6 +2589,7 @@
  
  	// expire outstanding-IWANT records and announce-fed holder entries
  	gs.clearIWantAsked()
@@ -2971,7 +2976,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  	gs.resetIWantBudget()
  	gs.updateAdaptiveHedge()
  	gs.clearNqgAsked()
-@@ -2146,11 +2828,22 @@
+@@ -2146,11 +2833,22 @@
  
  	// advance the message history window
  	gs.mcache.Shift()
@@ -2994,7 +2999,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  	if len(gs.peerhave) > 0 {
  		// throw away the old map and make a new one
  		gs.peerhave = make(map[peer.ID]int)
-@@ -2180,10 +2873,12 @@
+@@ -2180,10 +2878,12 @@
  			delete(gs.unwanted, p)
  		}
  	}
@@ -3007,7 +3012,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  		gs.logger.Info("peer didn't follow up in IWANT requests; adding penalty", "peer", p, "requestCount", count)
  		gs.score.AddPenalty(p, count)
  	}
-@@ -2285,7 +2980,16 @@
+@@ -2285,7 +2985,16 @@
  		_, inExclude := exclude[p]
  		_, direct := gs.direct[p]
  
@@ -3025,7 +3030,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  			peers = append(peers, p)
  		}
  	}
-@@ -2327,6 +3031,29 @@
+@@ -2327,6 +3036,29 @@
  
  		for _, p := range peers {
  			peerMids := mids
@@ -3055,7 +3060,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  			if len(mids) > gs.params.MaxIHaveLength {
  				// we do this per peer so that we emit a different set for each peer.
  				// we have enough redundancy in the system that this will significantly increase the message
-@@ -2335,7 +3062,7 @@
+@@ -2335,7 +3067,7 @@
  				gs.shuffleStrings(mids)
  				copy(peerMids, mids)
  			}
@@ -3064,7 +3069,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  		}
  	}
  
-@@ -2362,6 +3089,9 @@
+@@ -2362,6 +3094,9 @@
  
  func (gs *GossipSubRouter) enqueueGossip(p peer.ID, ihave *pb.ControlIHave) {
  	gossip := gs.gossip[p]
@@ -3075,8 +3080,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossipsub.go fork/gossipsub
  	gs.gossip[p] = gossip
  }
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossip_tracer.go fork/gossip_tracer.go
---- base/gossip_tracer.go	2026-11-30 04:45:57.558406276 +0100
-+++ fork/gossip_tracer.go	2026-11-30 04:45:57.577382307 +0100
+--- base/gossip_tracer.go	2026-12-01 22:13:24.840366998 +0100
++++ fork/gossip_tracer.go	2026-12-01 22:13:24.856139792 +0100
 @@ -1,6 +1,7 @@
  package pubsub
  
@@ -3192,8 +3197,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossip_tracer.go fork/gossi
  	if !ok {
  		return
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossip_tracer_test.go fork/gossip_tracer_test.go
---- base/gossip_tracer_test.go	2026-11-30 04:45:57.558406276 +0100
-+++ fork/gossip_tracer_test.go	2026-11-30 04:45:57.577382307 +0100
+--- base/gossip_tracer_test.go	2026-12-01 22:13:24.840366998 +0100
++++ fork/gossip_tracer_test.go	2026-12-01 22:13:24.856139792 +0100
 @@ -1,6 +1,7 @@
  package pubsub
  
@@ -3240,7 +3245,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/gossip_tracer_test.go fork/
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/groupheader.go fork/groupheader.go
 --- base/groupheader.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/groupheader.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/groupheader.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,208 @@
 +package pubsub
 +
@@ -3452,7 +3457,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/groupheader.go fork/grouphe
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/groupheader_test.go fork/groupheader_test.go
 --- base/groupheader_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/groupheader_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/groupheader_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,140 @@
 +package pubsub
 +
@@ -3596,7 +3601,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/groupheader_test.go fork/gr
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/havebitmap.go fork/havebitmap.go
 --- base/havebitmap.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/havebitmap.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/havebitmap.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,2994 @@
 +package pubsub
 +
@@ -6594,7 +6599,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/havebitmap.go fork/havebitm
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/havebitmap_test.go fork/havebitmap_test.go
 --- base/havebitmap_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/havebitmap_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/havebitmap_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,2131 @@
 +package pubsub
 +
@@ -8729,7 +8734,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/havebitmap_test.go fork/hav
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hold.go fork/hold.go
 --- base/hold.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hold.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/hold.go	2026-12-01 22:13:24.859382416 +0100
 @@ -0,0 +1,365 @@
 +package pubsub
 +
@@ -9098,7 +9103,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hold.go fork/hold.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hold_test.go fork/hold_test.go
 --- base/hold_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hold_test.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/hold_test.go	2026-12-01 22:13:24.859382416 +0100
 @@ -0,0 +1,323 @@
 +package pubsub
 +
@@ -9425,7 +9430,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hold_test.go fork/hold_test
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseestimate.go fork/hoseestimate.go
 --- base/hoseestimate.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hoseestimate.go	2026-11-30 04:45:57.577803252 +0100
++++ fork/hoseestimate.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,342 @@
 +package pubsub
 +
@@ -9771,7 +9776,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseestimate.go fork/hosees
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseestimate_test.go fork/hoseestimate_test.go
 --- base/hoseestimate_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hoseestimate_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/hoseestimate_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,131 @@
 +package pubsub
 +
@@ -9906,7 +9911,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseestimate_test.go fork/h
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hosefwd.go fork/hosefwd.go
 --- base/hosefwd.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hosefwd.go	2026-11-30 04:45:57.577803252 +0100
++++ fork/hosefwd.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,277 @@
 +package pubsub
 +
@@ -10187,7 +10192,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hosefwd.go fork/hosefwd.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hosefwd_test.go fork/hosefwd_test.go
 --- base/hosefwd_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hosefwd_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/hosefwd_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,95 @@
 +package pubsub
 +
@@ -10286,7 +10291,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hosefwd_test.go fork/hosefw
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hose.go fork/hose.go
 --- base/hose.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hose.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/hose.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,888 @@
 +package pubsub
 +
@@ -11178,7 +11183,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hose.go fork/hose.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseoffer.go fork/hoseoffer.go
 --- base/hoseoffer.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hoseoffer.go	2026-11-30 04:45:57.577803252 +0100
++++ fork/hoseoffer.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,199 @@
 +package pubsub
 +
@@ -11381,7 +11386,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hoseoffer.go fork/hoseoffer
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hose_test.go fork/hose_test.go
 --- base/hose_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/hose_test.go	2026-11-30 04:45:57.577803252 +0100
++++ fork/hose_test.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,164 @@
 +package pubsub
 +
@@ -11549,7 +11554,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/hose_test.go fork/hose_test
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/ihaveobs.go fork/ihaveobs.go
 --- base/ihaveobs.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/ihaveobs.go	2026-11-30 04:45:57.577803252 +0100
++++ fork/ihaveobs.go	2026-12-01 22:13:24.856139792 +0100
 @@ -0,0 +1,141 @@
 +package pubsub
 +
@@ -11694,8 +11699,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/ihaveobs.go fork/ihaveobs.g
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 --- base/intern.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/intern.go	2026-11-30 04:45:57.580052858 +0100
-@@ -0,0 +1,246 @@
++++ fork/intern.go	2026-12-01 22:13:24.859050370 +0100
+@@ -0,0 +1,256 @@
 +package pubsub
 +
 +import (
@@ -11724,8 +11729,9 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +// Off by default; SetPayloadInterning turns it on for the whole process.
 +//
 +// Early interning (SetEarlyInterning, with the streamed reader, rpcread.go) also files every
-+// canonical copy by its length and its first internMin bytes, so that a payload still arriving can
-+// be compared with the copies it may equal and need no buffer of its own when it equals one.
++// canonical copy by its length and its first earlyKey bytes (all of them when it is shorter), so that
++// a payload still arriving can be compared with the copies it may equal and need no buffer of its own
++// when it equals one.
 +
 +var internOn, earlyOn atomic.Bool
 +
@@ -11786,6 +11792,15 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +// allocator packs objects under 16 B together, whose cleanups may never run (runtime.AddCleanup).
 +const internMin = 64
 +
++// earlyKey is how many first bytes of a payload early interning files and looks up its canonical
++// copies by, beside the length. SEACAST's chunk frames of one group share their header, about 83
++// bytes, and differ after it; a key of internMin bytes put every frame of a group under one key, past
++// earlyMaxCand candidates.
++const earlyKey = 256
++
++// earlyKeyLen is the length of the key of a payload of n bytes.
++func earlyKeyLen(n int) int { return min(n, earlyKey) }
++
 +// internAdopt returns the canonical copy of b's content. When there is none, b becomes it: b must
 +// be the caller's own fresh allocation, which nobody else references or writes.
 +func internAdopt(b []byte) []byte {
@@ -11822,7 +11837,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +	sh.mu.Unlock()
 +	k := internKey{h: h, p: wp, n: len(c)}
 +	if earlyOn.Load() {
-+		k.ph, k.pre = internPrefixHash(c[:internMin], len(c)), true
++		k.ph, k.pre = internPrefixHash(c[:earlyKeyLen(len(c))], len(c)), true
 +		internFile(&internPre[k.ph%internShards], k.ph, internEntry{p: wp, n: len(c)})
 +	}
 +	runtime.AddCleanup(&c[0], internForget, k)
@@ -11842,7 +11857,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +	sh.mu.Unlock()
 +}
 +
-+// internPrefixHash is the key a canonical copy of n bytes whose first internMin bytes are pre is
++// internPrefixHash is the key a canonical copy of n bytes whose first earlyKeyLen(n) bytes are pre is
 +// filed under for early interning.
 +func internPrefixHash(pre []byte, n int) uint64 {
 +	var h maphash.Hash
@@ -11855,7 +11870,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +}
 +
 +// internCandidates appends to out, up to its capacity, the live canonical copies of n bytes whose
-+// first internMin bytes are pre, and reports whether it left any out for want of room. Each copy it
++// first earlyKeyLen(n) bytes are pre, and reports whether it left any out for want of room. Each copy it
 +// returns stays alive while the caller holds it.
 +func internCandidates(pre []byte, n int, out [][]byte) ([][]byte, bool) {
 +	h := internPrefixHash(pre, n)
@@ -11944,7 +11959,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/intern.go fork/intern.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/linkdisclose.go fork/linkdisclose.go
 --- base/linkdisclose.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/linkdisclose.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/linkdisclose.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,639 @@
 +package pubsub
 +
@@ -12587,7 +12602,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/linkdisclose.go fork/linkdi
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/linkdisclose_test.go fork/linkdisclose_test.go
 --- base/linkdisclose_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/linkdisclose_test.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/linkdisclose_test.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,450 @@
 +package pubsub
 +
@@ -13040,8 +13055,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/linkdisclose_test.go fork/l
 +	})
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/mcache.go fork/mcache.go
---- base/mcache.go	2026-11-30 04:45:57.559228752 +0100
-+++ fork/mcache.go	2026-11-30 04:45:57.578322114 +0100
+--- base/mcache.go	2026-12-01 22:13:24.841091464 +0100
++++ fork/mcache.go	2026-12-01 22:13:24.857083350 +0100
 @@ -58,6 +58,14 @@
  	mc.history[0] = append(mc.history[0], CacheEntry{mid: mid, topic: msg.GetTopic()})
  }
@@ -13058,8 +13073,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/mcache.go fork/mcache.go
  	m, ok := mc.msgs[mid]
  	return m, ok
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/messagebatch.go fork/messagebatch.go
---- base/messagebatch.go	2026-11-30 04:45:57.559228752 +0100
-+++ fork/messagebatch.go	2026-11-30 04:45:57.578322114 +0100
+--- base/messagebatch.go	2026-12-01 22:13:24.841091464 +0100
++++ fork/messagebatch.go	2026-12-01 22:13:24.857083350 +0100
 @@ -47,22 +47,35 @@
  	rpc  *RPC
  }
@@ -13101,7 +13116,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/messagebatch.go fork/messag
  					continue
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pacedgossip.go fork/pacedgossip.go
 --- base/pacedgossip.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/pacedgossip.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/pacedgossip.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,257 @@
 +package pubsub
 +
@@ -13362,7 +13377,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pacedgossip.go fork/pacedgo
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pacedgossip_test.go fork/pacedgossip_test.go
 --- base/pacedgossip_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/pacedgossip_test.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/pacedgossip_test.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,97 @@
 +package pubsub
 +
@@ -13463,7 +13478,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pacedgossip_test.go fork/pa
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/parkscope.go fork/parkscope.go
 --- base/parkscope.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/parkscope.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/parkscope.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,179 @@
 +package pubsub
 +
@@ -13646,7 +13661,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/parkscope.go fork/parkscope
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/parkscope_test.go fork/parkscope_test.go
 --- base/parkscope_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/parkscope_test.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/parkscope_test.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,140 @@
 +package pubsub
 +
@@ -13790,7 +13805,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/parkscope_test.go fork/park
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialinterest_test.go fork/partialinterest_test.go
 --- base/partialinterest_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/partialinterest_test.go	2026-11-30 04:45:57.578322114 +0100
++++ fork/partialinterest_test.go	2026-12-01 22:13:24.857083350 +0100
 @@ -0,0 +1,354 @@
 +package pubsub
 +
@@ -14147,8 +14162,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialinterest_test.go for
 +	})
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialmessages/partialmsgs.go fork/partialmessages/partialmsgs.go
---- base/partialmessages/partialmsgs.go	2026-11-30 04:45:57.559571653 +0100
-+++ fork/partialmessages/partialmsgs.go	2026-11-30 04:45:57.578763248 +0100
+--- base/partialmessages/partialmsgs.go	2026-12-01 22:13:24.841359445 +0100
++++ fork/partialmessages/partialmsgs.go	2026-12-01 22:13:24.857538132 +0100
 @@ -41,6 +41,24 @@
  	// PublishPartial. Returning an error does not prevent other PublishActions
  	// from executing or affect the PeerState map.
@@ -14248,8 +14263,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialmessages/partialmsgs
  
  func (e *PartialMessagesExtension[PeerState]) HandleRPC(from peer.ID, rpc *pb.PartialMessagesExtension) error {
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialmessages/partialmsgs_test.go fork/partialmessages/partialmsgs_test.go
---- base/partialmessages/partialmsgs_test.go	2026-11-30 04:45:57.559571653 +0100
-+++ fork/partialmessages/partialmsgs_test.go	2026-11-30 04:45:57.578763248 +0100
+--- base/partialmessages/partialmsgs_test.go	2026-12-01 22:13:24.841359445 +0100
++++ fork/partialmessages/partialmsgs_test.go	2026-12-01 22:13:24.857538132 +0100
 @@ -26,6 +26,9 @@
  type testRouter struct {
  	sendRPC   func(p peer.ID, r *pubsub_pb.PartialMessagesExtension, urgent bool)
@@ -14401,8 +14416,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/partialmessages/partialmsgs
 +	}
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward.go fork/phaseforward.go
---- base/phaseforward.go	2026-11-30 04:45:57.568407746 +0100
-+++ fork/phaseforward.go	2026-11-30 04:45:57.580803255 +0100
+--- base/phaseforward.go	2026-12-01 22:13:24.848051325 +0100
++++ fork/phaseforward.go	2026-12-01 22:13:24.860382379 +0100
 @@ -32,6 +32,9 @@
  type phaseForwarding struct {
  	match  func(topic string) bool
@@ -16899,7 +16914,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward.go fork/phasef
  		for _, mid := range lst {
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward_iwant_alloc_test.go fork/phaseforward_iwant_alloc_test.go
 --- base/phaseforward_iwant_alloc_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/phaseforward_iwant_alloc_test.go	2026-11-30 04:45:57.579082254 +0100
++++ fork/phaseforward_iwant_alloc_test.go	2026-12-01 22:13:24.857844503 +0100
 @@ -0,0 +1,349 @@
 +package pubsub
 +
@@ -17252,7 +17267,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward_iwant_alloc_te
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward_srcconns_test.go fork/phaseforward_srcconns_test.go
 --- base/phaseforward_srcconns_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/phaseforward_srcconns_test.go	2026-11-30 04:45:57.579082254 +0100
++++ fork/phaseforward_srcconns_test.go	2026-12-01 22:13:24.857844503 +0100
 @@ -0,0 +1,346 @@
 +package pubsub
 +
@@ -17601,8 +17616,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/phaseforward_srcconns_test.
 +	})
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pubsub.go fork/pubsub.go
---- base/pubsub.go	2026-11-30 04:45:57.572801176 +0100
-+++ fork/pubsub.go	2026-11-30 04:45:57.580052858 +0100
+--- base/pubsub.go	2026-12-01 22:13:24.851505228 +0100
++++ fork/pubsub.go	2026-12-01 22:13:24.859050370 +0100
 @@ -94,6 +94,27 @@
  
  	// size of the outbound message channel that we maintain for each peer
@@ -17733,7 +17748,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/pubsub.go fork/pubsub.go
  	}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/readcount.go fork/readcount.go
 --- base/readcount.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/readcount.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/readcount.go	2026-12-01 22:13:24.857844503 +0100
 @@ -0,0 +1,57 @@
 +package pubsub
 +
@@ -17794,7 +17809,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/readcount.go fork/readcount
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/readcount_test.go fork/readcount_test.go
 --- base/readcount_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/readcount_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/readcount_test.go	2026-12-01 22:13:24.857844503 +0100
 @@ -0,0 +1,66 @@
 +package pubsub
 +
@@ -17864,7 +17879,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/readcount_test.go fork/read
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/requestobs.go fork/requestobs.go
 --- base/requestobs.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/requestobs.go	2026-11-30 04:45:57.579082254 +0100
++++ fork/requestobs.go	2026-12-01 22:13:24.857844503 +0100
 @@ -0,0 +1,225 @@
 +package pubsub
 +
@@ -18092,8 +18107,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/requestobs.go fork/requesto
 +	}
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpc_queue.go fork/rpc_queue.go
---- base/rpc_queue.go	2026-11-30 04:45:57.569071767 +0100
-+++ fork/rpc_queue.go	2026-11-30 04:45:57.580052858 +0100
+--- base/rpc_queue.go	2026-12-01 22:13:24.848632900 +0100
++++ fork/rpc_queue.go	2026-12-01 22:13:24.859382416 +0100
 @@ -3,7 +3,15 @@
  import (
  	"context"
@@ -19062,8 +19077,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpc_queue.go fork/rpc_queue
  func (q *rpcQueue) Occupancy() (length, capacity int) {
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 --- base/rpcread.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/rpcread.go	2026-11-30 04:45:57.580052858 +0100
-@@ -0,0 +1,548 @@
++++ fork/rpcread.go	2026-12-01 22:13:24.859050370 +0100
+@@ -0,0 +1,549 @@
 +package pubsub
 +
 +import (
@@ -19378,7 +19393,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 +//
 +// Without early interning, or for a payload under internMin bytes, it reads the payload into its own
 +// buffer, which the message's end interns. With early interning, it reads the payload's first
-+// internMin bytes and looks up the canonical copies of its length that begin with them. With none, it
++// earlyKeyLen(l) bytes and looks up the canonical copies of its length that begin with them. With none, it
 +// reads the payload into its own buffer as before. Otherwise it reads the rest earlyPiece bytes at a
 +// time into a pooled scratch buffer and keeps the candidates that equal each piece. A candidate left
 +// at the payload's end equals it, and is returned: no buffer of the payload's size was allocated. When
@@ -19392,12 +19407,13 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 +		}
 +		return d, false, nil
 +	}
-+	var pre [internMin]byte
-+	if _, err := io.ReadFull(p.br, pre[:]); err != nil {
++	var pre [earlyKey]byte
++	kl := earlyKeyLen(l)
++	if _, err := io.ReadFull(p.br, pre[:kl]); err != nil {
 +		return nil, false, errRPCMalformed
 +	}
 +	var arr [earlyMaxCand][]byte
-+	cands, capped := internCandidates(pre[:], l, arr[:0])
++	cands, capped := internCandidates(pre[:kl], l, arr[:0])
 +	earlyCnt.payloads.Add(1)
 +	if capped {
 +		earlyCnt.capped.Add(1)
@@ -19408,8 +19424,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 +	if len(cands) == 0 {
 +		earlyCnt.noCopy.Add(1)
 +		d := make([]byte, l)
-+		copy(d, pre[:])
-+		if _, err := io.ReadFull(p.br, d[internMin:]); err != nil {
++		copy(d, pre[:kl])
++		if _, err := io.ReadFull(p.br, d[kl:]); err != nil {
 +			return nil, false, errRPCMalformed
 +		}
 +		return d, false, nil
@@ -19422,7 +19438,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 +	}()
 +	scratch := pool.Get(earlyPiece)
 +	defer pool.Put(scratch)
-+	for off := internMin; off < l; {
++	for off := kl; off < l; {
 +		piece := scratch[:min(earlyPiece, l-off)]
 +		if _, err := io.ReadFull(p.br, piece); err != nil {
 +			return nil, false, errRPCMalformed
@@ -19614,8 +19630,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread.go fork/rpcread.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread_test.go fork/rpcread_test.go
 --- base/rpcread_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/rpcread_test.go	2026-11-30 04:45:57.580052858 +0100
-@@ -0,0 +1,337 @@
++++ fork/rpcread_test.go	2026-12-01 22:13:24.859050370 +0100
+@@ -0,0 +1,400 @@
 +package pubsub
 +
 +import (
@@ -19817,8 +19833,25 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread_test.go fork/rpcrea
 +		}
 +	}
 +
-+	// A payload that differs from the only candidate at off: its own bytes, counted at off.
-+	for _, off := range []int{internMin, internMin + 1, internMin + earlyPiece - 1, internMin + earlyPiece, n - 1} {
++	// A payload that differs from a canonical copy within the key (its first earlyKey bytes) has a key of
++	// its own: no copy, nothing diverged.
++	for _, off := range []int{internMin, 83, earlyKey - 1} {
++		base := fresh(n)
++		canon := read(bytes.Clone(base))
++		d := bytes.Clone(base)
++		d[off] ^= 0xFF
++		st := EarlyStats()
++		if got := read(d); same(got, canon) {
++			t.Fatalf("offset %d: a different payload got the canonical copy", off)
++		}
++		if st2 := EarlyStats(); st2.NoCopy-st.NoCopy != 1 || st2.Diverged != st.Diverged || st2.Multi != st.Multi {
++			t.Fatalf("offset %d: stats before %+v, after %+v", off, st, st2)
++		}
++		runtime.KeepAlive(canon)
++	}
++
++	// A payload that differs from the only candidate at off, past the key: its own bytes, counted at off.
++	for _, off := range []int{earlyKey, earlyKey + 1, earlyKey + earlyPiece - 1, earlyKey + earlyPiece, n - 1} {
 +		base := fresh(n)
 +		canon := read(bytes.Clone(base))
 +		d := bytes.Clone(base)
@@ -19832,7 +19865,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread_test.go fork/rpcrea
 +		if st2.Diverged-st.Diverged != 1 || st2.DivergedAt[k]-st.DivergedAt[k] != 1 || st2.NoCopy != st.NoCopy {
 +			t.Fatalf("offset %d: stats before %+v, after %+v", off, st, st2)
 +		}
-+		if off == internMin && st2.DivergedFirst != internMin {
++		if off == earlyKey && st2.DivergedFirst != earlyKey {
 +			t.Fatalf("offset %d: first differing byte %d", off, st2.DivergedFirst)
 +		}
 +		runtime.KeepAlive(canon)
@@ -19953,9 +19986,55 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/rpcread_test.go fork/rpcrea
 +		t.Fatalf("checked %d, differ %d", c1-c0, d1-d0)
 +	}
 +}
++
++// TestEarlyInternFrames: canonical copies of one length that differ only at byte 83, as SEACAST's chunk
++// frames of one group do (their header runs past internMin), are each found by a payload equal to it:
++// no lookup is cut and none diverges (known answer C1).
++func TestEarlyInternFrames(t *testing.T) {
++	SetPayloadInterning(true)
++	SetEarlyInterning(true)
++	defer SetPayloadInterning(false)
++	defer SetEarlyInterning(false)
++	r := rand.New(rand.NewSource(5))
++	base := make([]byte, 2*earlyPiece+300)
++	r.Read(base)
++	read := func(d []byte) []byte {
++		t.Helper()
++		b, err := proto.Marshal(&pb.RPC{Publish: []*pb.Message{{Topic: proto.String("t"), Data: d}}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		got, se, err := readRPCBody(&chunkReader{b: b, r: r}, len(b), 1<<20)
++		if se != nil || err != nil {
++			t.Fatal(se, err)
++		}
++		if !bytes.Equal(got.Publish[0].Data, d) {
++			t.Fatal("data differs from the payload sent")
++		}
++		return got.Publish[0].Data
++	}
++	var canon [][]byte
++	for i := range earlyMaxCand + 4 {
++		f := bytes.Clone(base)
++		f[83] = byte(i)
++		canon = append(canon, read(f))
++	}
++	st := EarlyStats()
++	for i, c := range canon {
++		if got := read(bytes.Clone(c)); unsafe.SliceData(got) != unsafe.SliceData(c) {
++			t.Fatalf("frame %d: not its canonical copy", i)
++		}
++	}
++	st2 := EarlyStats()
++	if st2.Capped != st.Capped || st2.Diverged != st.Diverged || st2.Multi != st.Multi ||
++		st2.Matched-st.Matched != int64(len(canon)) {
++		t.Fatalf("stats before %+v, after %+v", st, st2)
++	}
++	runtime.KeepAlive(canon)
++}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/scopedpull.go fork/scopedpull.go
 --- base/scopedpull.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/scopedpull.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/scopedpull.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,78 @@
 +package pubsub
 +
@@ -20037,7 +20116,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/scopedpull.go fork/scopedpu
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/scopedpull_test.go fork/scopedpull_test.go
 --- base/scopedpull_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/scopedpull_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/scopedpull_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,141 @@
 +package pubsub
 +
@@ -20182,7 +20261,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/scopedpull_test.go fork/sco
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/share.go fork/share.go
 --- base/share.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/share.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/share.go	2026-12-01 22:13:24.859382416 +0100
 @@ -0,0 +1,606 @@
 +package pubsub
 +
@@ -20792,7 +20871,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/share.go fork/share.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/share_test.go fork/share_test.go
 --- base/share_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/share_test.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/share_test.go	2026-12-01 22:13:24.859382416 +0100
 @@ -0,0 +1,799 @@
 +package pubsub
 +
@@ -21595,7 +21674,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/share_test.go fork/share_te
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/specv05.go fork/specv05.go
 --- base/specv05.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/specv05.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/specv05.go	2026-12-01 22:13:24.860382379 +0100
 @@ -0,0 +1,859 @@
 +package pubsub
 +
@@ -22458,7 +22537,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/specv05.go fork/specv05.go
 +func errIsQueueFull(err error) bool { return errors.Is(err, ErrQueueFull) }
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/specv05_test.go fork/specv05_test.go
 --- base/specv05_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/specv05_test.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/specv05_test.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,1297 @@
 +package pubsub
 +
@@ -23759,7 +23838,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/specv05_test.go fork/specv0
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/tailbounds.go fork/tailbounds.go
 --- base/tailbounds.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/tailbounds.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/tailbounds.go	2026-12-01 22:13:24.860382379 +0100
 @@ -0,0 +1,176 @@
 +package pubsub
 +
@@ -23938,8 +24017,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/tailbounds.go fork/tailboun
 +	}
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/testextension.go fork/testextension.go
---- base/testextension.go	2026-11-30 04:45:57.559803238 +0100
-+++ fork/testextension.go	2026-11-30 04:45:57.579082254 +0100
+--- base/testextension.go	2026-12-01 22:13:24.841460830 +0100
++++ fork/testextension.go	2026-12-01 22:13:24.857844503 +0100
 @@ -6,7 +6,7 @@
  )
  
@@ -23951,7 +24030,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/testextension.go fork/teste
  
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/topicvalues_test.go fork/topicvalues_test.go
 --- base/topicvalues_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/topicvalues_test.go	2026-11-30 04:45:57.580803255 +0100
++++ fork/topicvalues_test.go	2026-12-01 22:13:24.861382341 +0100
 @@ -0,0 +1,185 @@
 +package pubsub
 +
@@ -24140,7 +24219,7 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/topicvalues_test.go fork/to
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/upload.go fork/upload.go
 --- base/upload.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/upload.go	2026-11-30 04:45:57.580052858 +0100
++++ fork/upload.go	2026-12-01 22:13:24.859050370 +0100
 @@ -0,0 +1,230 @@
 +package pubsub
 +
@@ -24374,8 +24453,8 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/upload.go fork/upload.go
 +}
 diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/upload_test.go fork/upload_test.go
 --- base/upload_test.go	1970-01-01 01:00:00.000000000 +0100
-+++ fork/upload_test.go	2026-11-30 04:45:57.580052858 +0100
-@@ -0,0 +1,101 @@
++++ fork/upload_test.go	2026-12-01 22:13:24.859050370 +0100
+@@ -0,0 +1,136 @@
 +package pubsub
 +
 +import (
@@ -24476,4 +24555,39 @@ diff -ruN -x BUILD.bazel -x sign.go -x '*.orig' base/upload_test.go fork/upload_
 +			}
 +		}
 +	})
++}
++
++// TestSendLeavesSharedRPCUnwritten: a publish goes to every peer as one RPC, and the first peer's
++// writer reads its solicited flag while the router queues it for the next peer. Queuing it again
++// must not write the flag; the old unconditional write was a data race, which this test shows
++// only under -race. An answer, and a send that changes the flag, still set it.
++func TestSendLeavesSharedRPCUnwritten(t *testing.T) {
++	root := strings.Repeat("g", 32)
++	gs := &GossipSubRouter{p: &PubSub{}}
++	shared := testDataRPC(root, 0)
++	q1, q2 := newRpcQueue(4), newRpcQueue(4)
++	if !gs.doSendRPC(shared, "p1", q1, false) {
++		t.Fatal("send to p1 failed")
++	}
++	read := make(chan bool)
++	go func() {
++		r, err := q1.Pop(t.Context())
++		read <- err == nil && r.solicited // the writer's read
++	}()
++	if !gs.doSendRPC(shared, "p2", q2, false) {
++		t.Fatal("send to p2 failed")
++	}
++	if <-read {
++		t.Fatal("p1's writer read a publish as an answer")
++	}
++
++	ans := testDataRPC(root, 1)
++	gs.sendingSolicited = true
++	if !gs.doSendRPC(ans, "p1", q1, false) || !ans.solicited {
++		t.Fatalf("answer solicited %v, want true", ans.solicited)
++	}
++	gs.sendingSolicited = false
++	if !gs.doSendRPC(ans, "p2", q2, false) || ans.solicited {
++		t.Fatalf("resent as a push, solicited %v, want false", ans.solicited)
++	}
 +}

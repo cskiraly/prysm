@@ -2059,6 +2059,8 @@ type smallTracer struct {
 	// drop is SMSG_SEG_IGNORE=decode's action at this node: an aggregate its subset rule ignored at
 	// its decode has its group dropped here (set in the node's bubble; nil without the rule).
 	drop atomic.Pointer[func(k int32)]
+	// tl is SMSG_TIMELINE_MS's counters (smalltimeline_test.go), shared by every node; nil without it.
+	tl *smallTimeline
 }
 
 // judgeAtDecode is SMSG_SEG_IGNORE=decode at this node's decode of message k: an aggregate of a kind
@@ -2113,6 +2115,9 @@ func (r *smallTracer) countKind(rpc *pubsub.RPC, to []atomic.Int64) {
 func (r *smallTracer) RecvRPC(rpc *pubsub.RPC) {
 	if rpc != nil {
 		r.countKind(rpc, r.rxKind)
+		if r.tl != nil {
+			r.tl.count(r.self, r.w.topicKind, rpc, false)
+		}
 	}
 }
 
@@ -2177,6 +2182,9 @@ func (r *smallTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 		return
 	}
 	r.countKind(rpc, r.txKind)
+	if r.tl != nil {
+		r.tl.count(r.self, r.w.topicKind, rpc, true)
+	}
 	if r.rec == nil {
 		return
 	}
@@ -2625,6 +2633,12 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	}
 	// Shared by every partition: each node's CPU (made in its own bubble), each node's view of its
 	// subscriptions, and the counts over every partition's goroutines.
+	// SMSG_TIMELINE_MS (smalltimeline_test.go): the slots' traffic and arrivals over time, counted by each node's
+	// tracer; set before any bubble runs.
+	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts)
+	for i := range own {
+		own[i].tl = tl
+	}
 	cpus := make([]*smallCPU, n)
 	views := make([]smallNodeView, n)
 	var foreign atomic.Int64
@@ -2881,6 +2895,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		}
 
 		t0 := time.Now()
+		tl.startOf(part, t0)
 		// The sharing rule's deadlines (SEGMENT_HOSE_SHARE) count from here, in this bubble, for
 		// the nodes this partition runs.
 		for i := range cfg.slotBase {
@@ -2905,6 +2920,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 					r.take()
 					r.resetKinds()
 				}
+				tl.startSlot(s, slotStart) // where the bytes by kind start over
 				for _, c := range cpus {
 					c.reset()
 				}
@@ -3065,6 +3081,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 			t.Errorf("partitions: %d packets between partitions due within a window, %d delivered late (want 0 and 0)", st.Early, st.Late)
 		}
 	}
+	tl.write(t, &w, &rec, n) // after every bubble has ended
 	t.Logf("small messages: wall %v", time.Since(wall).Round(time.Millisecond))
 }
 
