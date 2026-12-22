@@ -39,7 +39,7 @@ func TestGroupShapePerKind(t *testing.T) {
 		wp := snappy.Encode(nil, gossipsim.HighEntropyPayload(c.bytes, 7))
 		require.Equal(t, true, len(wp) > c.bytes, c.name+": compression grows high-entropy bytes")
 		require.Equal(t, c.fixedK, (len(wp)+unit-1)/unit, c.name+": a fixed unit's count")
-		arm := shapedArm(t, wp, primitives.Slot(10000), groupShape{k: k, parity: k}, sk)
+		arm := shapedArm(t, wp, primitives.Slot(10000), groupShape{k: k, parity: k}, sk, structuredIDsEnabled())
 		require.Equal(t, c.nN, len(arm.msgs), c.name)
 		require.Equal(t, c.k, arm.completeAt(), c.name)
 		require.Equal(t, c.nN, len(arm.known), c.name+": every frame its own digest")

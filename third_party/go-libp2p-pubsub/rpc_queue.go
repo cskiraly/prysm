@@ -27,6 +27,9 @@ type rankedRPC struct {
 	rpc  *RPC
 	rank int
 	key  shareKey // what a sharing rule and a byte window read of it (share.go); kind -1 when unread
+	// ids is the checksums of rpc's messages, computed at the first IDONTWANT prune that scans the
+	// entry (WithIDontWantPrunesQueue) and kept with it; nil until then.
+	ids []checksum
 }
 
 type priorityQueue struct {
@@ -86,6 +89,14 @@ func (q *priorityQueue) Pop() *RPC {
 }
 
 type rpcQueue struct {
+	// onHoseExpire, when set, hears a frame's first window timeout (hoseExpire): v0.9's source takes it as
+	// the chunk's acknowledgement when no HAVE came first (seacast_origin.go). Called under queueMu.
+	onHoseExpire func(root string, idx uint32)
+	// onProbeWritten, when set, hears our waiting probes of the peer as they are written (probe_sent,
+	// seacast_probe.go). Called from the writer, off queueMu.
+	onProbeWritten func(mids []string)
+	// repairPopped, when set, hears each pop of a repair RPC (WithRepairPopped). Under queueMu.
+	repairPopped   func(to peer.ID, fate RepairFate, n int, waited time.Duration)
 	dataAvailable  sync.Cond
 	spaceAvailable sync.Cond
 	// Mutex used to access queue
@@ -103,6 +114,14 @@ type rpcQueue struct {
 	writeBlocked atomic.Int64 // nanoseconds
 	writes       atomic.Int64
 	maxWrite     atomic.Int64 // nanoseconds
+	// repairFrames and repairBytes count the rebuilt chunks written (RPC.repair) and their data bytes.
+	repairFrames atomic.Int64
+	repairBytes  atomic.Int64
+	// The RPCs queued with a receipt (HookHandle.Send's done): hookTaken those the queue took,
+	// hookPopped those it handed the writer, and hookClosed those whose receipt it fired as it
+	// closed, each under queueMu; hookWritten the receipts the writer fired at the write.
+	hookTaken, hookPopped, hookClosed int64
+	hookWritten                       atomic.Int64
 
 	// have, when set, is the HAVE state the writer reads at dispatch (havebitmap.go); cancelled
 	// counts messages dropped there, attached the RPCs that carried a pending HAVE.
@@ -138,6 +157,10 @@ type rpcQueue struct {
 	// HoseConfig.PeerCap when one of them is acknowledged or expires.
 	hoseToPeer int
 	peerFree   chan struct{}
+	// hoseLine is this writer's place in the byte mode's line (hosebytes.go), made at its first wait.
+	hoseLine *hoseLineWaiter
+	// ownPicks and answerPicks count the own and answer choices that went ahead of the head (choose.go).
+	ownPicks, answerPicks atomic.Int64
 
 	// The writer's side of the v0.5 rules (specv05.go), installed as the queue is made. onAsks
 	// hears the ask ids of each RPC the writer pops, and when (E: the promise starts at the write);
@@ -279,9 +302,11 @@ func (q *rpcQueue) afterWrite() {
 // announced, attach what it has not been told, record the pop. nil when nothing is left to send.
 func (q *rpcQueue) dispatch(rpc *RPC) *RPC {
 	if q.have == nil {
+		q.noteRepairPopped(rpc, rpc, 0, 0)
 		return rpc
 	}
 	kept, cancelled, projected := q.have.filter(rpc)
+	q.noteRepairPopped(rpc, kept, cancelled, projected)
 	if cancelled > 0 {
 		q.cancelled.Add(int64(cancelled))
 	}
@@ -304,7 +329,17 @@ func (q *rpcQueue) dispatch(rpc *RPC) *RPC {
 	}
 	if q.have.ownHeld != nil && kept.Control != nil && len(kept.Control.Iwant) > 0 {
 		// Asks for frames we hold by now leave no more (the spec's §7.2).
-		out, dropped := dropHeldAsks(kept, q.have.ownHeld)
+		held := q.have.ownHeld
+		if len(q.have.probeWaits) > 0 {
+			waits := q.have.probeWaits
+			held = func(mid string) bool {
+				if _, wait := waits[mid]; wait {
+					return false // (R5) our waiting probe of the peer is written though we hold the cell
+				}
+				return q.have.ownHeld(mid)
+			}
+		}
+		out, dropped := dropHeldAsks(kept, held)
 		if dropped > 0 {
 			StaleAsksDropped.Add(int64(dropped))
 			if out == nil {
@@ -387,6 +422,12 @@ func (q *rpcQueue) push(rpc *RPC, urgent bool, block bool, rank int) error {
 	if q.queuedBytes > q.peakQueued {
 		q.peakQueued = q.queuedBytes
 	}
+	if rpc.done != nil {
+		q.hookTaken++
+	}
+	if rpc.repair && q.repairPopped != nil {
+		rpc.queuedAt = time.Now() // a repair RPC is the router's own copy for this queue (repairRPC)
+	}
 
 	q.dataAvailable.Signal()
 	return nil
@@ -413,9 +454,11 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 	for {
 		q.requeueOwedAnswersLocked()
 		for q.queue.Len() == 0 && len(q.owed) == 0 {
-			// Nothing to send: a held slot goes back so another peer's writer can use it.
+			// Nothing to send: a held slot goes back so another peer's writer can use it, and a
+			// writer waiting for a byte window's room leaves the line (leave_line).
 			q.releaseCreditLocked()
 			q.releaseHoseGrantLocked()
+			q.hoseLeaveLineLocked()
 			select {
 			case <-ctx.Done():
 				return nil, ErrQueueCancelled
@@ -430,6 +473,7 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 		if q.queue.Len() == 0 {
 			// Only owed offers wait: they leave alone (A′), and take no window slot.
 			q.releaseHoseGrantLocked()
+			q.hoseLeaveLineLocked()
 			if out := q.withOwedLocked(nil); out != nil {
 				return out, nil
 			}
@@ -497,6 +541,58 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 			}
 			continue
 		}
+		if q.hose != nil && q.have != nil && q.hose.byteMode() {
+			// The byte mode (hosebytes.go, §4.11's next_to_send): the entry is chosen first, since
+			// its size is what the window counts; control takes no room; a writer that must wait
+			// keeps its place in the line and chooses again when it wakes.
+			k := q.chooseLocked()
+			need := q.roomOfLocked(q.queue.normal[k].rpc)
+			if need > 0 {
+				if q.hoseLine == nil {
+					q.hoseLine = newHoseLineWaiter()
+				}
+				if !q.hose.tryRoom(q.hoseLine, need) {
+					select {
+					case <-q.urgentCh: // a stale wake from an urgent RPC already popped
+					default:
+					}
+					q.queueMu.Unlock()
+					var err error
+					select {
+					case <-q.hoseLine.wake:
+					case <-q.urgentCh:
+					case <-ctx.Done():
+						err = ctx.Err()
+					}
+					q.queueMu.Lock()
+					if err != nil {
+						q.hoseLeaveLineLocked()
+						return nil, ErrQueueCancelled
+					}
+					if q.closed {
+						q.hoseLeaveLineLocked()
+						return nil, ErrQueueClosed
+					}
+					continue
+				}
+			} else {
+				q.hose.noteControl()
+			}
+			if k > 0 {
+				q.reordered.Add(1)
+			}
+			rpc := q.queue.PopAt(k)
+			q.queuedBytes -= int64(rpc.size)
+			q.spaceAvailable.Signal()
+			out := q.dispatch(rpc)
+			q.hoseAfterPopLineLocked(out, need)
+			if out != nil {
+				if out = q.finishPopLocked(out); out != nil {
+					return out, nil
+				}
+			}
+			continue
+		}
 		if q.hose != nil && q.hoseGates() && !q.hoseHolding && q.hasDataLocked() {
 			// A data pop needs a slot in the node's hose window; same wait as for a credit. The
 			// waiter's class and key are read here, under the queue's lock.
@@ -537,10 +633,13 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 				haveShare = &shareHavePop{key: key, idx: idx, base: base, contested: contested}
 			}
 		} else if q.have != nil {
-			// Dispatch-time selection: the rarest queued frame ahead of the next control RPC.
-			if i := q.have.rarestIndex(q.queue.normal); i > 0 {
+			// Dispatch-time selection (choose.go): a source's own chunks and answers first when
+			// those options are on, else the rarest queued frame ahead of the next control RPC.
+			if i := q.have.chooseIndex(q.queue.normal, &q.ownPicks, &q.answerPicks); i > 0 {
 				rpc = q.queue.PopAt(i)
 				q.reordered.Add(1)
+			} else if i == 0 {
+				rpc = q.queue.PopAt(0)
 			}
 		}
 		if rpc == nil && q.hose != nil && q.hose.cfg.Share != nil && q.have == nil {
@@ -626,7 +725,12 @@ func (q *rpcQueue) shareKeyLocked(rpc *RPC) (shareKey, bool) {
 // and its asks are marked to be reported at the write (E, noteAsksWritten), the ones an IWANT class
 // loss takes included, since that loss stands for the wire; when the loss took all it carried, a
 // lostOnly marker carries its asks to the write, and nothing is written. Under queueMu.
-func (q *rpcQueue) finishPopLocked(out *RPC) *RPC {
+func (q *rpcQueue) finishPopLocked(out *RPC) (popped *RPC) {
+	defer func() {
+		if popped != nil && popped.done != nil {
+			q.hookPopped++
+		}
+	}()
 	if len(q.owed) > 0 {
 		if with := q.withOwedLocked(out); with != nil {
 			out = with
@@ -640,10 +744,11 @@ func (q *rpcQueue) finishPopLocked(out *RPC) *RPC {
 		if len(mids) > 0 {
 			if q.askLoss != nil {
 				if kept, lost := q.askLoss(mids); len(lost) > 0 {
+					done := out.done
 					if out = withAsks(out, kept); out == nil {
 						// All lost on the wire: written all the same, at the write (after any send
-						// delay), and then nothing goes out.
-						return &RPC{asks: mids, lostOnly: true}
+						// delay), and then nothing goes out. The receipt is told so there.
+						return &RPC{asks: mids, lostOnly: true, done: done}
 					}
 				}
 			}
@@ -661,6 +766,47 @@ func (q *rpcQueue) noteAsksWritten(rpc *RPC) {
 	if q.onAsks != nil && len(rpc.asks) > 0 {
 		q.onAsks(rpc.asks, time.Now())
 	}
+	if q.onProbeWritten != nil && q.have != nil && rpc.Control != nil && len(rpc.Control.Iwant) > 0 {
+		var hit []string
+		q.queueMu.Lock()
+		for _, w := range rpc.Control.Iwant {
+			for _, id := range w.MessageIDs {
+				if _, waits := q.have.probeWaits[id]; waits {
+					hit = append(hit, id)
+				}
+			}
+		}
+		q.queueMu.Unlock()
+		if len(hit) > 0 {
+			q.onProbeWritten(hit) // (R5) our probe, written now: its promise starts (seacastProbeWritten)
+		}
+	}
+}
+
+// dropSettledProbes takes our settled probes out of rpc's asks at the write (probe_settled): judged or given
+// no verdict while queued, a probe is not written later. nil when nothing else is left to write.
+func (q *rpcQueue) dropSettledProbes(rpc *RPC) *RPC {
+	if q.have == nil || rpc.Control == nil || len(rpc.Control.Iwant) == 0 {
+		return rpc
+	}
+	q.queueMu.Lock()
+	settled := q.have.probeSettled
+	var ids []string
+	dropped := 0
+	for _, w := range rpc.Control.Iwant {
+		for _, id := range w.MessageIDs {
+			if _, s := settled[id]; s {
+				dropped++
+				continue
+			}
+			ids = append(ids, id)
+		}
+	}
+	q.queueMu.Unlock()
+	if dropped == 0 {
+		return rpc
+	}
+	return withAsks(rpc, ids)
 }
 
 // withAsks returns rpc with its asks replaced by ids (none when ids is empty); nil when nothing
@@ -821,6 +967,72 @@ func filterRPC(rpc *RPC, ofMsg func(*pb.Message) bool, ofID func(string) bool) (
 // its frames, offers and asks in every queued RPC; its HAVEs stay. ofMsg and ofID tell a frame and
 // an id of the group. Returns how many frames and ids it dropped. Queued RPCs are shared across
 // peers, so a changed one is replaced by a copy. Router goroutine.
+// discardAsks drops the queued IWANT ids drop accepts and returns them: a group's ordinary asks at
+// its completion (stop_pull; seacast_complete.go), the rest of the queue untouched. Router goroutine,
+// under the queue's lock.
+func (q *rpcQueue) discardAsks(drop func(string) bool) []string {
+	q.queueMu.Lock()
+	defer q.queueMu.Unlock()
+	var dropped []string
+	filter := func(rpc *RPC) *RPC {
+		ctl := rpc.GetControl()
+		if ctl == nil || len(ctl.GetIwant()) == 0 {
+			return rpc
+		}
+		n := 0
+		var iwant []*pb.ControlIWant
+		for _, iw := range ctl.GetIwant() {
+			var ids []string
+			for _, id := range iw.GetMessageIDs() {
+				if drop(id) {
+					dropped = append(dropped, id)
+					n++
+					continue
+				}
+				ids = append(ids, id)
+			}
+			if len(ids) > 0 {
+				iwant = append(iwant, &pb.ControlIWant{MessageIDs: ids})
+			}
+		}
+		if n == 0 {
+			return rpc
+		}
+		out := shallowRPCCopy(rpc)
+		out.urgent = rpc.urgent
+		out.Control = &pb.ControlMessage{Ihave: ctl.Ihave, Iwant: iwant, Graft: ctl.Graft, Prune: ctl.Prune, Idontwant: ctl.Idontwant, Extensions: ctl.Extensions}
+		if len(out.Publish) == 0 && rpcOtherwiseEmpty(out) {
+			return nil
+		}
+		out.size = proto.Size(&out.RPC)
+		return out
+	}
+	priority := q.queue.priority[:0]
+	for _, rpc := range q.queue.priority {
+		out := filter(rpc)
+		q.queuedBytes -= int64(rpc.size)
+		if out != nil {
+			q.queuedBytes += int64(out.size)
+			priority = append(priority, out)
+		}
+	}
+	q.queue.priority = priority
+	normal := q.queue.normal[:0]
+	for _, e := range q.queue.normal {
+		out := filter(e.rpc)
+		q.queuedBytes -= int64(e.rpc.size)
+		if out != nil {
+			q.queuedBytes += int64(out.size)
+			normal = append(normal, rankedRPC{rpc: out, rank: e.rank})
+		}
+	}
+	q.queue.normal = normal
+	if len(dropped) > 0 {
+		q.spaceAvailable.Signal()
+	}
+	return dropped
+}
+
 func (q *rpcQueue) discardGroup(root string, ofMsg func(*pb.Message) bool, ofID func(string) bool) int {
 	q.queueMu.Lock()
 	defer q.queueMu.Unlock()
@@ -931,8 +1143,6 @@ func (q *rpcQueue) withOwedLocked(out *RPC) *RPC {
 
 func (q *rpcQueue) Close() {
 	q.queueMu.Lock()
-	defer q.queueMu.Unlock()
-
 	q.closed = true
 	q.releaseCreditLocked()
 	if q.hose != nil {
@@ -940,9 +1150,39 @@ func (q *rpcQueue) Close() {
 	}
 	q.dataAvailable.Broadcast()
 	q.spaceAvailable.Broadcast()
+	// The RPCs left, whose sender asked for the outcome, are told the queue closed, outside the
+	// lock. They stay where they are: the writer pops nothing from a closed queue.
+	var dropped []*RPC
+	for _, rpc := range q.queue.priority {
+		if rpc.done != nil {
+			dropped = append(dropped, rpc)
+		}
+	}
+	for _, e := range q.queue.normal {
+		if e.rpc.done != nil {
+			dropped = append(dropped, e.rpc)
+		}
+	}
+	q.hookClosed += int64(len(dropped))
+	q.queueMu.Unlock()
+	for _, rpc := range dropped {
+		rpc.done(ErrQueueClosed)
+	}
 }
 
 // noteWrite accounts one stream write by the writer goroutine: d is the time it blocked.
+// noteRepairWritten counts the rebuilt chunks a written RPC carried (RPC.repair), after any dispatch-time
+// cancel. Writer goroutine.
+func (q *rpcQueue) noteRepairWritten(rpc *RPC) {
+	if !rpc.repair {
+		return
+	}
+	for _, m := range rpc.Publish {
+		q.repairFrames.Add(1)
+		q.repairBytes.Add(int64(len(m.Data)))
+	}
+}
+
 func (q *rpcQueue) noteWrite(d time.Duration) {
 	q.writes.Add(1)
 	if d <= 0 {
@@ -954,15 +1194,94 @@ func (q *rpcQueue) noteWrite(d time.Duration) {
 	}
 }
 
+// pruneUnwanted removes from the normal lane every queued copy of the messages whose checksums the
+// peer has just sent an IDONTWANT for (WithIDontWantPrunesQueue), and returns how many it removed.
+// Stock gossipsub checks a peer's IDONTWANTs only before it enqueues, so a copy queued earlier still
+// goes out; this closes that window at the queue. idOf names a queued message as the router's
+// checksums do; each queued entry's names are computed once and kept with it. An RPC left with
+// nothing to send is dropped, one that still carries anything else is kept without the messages.
+// The removed copies count as cancelled in the queue's stats.
+func (q *rpcQueue) pruneUnwanted(unwanted map[checksum]struct{}, idOf func(*pb.Message) checksum) int {
+	q.queueMu.Lock()
+	defer q.queueMu.Unlock()
+	removed := 0
+	kept := q.queue.normal[:0]
+	for _, rr := range q.queue.normal {
+		rpc := rr.rpc
+		if rr.ids == nil && len(rpc.Publish) > 0 {
+			rr.ids = make([]checksum, len(rpc.Publish))
+			for k, m := range rpc.Publish {
+				rr.ids[k] = idOf(m)
+			}
+		}
+		drop := 0
+		for _, cs := range rr.ids {
+			if _, no := unwanted[cs]; no {
+				drop++
+			}
+		}
+		if drop == 0 {
+			kept = append(kept, rr)
+			continue
+		}
+		removed += drop
+		out := shallowRPCCopy(rpc)
+		out.Publish = make([]*pb.Message, 0, len(rpc.Publish)-drop)
+		ids := make([]checksum, 0, len(rpc.Publish)-drop)
+		for k, m := range rpc.Publish {
+			if _, no := unwanted[rr.ids[k]]; !no {
+				out.Publish = append(out.Publish, m)
+				ids = append(ids, rr.ids[k])
+			}
+		}
+		out.size = proto.Size(&out.RPC)
+		if out.size == 0 {
+			q.queuedBytes -= int64(rpc.size)
+			continue
+		}
+		q.queuedBytes += int64(out.size - rpc.size)
+		rr.rpc, rr.ids = out, ids
+		kept = append(kept, rr)
+	}
+	for i := len(kept); i < len(q.queue.normal); i++ {
+		q.queue.normal[i] = rankedRPC{}
+	}
+	q.queue.normal = kept
+	if removed > 0 {
+		q.cancelled.Add(int64(removed))
+		q.spaceAvailable.Broadcast()
+	}
+	return removed
+}
+
 // outboundStat reads the queue's observation counters.
 func (q *rpcQueue) outboundStat() OutboundStat {
 	q.queueMu.Lock()
 	queued, peak := q.queuedBytes, q.peakQueued
+	// The receipts' counts and the RPCs still queued with one are read together, under the lock
+	// they change under. The writer counts a receipt it fired off the lock, but only for an RPC it
+	// popped under it, so the count read here is never above the pops.
+	// A closed queue keeps its RPCs, their receipts fired.
+	var hookQueued int64
+	for _, rpc := range q.queue.priority {
+		if rpc.done != nil && !q.closed {
+			hookQueued++
+		}
+	}
+	for _, e := range q.queue.normal {
+		if e.rpc.done != nil && !q.closed {
+			hookQueued++
+		}
+	}
+	taken, popped, closed, written := q.hookTaken, q.hookPopped, q.hookClosed, q.hookWritten.Load()
 	q.queueMu.Unlock()
 	return OutboundStat{QueuedBytes: queued, PeakQueuedBytes: peak, WriteBlocked: time.Duration(q.writeBlocked.Load()),
 		Writes: q.writes.Load(), MaxWrite: time.Duration(q.maxWrite.Load()),
 		Cancelled: q.cancelled.Load(), Attached: q.attached.Load(), Reordered: q.reordered.Load(), Projected: q.projected.Load(),
-		CreditWait: time.Duration(q.creditWait.Load()), CreditAcquires: q.creditAcquires.Load()}
+		CreditWait: time.Duration(q.creditWait.Load()), CreditAcquires: q.creditAcquires.Load(),
+		OwnFirst: q.ownPicks.Load(), AnswersFirst: q.answerPicks.Load(),
+		RepairFrames: q.repairFrames.Load(), RepairBytes: q.repairBytes.Load(),
+		HookSends: taken, HookReceipts: written + closed, HookPending: hookQueued + popped - written}
 }
 
 // QueuedBytes is the bytes pushed and not yet popped by the writer: the load an announce to

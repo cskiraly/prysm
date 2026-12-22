@@ -287,7 +287,7 @@ func TestHaveDispatchOnTheQueue(t *testing.T) {
 		q.enableHave(testQueueIndex, true, true)
 		var mine haveBits
 		mine.Set(3)
-		if q.havePend([]string{root}, []*haveBits{&mine}) {
+		if q.havePend([]string{root}, []*pendHave{{bits: &mine}}) {
 			t.Fatal("nothing queued, so nothing to ride: havePend must refuse")
 		}
 		if err := q.Push(testDataRPC(root, 0), false); err != nil {
@@ -296,7 +296,7 @@ func TestHaveDispatchOnTheQueue(t *testing.T) {
 		if err := q.Push(testDataRPC(root, 1), false); err != nil {
 			t.Fatal(err)
 		}
-		if !q.havePend([]string{root}, []*haveBits{&mine}) {
+		if !q.havePend([]string{root}, []*pendHave{{bits: &mine}}) {
 			t.Fatal("something is queued: havePend must accept")
 		}
 		first, err := q.Pop(ctx)
@@ -1444,7 +1444,7 @@ func TestHaveUnderReport(t *testing.T) {
 		if !gs.havePendAll("a", []string{have}) {
 			t.Fatal("the HAVE was not parked")
 		}
-		if got := q.have.pending[root]; got == nil || got.Count() != 8 {
+		if got := q.have.pending[root]; got == nil || got.bits.Count() != 8 {
 			t.Fatalf("parked %v, want all 8 frames", got)
 		}
 	})
@@ -1531,7 +1531,7 @@ func TestHaveUnderReport(t *testing.T) {
 		if !gs.havePendAll("a", []string{have}) {
 			t.Fatal("the HAVE was not parked")
 		}
-		if got := q.have.pending[root]; got == nil || got.Count() != 2 || !got.Has(1) || !got.Has(5) {
+		if got := q.have.pending[root]; got == nil || got.bits.Count() != 2 || !got.bits.Has(1) || !got.bits.Has(5) {
 			t.Fatalf("parked %v, want a's frames 1 and 5", got)
 		}
 	})

@@ -223,9 +223,6 @@ func (gs *GossipSubRouter) expireIDs(set map[string]struct{}) {
 			}
 		}
 		h := gs.have
-		// One memo of the queued frames' ids for every group expired here: the votes are one
-		// group each, thousands a slot, and each group's pass scans every peer's queue.
-		memo := make(map[*pb.Message]string)
 		for root := range roots {
 			if gs.expired(root) {
 				continue
@@ -240,7 +237,7 @@ func (gs *GossipSubRouter) expireIDs(set map[string]struct{}) {
 					h.originPaced.forget(root)
 				}
 			}
-			gs.expireGroupMemo(root, memo)
+			gs.expireGroup(root)
 		}
 	}
 }
