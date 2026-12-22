@@ -69,8 +69,8 @@ type q6Cell struct {
 	buildJoint      func(t *testing.T, m int) (wireArm, int)
 	build           func(t *testing.T, m int) (whole, segs wireArm, unit int)
 	segment         func(t *testing.T, wirePayload []byte, slot primitives.Slot) (wireArm, int)
-	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm
-	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm
+	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm
+	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm
 }
 
 // groupShape is one kind's group under SMSG_SEG_SHAPES: k data chunks and parity coded ones.
@@ -82,15 +82,16 @@ func (s groupShape) String() string { return fmt.Sprintf("%d+%d", s.k, s.parity)
 // shape.k data chunks, each ceil(len / k) bytes, the last shorter, and shape.parity Reed-Solomon
 // ones (SEGMENT_RS_CODE) if more than 0. The unit follows the payload's own length, so a payload
 // that compression grew by a few bytes keeps its K. A payload too short for k chunks of one
-// unit fails the test: its group would have fewer.
-func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey) wireArm {
+// unit fails the test: its group would have fewer. Each frame carries its structured prefix if
+// prefix is set (putStructuredPrefixes), whatever the cell's ids.
+func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey, prefix bool) wireArm {
 	t.Helper()
 	unit := (len(wirePayload) + shape.k - 1) / shape.k
 	var arm wireArm
 	if shape.parity > 0 {
-		arm = codedArm(t, wirePayload, unit, shape.parity, sk, slot)
+		arm = codedArmPrefixed(t, wirePayload, unit, shape.parity, slot, prefix)
 	} else {
-		arm = segmentedArm(t, wirePayload, unit, sk, slot)
+		arm = segmentedArmPrefixed(t, wirePayload, unit, sk, slot, prefix)
 	}
 	if len(arm.msgs) != shape.k+shape.parity || arm.completeAt() != shape.k {
 		t.Fatalf("a %d B payload cut %s: %d frames completing at %d", len(wirePayload), shape, len(arm.msgs), arm.completeAt())
@@ -101,6 +102,15 @@ func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape gro
 // q6CellFromEnv reads the cell's arms, knobs and payload from the environment and builds the wire
 // forms. params.SetupTestConfigCleanup must have run.
 func q6CellFromEnv(t *testing.T) q6Cell {
+	t.Helper()
+	return q6CellFromEnvShaped(t, false)
+}
+
+// q6CellFromEnvShaped is q6CellFromEnv for a caller that builds coded groups of its own (shaped:
+// the slot test, whose SMSG_SEG_SHAPES gives a kind parity), which SEGMENT_RS_CODE codes too
+// (codedArmPrefixed): its check then takes them as the coded group the knob needs, whatever the
+// arm's parity. The caller checks its shapes itself.
+func q6CellFromEnvShaped(t *testing.T, shaped bool) q6Cell {
 	t.Helper()
 	var c q6Cell
 	// Which arms to run. "phase" is variant A over the forked gossipsub's phase forwarding
@@ -444,10 +454,12 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	// SEGMENT_RS_CODE is checked whether or not this cell codes anything, and a cell that sets it
 	// and builds no coded group fails: its tag would name a code it did not run. The line is
 	// printed only with the knob set: without it the cell is, and logs, what it was before the
-	// knob existed.
+	// knob existed. The slot test's shapes (SMSG_SEG_SHAPES) code a kind's groups with it too
+	// (codedArmPrefixed), whatever the arm: there (shaped) a shape with parity is a coded group as
+	// well. No other caller reads the shapes, so for them it isn't.
 	if code, name := rsCodeFromEnv(t); os.Getenv("SEGMENT_RS_CODE") != "" {
-		if parity == 0 {
-			t.Fatalf("SEGMENT_RS_CODE=%s needs a coded group (a segmented arm and SEGMENT_PARITY)", name)
+		if parity == 0 && !shaped {
+			t.Fatalf("SEGMENT_RS_CODE=%s needs a coded group (a segmented arm and SEGMENT_PARITY, or in the slot test a shape with parity in SMSG_SEG_SHAPES)", name)
 		}
 		t.Logf("coded groups: Reed-Solomon code %s (descriptor version %d, at most %d chunks a group)", name, code, rsCodeMaxChunks(code))
 	}
@@ -470,14 +482,16 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	c.segment = segment
 	// segmentOne cuts a wire payload into one uncoded chunk, the phase arm's shape at
 	// SEGMENT_FIXED_COUNT=1, whatever this cell's cut: TestSmallMessages' votes when SMSG_SEG_KINDS
-	// names them beside a kind that segment cuts.
-	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm {
-		return segmentedArm(t, wirePayload, len(wirePayload), sk, slot)
+	// names them beside a kind that segment cuts. Both put each frame's structured prefix on it if
+	// prefix is set, whatever the cell's ids: SMSG_SG_KINDS' frames, whose group seacast-go reads
+	// from it, need it beside the whole arm too.
+	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm {
+		return segmentedArmPrefixed(t, wirePayload, len(wirePayload), sk, slot, prefix)
 	}
 	// segmentShaped cuts a wire payload to a shape of its own, whatever this cell's cut:
 	// TestSmallMessages' kinds under SMSG_SEG_SHAPES.
-	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm {
-		return shapedArm(t, wirePayload, slot, shape, sk)
+	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm {
+		return shapedArm(t, wirePayload, slot, shape, sk, prefix)
 	}
 	// build makes message m's wire forms and its segment size. Message 1 is the single-message
 	// cell's payload; each later message of a multi-message cell has its own content and slot,
@@ -704,6 +718,23 @@ func rsCodeFromEnv(t *testing.T) (uint8, string) {
 		t.Fatalf("bad SEGMENT_RS_CODE %q (want gf8, leo8 or leo16)", v)
 		return 0, ""
 	}
+}
+
+// segShapesCoded is whether an SMSG_SEG_SHAPES value (<kind>:<K>+<P>,..) gives a kind parity, P above 0, for the slot
+// test's q6CellFromEnvShaped. An item it can't read counts as uncoded; the slot test's smallSegShapesFromEnv refuses
+// it, and any item that names no kind of the cell, after the cell is read.
+func segShapesCoded(spec string) bool {
+	for item := range strings.SplitSeq(spec, ",") {
+		_, kp, ok := strings.Cut(item, ":")
+		if !ok {
+			continue
+		}
+		_, p, ok := strings.Cut(kp, "+")
+		if n, err := strconv.Atoi(p); ok && err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // rsCodeMaxChunks is the bound on a coded group's chunk count under a code.

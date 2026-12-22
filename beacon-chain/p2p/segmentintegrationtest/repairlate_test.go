@@ -115,11 +115,15 @@ func (r *repairLate) line(compAt []time.Duration, pub int) string {
 // pop did with it and how long it waited in the queue: on the fork's v2 path through WithRepairPopped (the
 // dispatch's cancel and projection), on seacast-go's arm through its writer's Popped (filter_entry's).
 
-// repairPopKept and the others are a pop's fate, the same on both paths.
+// repairPopKept and the others are a pop's fate, the same on both paths; only seacast-go's writer drops a chunk
+// written to the peer before (repairPopSentOnce, WriterConfig.SendOnce). No arm writes that fate to this log yet: the
+// WOOF arm, the one with SendOnce, runs under SMSG_SG_KINDS, which refuses SEGMENT_REPAIR_LATE; its slot line counts
+// its sources' sent-once pops instead (smallSGWoofDiag).
 const (
 	repairPopKept = iota
 	repairPopCancelled
 	repairPopProjected
+	repairPopSentOnce
 	repairPopFates
 )
 
@@ -142,6 +146,8 @@ func armPopFate(f seacast.PopFate) int {
 		return repairPopCancelled
 	case seacast.PopProjected:
 		return repairPopProjected
+	case seacast.PopSentOnce:
+		return repairPopSentOnce
 	default:
 		return repairPopKept
 	}
@@ -175,9 +181,10 @@ func takeRepairPops() []repairPop {
 }
 
 // repairPopLine is a block's pops of rebuilt chunks by fate, each with the chunks' wait in the queue: its
-// mean and its 50th, 90th and 99th percentiles, in ms.
+// mean and its 50th, 90th and 99th percentiles, in ms. The sent-once fate is named only when it happened, so that
+// a line without it reads as before.
 func repairPopLine(pops []repairPop) string {
-	names := [repairPopFates]string{"kept", "cancelled", "projected"}
+	names := [repairPopFates]string{"kept", "cancelled", "projected", "sent once"}
 	var waits [repairPopFates][]time.Duration
 	total := 0
 	for _, p := range pops {
@@ -189,6 +196,9 @@ func repairPopLine(pops []repairPop) string {
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d)/float64(time.Millisecond)) }
 	out := fmt.Sprintf("repairpop: rebuilt chunks popped %d", total)
 	for f, w := range waits {
+		if f == repairPopSentOnce && len(w) == 0 {
+			continue
+		}
 		out += fmt.Sprintf("; %s %d", names[f], len(w))
 		if len(w) == 0 {
 			continue

@@ -207,15 +207,15 @@ func cellBlockRoot(slot primitives.Slot) [32]byte {
 	return sha256.Sum256(b[:])
 }
 
-// applyStructuredPrefixes puts a structural prefix on every segment of a group, in place.
+// putStructuredPrefixes puts a structural prefix on every segment of a group, in place.
 //
-// No-op unless the cell enables structured ids, so every existing arm keeps its exact wire bytes
-// and its measured byte totals. When enabled, each segment grows by the 77-byte prefix -- 0.23%
-// of a 32 KiB segment, but it is real wire cost and lands in the arm's byte accounting.
-func applyStructuredPrefixes(msgs []*ethpb.ExecutionPayloadSegment, slot primitives.Slot, group []byte) {
-	if !structuredIDsEnabled() {
-		return
-	}
+// The cut's builders call it when their prefix flag is set: segmentedArm and codedArm set it when
+// the cell enables structured ids, so every existing arm keeps its exact wire bytes and its
+// measured byte totals; SMSG_SG_KINDS' groups have it whatever the ids, since seacast-go reads a
+// chunk's group from it, also beside the whole arm, which keeps Prysm's message ids
+// (smallsg_test.go). Each segment grows by the prefix, segIDPrefixLen = 81 B -- 0.25% of a 32 KiB
+// segment, but it is real wire cost and lands in the arm's byte accounting.
+func putStructuredPrefixes(msgs []*ethpb.ExecutionPayloadSegment, slot primitives.Slot, group []byte) {
 	root := cellBlockRoot(slot)
 	var g [32]byte
 	copy(g[:], group)

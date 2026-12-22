@@ -80,7 +80,7 @@ func TestSmallSGVoteType(t *testing.T) {
 	for i, id := range ids {
 		sg.nodeOf[id] = i
 	}
-	reg := smallSGRegistry{sg: sg}
+	reg := smallSGRegistry{sg}
 	ot, ok := reg.Type(smallSGTypeVote)
 	if !ok {
 		t.Fatal("the registry has no type 18")

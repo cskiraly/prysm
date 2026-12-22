@@ -31,18 +31,6 @@ import (
 //   - Silver lets go the held group with the most votes when the forwarded one fails level 2
 //     (promote). Level 2 never fails here, so that is not built.
 //
-// The fetch stop (WithGroupHoldFetchStop, not Silver's) also saves the held groups' bytes
-// on the node's own downlink, which the hold alone leaves to the decode:
-//   - A held group that a passed group covers, at its opening or at that group's pass, is
-//     covered then, without waiting for its own level 2: whatever it holds, it adds no vote,
-//     and it would never be forwarded. The caller stops fetching it (stop, covered).
-//   - With park on, a held group that the forwarded group's claim covers is parked at its
-//     opening: the caller tells its peers not to push it, and keeps what still arrives. Its
-//     fate waits for the forwarded group's level 2, which covers it. One group of a slot and
-//     committee is then fetched at a time, unless another claims votes the first lacks.
-//     Unparking when the forwarded group fails level 2 or stalls is not built: it never
-//     fails here, and its sources are honest.
-//
 // The claim is the caller's: which frames are of which group, its slot and committee, its votes,
 // and how many distinct frames decode it. Level 2 is the K-th distinct frame's first copy here.
 
@@ -72,16 +60,6 @@ type GroupHoldStats struct {
 	Deferred, WriterDeferred, Made, DroppedDeferred, OverBound, DroppedCovered atomic.Int64
 	// OffersDropped: IHAVE ids of held groups taken out at the writer.
 	OffersDropped atomic.Int64
-	// Under the fetch stop: Parked, groups parked at their opening; FetchStopped, groups
-	// covered before their level 2 (counted in Covered too), StoppedParked of them parked.
-	Parked, FetchStopped, StoppedParked atomic.Int64
-}
-
-// HoldStop is what the fetch stop asks of its caller for a group: stop pushes of it to the node
-// (Covered false: parked), or stop fetching it at all (Covered true: a passed group covers it).
-type HoldStop struct {
-	Claim   *HoldClaim
-	Covered bool
 }
 
 type heldGroup struct {
@@ -90,7 +68,6 @@ type heldGroup struct {
 	n     int // distinct frames seen (first copies through the router)
 	// held and settled are written by the router under mu and read by the writers under it.
 	held, settled bool
-	parked        bool            // under the fetch stop's park: its pushes stopped
 	deferred      []deferredWrite // under mu
 }
 
@@ -108,11 +85,6 @@ type groupHold struct {
 	// groups and byCommittee: written by the router under mu; the writers read groups under it.
 	groups      map[string]*heldGroup
 	byCommittee map[string][]*heldGroup
-	// The fetch stop (optional): stop is called with each group's stops, on the router
-	// goroutine with mu released; stops collects them under mu.
-	stop  func(HoldStop)
-	park  bool
-	stops []HoldStop
 }
 
 // WithGroupHold holds, of the groups of each slot and committee, all but one until their level 2,
@@ -133,25 +105,6 @@ func WithGroupHold(claimOf func(mid string) (*HoldClaim, bool), stats *GroupHold
 		}
 		gs.hold = &groupHold{claimOf: claimOf, stats: stats,
 			groups: make(map[string]*heldGroup), byCommittee: make(map[string][]*heldGroup)}
-		return nil
-	}
-}
-
-// WithGroupHoldFetchStop adds the fetch stop to the hold (see the top of hold.go): stop is told
-// when a held group is covered before its level 2, and with park, when one is parked. It must
-// come after WithGroupHold. stop runs on the router goroutine, which is the event loop: it must
-// not wait on the node (ExpireMessages and HaveSuppress post to that loop), so it does such
-// work from a goroutine of its own.
-func WithGroupHoldFetchStop(stop func(HoldStop), park bool) Option {
-	return func(ps *PubSub) error {
-		gs, ok := ps.rt.(*GossipSubRouter)
-		if !ok || gs.hold == nil {
-			return fmt.Errorf("the fetch stop requires WithGroupHold before it")
-		}
-		if stop == nil {
-			return fmt.Errorf("the fetch stop needs a stop function")
-		}
-		gs.hold.stop, gs.hold.park = stop, park
 		return nil
 	}
 }
@@ -201,22 +154,7 @@ func (h *groupHold) coveredByPassed(g *heldGroup) bool {
 // own, and settles a peer's group at its K-th distinct frame. Router goroutine. The writes it lets
 // go are returned, to be sent once mu is released.
 func (h *groupHold) arrive(gs *GossipSubRouter, msg *Message) []deferredWrite {
-	d := h.see(gs.p.idGen.ID(msg), msg.ReceivedFrom == gs.p.host.ID())
-	if h.stop != nil {
-		for _, s := range h.takeStops() {
-			h.stop(s)
-		}
-	}
-	return d
-}
-
-// takeStops returns the fetch stop's stops collected so far and forgets them.
-func (h *groupHold) takeStops() []HoldStop {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	s := h.stops
-	h.stops = nil
-	return s
+	return h.see(gs.p.idGen.ID(msg), msg.ReceivedFrom == gs.p.host.ID())
 }
 
 // see is arrive's work on a frame's id; ours marks a frame of the node's own publish.
@@ -241,12 +179,10 @@ func (h *groupHold) see(mid string, ours bool) []deferredWrite {
 			g.settled = true
 			h.stats.Ours.Add(1)
 			h.stats.Passed.Add(1)
-			h.stopCoveredBy(g)
 		case g.votes == 0:
 			h.stats.Unranked.Add(1)
 		default:
 			h.rank(g)
-			h.stopAtOpen(g)
 		}
 	}
 	g.n++
@@ -305,67 +241,7 @@ func (h *groupHold) settle(g *heldGroup) []deferredWrite {
 	if wasHeld {
 		h.stats.LetGo.Add(1)
 	}
-	h.stopCoveredBy(g)
 	return d
-}
-
-// stopAtOpen is the fetch stop at a group's opening, after rank: a held group that a passed
-// group covers is covered now; with park, one that the forwarded group's claim covers is parked,
-// and so is a forwarded group that g just demoted. Under mu.
-func (h *groupHold) stopAtOpen(g *heldGroup) {
-	if h.stop == nil {
-		return
-	}
-	if g.held && h.coveredByPassed(g) {
-		h.stopCovered(g)
-		return
-	}
-	if !h.park {
-		return
-	}
-	for _, o := range h.byCommittee[g.claim.Committee] {
-		switch {
-		case o == g || o.settled:
-		case !g.held && o.held && !o.parked && holdCovers(g, o):
-			h.parkGroup(o) // demoted by g, whose claim has all its votes
-		case g.held && !g.parked && o.primary() && holdCovers(o, g):
-			h.parkGroup(g)
-		}
-	}
-}
-
-// stopCoveredBy is the fetch stop at g's pass: every held group of its slot and committee whose
-// votes g has is covered now. Under mu.
-func (h *groupHold) stopCoveredBy(g *heldGroup) {
-	if h.stop == nil {
-		return
-	}
-	for _, o := range h.byCommittee[g.claim.Committee] {
-		if o != g && o.held && !o.settled && holdCovers(g, o) {
-			h.stopCovered(o)
-		}
-	}
-}
-
-// parkGroup parks a held group: its pushes to the node are to stop. Under mu.
-func (h *groupHold) parkGroup(g *heldGroup) {
-	g.parked = true
-	h.stats.Parked.Add(1)
-	h.stops = append(h.stops, HoldStop{Claim: g.claim})
-}
-
-// stopCovered settles a held group as covered before its level 2, as settle would at it, and asks
-// that it no longer be fetched. Under mu.
-func (h *groupHold) stopCovered(g *heldGroup) {
-	g.settled = true
-	h.stats.Covered.Add(1)
-	h.stats.FetchStopped.Add(1)
-	if g.parked {
-		h.stats.StoppedParked.Add(1)
-	}
-	h.stats.DroppedDeferred.Add(int64(len(g.deferred)))
-	g.deferred = nil
-	h.stops = append(h.stops, HoldStop{Claim: g.claim, Covered: true})
 }
 
 // release sends the writes a group let go had waiting. Router goroutine, mu not held.
