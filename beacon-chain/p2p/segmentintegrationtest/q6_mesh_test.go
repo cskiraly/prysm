@@ -643,8 +643,17 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		}
 		opts = append(opts, pubsub.WithPullBudget(k))
 	}
+	// SEGMENT_CONTROL_COALESCE=1 folds a control-only RPC into the RPC already queued for that peer
+	// (controlcoalesce.go), on every node; q6Coalesced counts the folded RPCs over the network.
+	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
+		opts = append(opts, pubsub.WithControlCoalescing(&q6Coalesced))
+	}
 	return opts
 }
+
+// q6Coalesced counts the control RPCs folded under SEGMENT_CONTROL_COALESCE, over every node of the
+// network (the partitions share the process); the small-messages driver reads it per slot.
+var q6Coalesced atomic.Int64
 
 func (v *q6Variant) setup(t *testing.T, nw *simNetwork, p diffusionParams) diffusionRun {
 	topics, subs, cancelSubs := joinAndSubscribeAll(t, nw, false)

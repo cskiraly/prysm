@@ -250,6 +250,9 @@ func (pn *Partitioned) Build(t *testing.T, part int, cfg NetworkConfig) (*Networ
 		latency = simnet.StaticLatency(DefaultLatency)
 	}
 	sim := &simnet.Simnet{LatencyFunc: latency, Exchange: pn.x, Part: part}
+	if tap := cfg.LinkTap; tap != nil {
+		sim.LinkTap = func(a net.Addr, up bool, bytes int) { tap(NodeIndex(a), up, bytes) }
+	}
 	sim.Start()
 	pn.sims[part] = sim // read by other partitions' Global steps, after the meeting below
 	for _, i := range pn.mine[part] {

@@ -463,6 +463,9 @@ func TestSmallMessages(t *testing.T) {
 	if tiers != nil {
 		t.Logf("%s", tiersLine(tiers))
 	}
+	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
+		t.Logf("control coalescing (SEGMENT_CONTROL_COALESCE): on every node, a control-only RPC is folded into the RPC already queued for its peer")
+	}
 	rate := envMbps("SEGMENT_UP_MBPS", defaultRate)
 	cell := q6CellFromEnv(t)
 	if len(cell.arms) != 1 || (cell.arms[0] != "whole" && cell.arms[0] != "phase") {
@@ -847,7 +850,46 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 		t.Fatal("SEGMENT_HOSE_SHARE needs SMSG_T0_KINDS and the whole-message window (SEGMENT_HOSE_MSG_SLOTS), or SMSG_SEG_KINDS with votes and the frame window (SEGMENT_HOSE_FRAME_SLOTS)")
 	}
 	names := strings.Split(os.Getenv(knob), ",")
+	// SMSG_SHARE_CLASSES=<kind>,.../<kind>,...: the rule shares between these classes instead of
+	// between the knob's kinds one by one, in their order (class 0 first under strict), first come
+	// first served within a class. Every kind of the knob is in exactly one class. Unset: each kind
+	// its own class, in the knob's order. EDF reads each message's own deadline either way.
+	class := make([]int, len(names))
+	var groups [][]string
+	if cs := os.Getenv("SMSG_SHARE_CLASSES"); cs != "" {
+		seen := map[string]int{}
+		for g, part := range strings.Split(cs, "/") {
+			ks := strings.Split(part, ",")
+			for _, kn := range ks {
+				if _, dup := seen[kn]; dup || kn == "" {
+					t.Fatalf("bad SMSG_SHARE_CLASSES %q: kind %q empty or named twice", cs, kn)
+				}
+				seen[kn] = g
+			}
+			groups = append(groups, ks)
+		}
+		for j, kn := range names {
+			g, ok := seen[kn]
+			if !ok {
+				t.Fatalf("SMSG_SHARE_CLASSES %q leaves out %s's kind %s", cs, knob, kn)
+			}
+			class[j] = g
+			delete(seen, kn)
+		}
+		for kn := range seen {
+			t.Fatalf("SMSG_SHARE_CLASSES %q names %s, which is not a kind of %s", cs, kn, knob)
+		}
+	} else {
+		for j, kn := range names {
+			class[j] = j
+			groups = append(groups, []string{kn})
+		}
+	}
 	topicShare := map[string]int{}
+	first := make([]int, len(groups))
+	for g := range first {
+		first[g] = -1
+	}
 	for j, kn := range names {
 		c := slices.IndexFunc(w.kinds, func(kd smallKind) bool { return kd.spec.name == kn })
 		if c < 0 {
@@ -859,11 +901,15 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 			t.Fatalf("SEGMENT_HOSE_SHARE: kind %s's %d B messages are below the IDONTWANT threshold %d B: no acknowledgement frees their credit",
 				kn, w.kinds[c].spec.bytes, pubsub.GossipSubIDontWantMessageThreshold)
 		}
-		cfg.shareKinds = append(cfg.shareKinds, c)
+		if first[class[j]] < 0 {
+			first[class[j]] = c
+		}
 		for s := range w.kinds[c].spec.topics {
-			topicShare[w.kindTopic(c, s)] = j
+			topicShare[w.kindTopic(c, s)] = class[j]
 		}
 	}
+	nclass := len(groups)
+	cfg.shareKinds = first // a class's first kind in the knob stands for it in the report's count
 	quick := map[smallQuickKey]int32{}
 	for k, frames := range w.msgs {
 		for _, f := range frames {
@@ -878,12 +924,12 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 	cfg.slotBase = make([]atomic.Int64, n)
 	base, perSlot, kindOf, kinds, slot := cfg.slotBase, w.perSlot, w.kind, w.kinds, cfg.slot
 	v.hose.share = func(i int) *pubsub.ShareRule {
-		return &pubsub.ShareRule{Policy: policy, Kinds: len(names),
+		return &pubsub.ShareRule{Policy: policy, Kinds: nclass,
 			Kind: func(topic string) int {
 				if j, ok := topicShare[topic]; ok {
 					return j
 				}
-				return len(names) - 1 // not reached: the window scopes the knob's topics only (under HAVE dispatch, the indexed frames: the votes' and SMSG_SEG_KINDS's)
+				return nclass - 1 // not reached: the window scopes the knob's topics only (under HAVE dispatch, the indexed frames: the votes' and SMSG_SEG_KINDS's)
 			},
 			Deadline: func(m *pubsubpb.Message) (time.Time, bool) {
 				b := base[i].Load()
@@ -895,9 +941,18 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 				return time.Unix(0, b).Add(time.Duration(s)*slot + kinds[kindOf[k]].spec.cutoff), true
 			}}
 	}
-	parts := make([]string, len(names))
-	for j, c := range cfg.shareKinds {
-		parts[j] = fmt.Sprintf("%d %s (cutoff %v)", j, names[j], w.kinds[c].spec.cutoff)
+	parts := make([]string, nclass)
+	for g, ks := range groups {
+		cuts := make([]string, len(ks))
+		for x, kn := range ks {
+			c := slices.IndexFunc(w.kinds, func(kd smallKind) bool { return kd.spec.name == kn })
+			cuts[x] = w.kinds[c].spec.cutoff.String()
+		}
+		if len(ks) == 1 {
+			parts[g] = fmt.Sprintf("%d %s (cutoff %s)", g, ks[0], cuts[0])
+		} else {
+			parts[g] = fmt.Sprintf("%d {%s} (cutoffs %s)", g, strings.Join(ks, ", "), strings.Join(cuts, ", "))
+		}
 	}
 	t.Logf("      hose sharing rule %s between %s; a message's deadline is its slot's start plus its kind's cutoff", cfg.share, strings.Join(parts, ", "))
 }
@@ -2639,6 +2694,9 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	for i := range own {
 		own[i].tl = tl
 	}
+	if tl != nil && pn != nil {
+		partCfg.LinkTap = tl.link // each node's access link, as it carries the packets
+	}
 	cpus := make([]*smallCPU, n)
 	views := make([]smallNodeView, n)
 	var foreign atomic.Int64
@@ -2927,6 +2985,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 				uploadNewWindow(nw)
 				hoseNewWindow(nw)
 				announceStats.Reset()
+				q6Coalesced.Store(0)
 				base = smallSlotStart{at: slotStart, link: downlinkBytes(nw), v05: v05Now(),
 					ihaveIgnored: pubsub.IHaveFramesIgnored.Load(), idwIgnored: pubsub.IDontWantFramesIgnored.Load(),
 					idwTruncated: pubsub.IDontWantIDsTruncated.Load(),
@@ -3583,6 +3642,9 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 	t.Logf("        %s", limits)
 	smallShareReport(t, cfg, nw, w, base.share, s)
 	t.Logf("        %s", announceStats.Line())
+	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
+		t.Logf("        control coalescing this slot: %d control RPCs folded into one already queued", q6Coalesced.Load())
+	}
 	if rec.hdr != nil {
 		var d [5]int64
 		now := hdrTotals(rec.hdr)
