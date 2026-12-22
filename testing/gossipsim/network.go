@@ -54,10 +54,6 @@ type NetworkConfig struct {
 	// LibraryDefaults opts out of ProductionPubsubOpts. Only for a test that is deliberately
 	// about library behaviour -- any measurement wants the production configuration.
 	LibraryDefaults bool
-	// LinkTap, when set, is called with node idx's packets as its access link carries them: up as
-	// a packet leaves the node's uplink, down as one leaves its downlink (simnet's LinkTap). Only a
-	// partitioned network supports it; New refuses it.
-	LinkTap func(idx int, up bool, bytes int)
 	// WallClock runs outside a synctest bubble, on the real clock.
 	//
 	// synctest is only a win where virtual time exceeds the real time spent simulating it. Its
@@ -133,7 +129,6 @@ func New(t *testing.T, cfg NetworkConfig) (*Network, func()) {
 		require.Equal(t, true, e.A >= 0 && e.B < n, fmt.Sprintf("edge %v outside %d nodes", e, n))
 	}
 
-	require.Equal(t, true, cfg.LinkTap == nil, "LinkTap needs a partitioned network (NewPartitioned)")
 	latency := cfg.Latency
 	if latency == nil {
 		latency = simnet.StaticLatency(DefaultLatency)

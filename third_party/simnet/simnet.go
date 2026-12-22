@@ -36,13 +36,6 @@ type Simnet struct {
 	Exchange *Exchange
 	Part     int
 
-	// LinkTap, when set, is called with each packet's size as it leaves an endpoint's uplink (up,
-	// after the rate limit, before the router's latency) and as it leaves the endpoint's downlink
-	// (down, as it reaches the endpoint), with the endpoint's address: what the access link carried,
-	// when it carried it (local change). It runs on the link's goroutine, so it must be quick. Set it
-	// before the first NewEndpoint.
-	LinkTap func(addr net.Addr, up bool, bytes int)
-
 	started     bool
 	closeSignal chan struct{}
 	closeOnce   sync.Once
@@ -124,16 +117,11 @@ func (n *Simnet) NewEndpoint(addr *net.UDPAddr, linkSettings NodeBiDiLinkSetting
 	n.init()
 	c := NewBlockingSimConn(addr)
 	n.conns = append(n.conns, c)
-	var up, down PacketReceiver = &n.router, c
-	if n.LinkTap != nil {
-		up = &tapReceiver{next: up, tap: n.LinkTap, addr: addr, up: true}
-		down = &tapReceiver{next: down, tap: n.LinkTap, addr: addr}
-	}
 	link := NewSimlink(
 		n.closeSignal,
 		linkSettings,
-		up,
-		down,
+		&n.router,
+		c,
 	)
 	c.SetUpPacketReceiver(link.up)
 	c.setCancelSignal(n.closeSignal)
@@ -145,17 +133,4 @@ func (n *Simnet) NewEndpoint(addr *net.UDPAddr, linkSettings NodeBiDiLinkSetting
 	}
 
 	return c
-}
-
-// tapReceiver reports each packet to a LinkTap, then passes it on.
-type tapReceiver struct {
-	next PacketReceiver
-	tap  func(addr net.Addr, up bool, bytes int)
-	addr net.Addr
-	up   bool
-}
-
-func (r *tapReceiver) RecvPacket(p *Packet) {
-	r.tap(r.addr, r.up, len(p.buf))
-	r.next.RecvPacket(p)
 }

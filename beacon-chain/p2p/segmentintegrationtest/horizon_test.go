@@ -61,10 +61,6 @@ type horizonSnapshot struct {
 	// to the publisher that were their asker's first ask for the id, and later ones.
 	startAt            time.Time
 	askFirst, askRetry int
-	// repairExtra, when set, is the rebuilt chunks node i wrote to each peer outside the fork's queues
-	// (driver_test.go's horizonRepairer), with their data bytes, since the message's publish: read
-	// into the node's OutboundStat at take, so that repairLine counts them as the fork's.
-	repairExtra func(i int) map[peer.ID][2]int64
 }
 
 // horizonBase is what the routers had counted before a message was published.
@@ -126,13 +122,9 @@ func (b *horizonBase) since(i int, l *pubsub.RequestLedger, out map[peer.ID]pubs
 		s.Cancelled -= o.Cancelled
 		s.Attached -= o.Attached
 		s.Reordered -= o.Reordered
-		s.OwnFirst -= o.OwnFirst
-		s.AnswersFirst -= o.AnswersFirst
 		s.Projected -= o.Projected
 		s.CreditWait -= o.CreditWait
 		s.CreditAcquires -= o.CreditAcquires
-		s.RepairFrames -= o.RepairFrames
-		s.RepairBytes -= o.RepairBytes
 		out[p] = s
 	}
 	return l, out
@@ -165,14 +157,6 @@ func (h *horizonSnapshot) take(nw *simNetwork, tracers []*recordingTracer) {
 		d, _, _, _ := tracers[i].Counts()
 		h.rx[i], h.ctrl[i], h.dups[i] = payloadRx(tracers[i]), tracers[i].ControlSeen().BytesRecv, d
 		h.ledgers[i], h.outbound[i] = h.base.since(i, nw.Pubsubs[i].RequestLedger(), nw.Pubsubs[i].OutboundStats())
-		if h.repairExtra != nil && h.outbound[i] != nil {
-			for p, c := range h.repairExtra(i) {
-				s := h.outbound[i][p]
-				s.RepairFrames += c[0]
-				s.RepairBytes += c[1]
-				h.outbound[i][p] = s
-			}
-		}
 	}
 	h.takeDups(nw, tracers)
 	h.xcTake(nw, tracers)
@@ -443,9 +427,6 @@ func (h *horizonSnapshot) lines(compAt []time.Duration, rxAtComp []int) []string
 			quantile(topShare, 0.5), quantile(answerers, 0.5)))
 		// outbound
 		out = append(out, "outbound"+tag+": "+h.outboundLine(set))
-		if l := h.repairLine(set); l != "" {
-			out = append(out, "repair"+tag+": "+l)
-		}
 		if l := h.xcheckLine(set); l != "" {
 			out = append(out, "xcheck"+tag+": "+l)
 		}
@@ -739,35 +720,9 @@ func (h *horizonSnapshot) dupLine(set []int, counter int) string {
 		pct(wantB[5]), pct(wantB[4]), pct(wantB[3]), pct(wantB[2]), pct(wantB[1]), pct(wantB[0]))
 }
 
-// repairLine is the rebuilt chunks (§4.6's push_rebuilt) written to the nodes in set by every node, after the
-// dispatch-time cancel (OutboundStat.RepairFrames), and their data bytes per node of the set: rx/node's basis, so
-// the repair's share of the copies is data/node over the object's bytes. Empty when none was written.
-func (h *horizonSnapshot) repairLine(set []int) string {
-	if len(set) == 0 || len(h.ids) == 0 {
-		return ""
-	}
-	in := make(map[peer.ID]bool, len(set))
-	for _, i := range set {
-		in[h.ids[i]] = true
-	}
-	var frames, bytes int64
-	for _, m := range h.outbound {
-		for p, s := range m {
-			if in[p] {
-				frames += s.RepairFrames
-				bytes += s.RepairBytes
-			}
-		}
-	}
-	if frames == 0 {
-		return ""
-	}
-	return fmt.Sprintf("rebuilt chunks written to these nodes %d, data/node %dB", frames, bytes/int64(len(set)))
-}
-
 func (h *horizonSnapshot) outboundLine(set []int) string {
 	var peak, blocked, busiest, creditWait []float64
-	var cancelled, attached, reordered, projected, acquires, ownFirst, answersFirst int64
+	var cancelled, attached, reordered, projected, acquires int64
 	for _, i := range set {
 		m := h.outbound[i]
 		if m == nil {
@@ -785,8 +740,6 @@ func (h *horizonSnapshot) outboundLine(set []int) string {
 			cancelled += s.Cancelled
 			attached += s.Attached
 			reordered += s.Reordered
-			ownFirst += s.OwnFirst
-			answersFirst += s.AnswersFirst
 			projected += s.Projected
 			cw += int64(s.CreditWait)
 			acquires += s.CreditAcquires
@@ -799,15 +752,9 @@ func (h *horizonSnapshot) outboundLine(set []int) string {
 	for _, v := range [][]float64{peak, blocked, busiest, creditWait} {
 		sort.Float64s(v)
 	}
-	// §4.12's choose (choose.go), printed only when an option moved an entry: own chunks and answers
-	// sent ahead of the head (X3 recommended, experimental; ANSWERS_FIRST an option).
-	chose := ""
-	if ownFirst > 0 || answersFirst > 0 {
-		chose = fmt.Sprintf("; chosen ahead of the head: own chunks %d, answers %d (X3 recommended, experimental)", ownFirst, answersFirst)
-	}
 	if len(set) == 1 {
 		return fmt.Sprintf("peak queued/peer %dKB; writer blocked %s, busiest peer %s",
-			int(quantile(peak, 0.5))>>10, msOf(quantile(blocked, 0.5)), msOf(quantile(busiest, 0.5))) + chose
+			int(quantile(peak, 0.5))>>10, msOf(quantile(blocked, 0.5)), msOf(quantile(busiest, 0.5)))
 	}
 	line := fmt.Sprintf("peak queued/peer p50 %dKB p90 %dKB; writer blocked/node p50 %s p90 %s, busiest peer p50 %s; cancelled at dispatch %d, HAVEs attached %d, reordered %d, projected %d",
 		int(quantile(peak, 0.5))>>10, int(quantile(peak, 0.9))>>10,
@@ -817,5 +764,5 @@ func (h *horizonSnapshot) outboundLine(set []int) string {
 		line += fmt.Sprintf("; credit waited/node p50 %s p90 %s, slots taken %d",
 			msOf(quantile(creditWait, 0.5)), msOf(quantile(creditWait, 0.9)), acquires)
 	}
-	return line + chose
+	return line
 }

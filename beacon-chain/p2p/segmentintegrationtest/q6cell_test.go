@@ -65,12 +65,11 @@ type q6Cell struct {
 	hose            *hoseKnobs
 	rebuilt         *rebuiltKnobs
 	pair            *pairState
-	das             *dasConfig
 	buildJoint      func(t *testing.T, m int) (wireArm, int)
 	build           func(t *testing.T, m int) (whole, segs wireArm, unit int)
 	segment         func(t *testing.T, wirePayload []byte, slot primitives.Slot) (wireArm, int)
-	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm
-	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm
+	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm
+	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm
 }
 
 // groupShape is one kind's group under SMSG_SEG_SHAPES: k data chunks and parity coded ones.
@@ -82,16 +81,15 @@ func (s groupShape) String() string { return fmt.Sprintf("%d+%d", s.k, s.parity)
 // shape.k data chunks, each ceil(len / k) bytes, the last shorter, and shape.parity Reed-Solomon
 // ones (SEGMENT_RS_CODE) if more than 0. The unit follows the payload's own length, so a payload
 // that compression grew by a few bytes keeps its K. A payload too short for k chunks of one
-// unit fails the test: its group would have fewer. Each frame carries its structured prefix if
-// prefix is set (putStructuredPrefixes), whatever the cell's ids.
-func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey, prefix bool) wireArm {
+// unit fails the test: its group would have fewer.
+func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey) wireArm {
 	t.Helper()
 	unit := (len(wirePayload) + shape.k - 1) / shape.k
 	var arm wireArm
 	if shape.parity > 0 {
-		arm = codedArmPrefixed(t, wirePayload, unit, shape.parity, slot, prefix)
+		arm = codedArm(t, wirePayload, unit, shape.parity, sk, slot)
 	} else {
-		arm = segmentedArmPrefixed(t, wirePayload, unit, sk, slot, prefix)
+		arm = segmentedArm(t, wirePayload, unit, sk, slot)
 	}
 	if len(arm.msgs) != shape.k+shape.parity || arm.completeAt() != shape.k {
 		t.Fatalf("a %d B payload cut %s: %d frames completing at %d", len(wirePayload), shape, len(arm.msgs), arm.completeAt())
@@ -471,16 +469,14 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	c.segment = segment
 	// segmentOne cuts a wire payload into one uncoded chunk, the phase arm's shape at
 	// SEGMENT_FIXED_COUNT=1, whatever this cell's cut: TestSmallMessages' votes when SMSG_SEG_KINDS
-	// names them beside a kind that segment cuts. Both put each frame's structured prefix on it if
-	// prefix is set, whatever the cell's ids: SMSG_SG_KINDS' frames, whose group seacast-go reads
-	// from it, need it beside the whole arm too.
-	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm {
-		return segmentedArmPrefixed(t, wirePayload, len(wirePayload), sk, slot, prefix)
+	// names them beside a kind that segment cuts.
+	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm {
+		return segmentedArm(t, wirePayload, len(wirePayload), sk, slot)
 	}
 	// segmentShaped cuts a wire payload to a shape of its own, whatever this cell's cut:
 	// TestSmallMessages' kinds under SMSG_SEG_SHAPES.
-	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm {
-		return shapedArm(t, wirePayload, slot, shape, sk, prefix)
+	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm {
+		return shapedArm(t, wirePayload, slot, shape, sk)
 	}
 	// build makes message m's wire forms and its segment size. Message 1 is the single-message
 	// cell's payload; each later message of a multi-message cell has its own content and slot,
@@ -528,7 +524,6 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	}
 	c.whole, c.segs, c.unit = c.build(t, 1)
 	c.pair = pairFromEnv(t)
-	c.das = dasFromEnv(t, c.arms)
 	if !needSegs {
 		return c
 	}
@@ -551,37 +546,6 @@ func (c q6Cell) variant(t *testing.T, armName string, rate int, oneWay time.Dura
 	arm, warm, unit := c.whole, c.warmWhole, 0
 	if armName != "whole" {
 		arm, warm, unit = c.segs, c.warmSegs, c.unit
-	}
-	var das *dasState
-	if c.das != nil {
-		// The column proxy's cells replace the payload's frames: the window is sized by a cell. On the
-		// whole arm its sidecars do, with no unit.
-		b := dasBuild(t, c.das, 1)
-		arm, unit = b.arm, c.das.cellBytes
-		if c.das.sidecars {
-			arm, unit = b.sideArm, 0
-		}
-		das = newDasState(t, c.das, n, meshGraphSeed(t))
-		das.tracers = make([]*dasTracer, n)
-		for i := range das.tracers {
-			das.tracers[i] = &dasTracer{}
-		}
-		if nodes := dasPullNodes(t, n); nodes != nil {
-			das.pull = make([]*dasPullTracer, n)
-			for i := range nodes {
-				das.pull[i] = &dasPullTracer{}
-			}
-		}
-		if c.das.payload {
-			if len(c.segs.msgs) == 0 {
-				t.Fatal("SEGMENT_DAS_PAYLOAD needs the segmented payload (the phase arm)")
-			}
-			das.payloadArm = c.segs
-		}
-		if c.das.rowsLive() {
-			dasBuildRows(t, b, c.das, meshGraphSeed(t)) // the rows' map, roots, forms and ids (das_rows_test.go)
-		}
-		das.newMessage(b)
 	}
 	frameBytes := 0
 	if len(arm.msgs) > 0 {
@@ -629,35 +593,6 @@ func (c q6Cell) variant(t *testing.T, armName string, rate int, oneWay time.Dura
 		uplinks:         nodeUplinks(meshLinks(t, n, rate)),
 		build:           c.build,
 		stagger:         staggerFromEnv(t),
-		das:             das,
-	}
-	if seacastGoPayloadOn(t) {
-		// SEGMENT_SEACASTGO_PAYLOAD: the payload's topic on seacast-go's node through its gossipsub binding
-		// (payload_seacastgo_test.go), on the phase arm's base of the payload-only cell. seacast-go's writer window is
-		// the arm's window: the hose would hold the hooks' data back, so it stays off.
-		seacastGoCheckCell(t, armName, c.das != nil, c.pair != nil)
-		v.payGo = newSeacastGoPath(t, n)
-		v.payGo.note(t, 1, arm)
-		v.hose = nil
-		t.Logf("      %s", seacastGoRoomLine(v.uplinks))
-		t.Logf("      seacast-go's source stripes (the binding's Stripe, SEGMENT_A_PHASE_SRC_CONNS): %v", v.payGo.stripe)
-		if v.payGo.stripeIgnored {
-			t.Logf("      SEGMENT_A_PHASE_SRC_CONNS is set but unused: Waggle has no stripe; the source pushes to its out-pushees")
-		}
-		binding := "gossipsub (the router's hooks)"
-		if v.payGo.waggle {
-			binding = "waggle (SEGMENT_SEACASTGO_WAGGLE: go-waggle's streams, the node's own relations)"
-		}
-		t.Logf("      seacast-go's binding: %s", binding)
-	}
-	if seacastPayloadOn(t) && armName == "phase" {
-		// SEGMENT_SEACAST_PAYLOAD: the payload's topic on SEACAST's path (payload_seacast_test.go), the payload-only
-		// cell's phase arm for now.
-		if c.das != nil {
-			t.Fatal("SEGMENT_SEACAST_PAYLOAD: the payload-only cell (run/pay.sh), not beside the columns")
-		}
-		v.payV2 = newPayloadPath(n)
-		v.payV2.note(t, 1, arm)
 	}
 	if c.phaseRFast > 0 {
 		// Node order is the link buckets' order, as the regime rule reads it.

@@ -276,7 +276,6 @@ type PublishOptions struct {
 	customKey     ProvideKey
 	local         bool
 	validatorData any
-	rebuilt       bool
 }
 
 type BatchPublishOptions struct {
@@ -403,7 +402,6 @@ func (t *Topic) validate(ctx context.Context, data []byte, opts ...PubOpt) (*Mes
 		ReceivedFrom:  t.p.host.ID(),
 		ValidatorData: pub.validatorData,
 		Local:         pub.local,
-		rebuilt:       pub.rebuilt,
 	}
 
 	select {
@@ -439,16 +437,6 @@ func WithReadiness(ready RouterReady) PubOpt {
 func WithLocalPublication(local bool) PubOpt {
 	return func(pub *PublishOptions) error {
 		pub.local = local
-		return nil
-	}
-}
-
-// WithRebuiltPublication marks a publication as chunks this node rebuilt after decoding, not chunks
-// it held before any peer: the writer's own-chunks rule (choose.go, protocol-v2 §4.12) leaves them
-// out. Nothing else reads it.
-func WithRebuiltPublication() PubOpt {
-	return func(pub *PublishOptions) error {
-		pub.rebuilt = true
 		return nil
 	}
 }

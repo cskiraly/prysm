@@ -99,38 +99,3 @@ func TestUploadByClass(t *testing.T) {
 		}
 	})
 }
-
-// TestSendLeavesSharedRPCUnwritten: a publish goes to every peer as one RPC, and the first peer's
-// writer reads its solicited flag while the router queues it for the next peer. Queuing it again
-// must not write the flag; the old unconditional write was a data race, which this test shows
-// only under -race. An answer, and a send that changes the flag, still set it.
-func TestSendLeavesSharedRPCUnwritten(t *testing.T) {
-	root := strings.Repeat("g", 32)
-	gs := &GossipSubRouter{p: &PubSub{}}
-	shared := testDataRPC(root, 0)
-	q1, q2 := newRpcQueue(4), newRpcQueue(4)
-	if !gs.doSendRPC(shared, "p1", q1, false) {
-		t.Fatal("send to p1 failed")
-	}
-	read := make(chan bool)
-	go func() {
-		r, err := q1.Pop(t.Context())
-		read <- err == nil && r.solicited // the writer's read
-	}()
-	if !gs.doSendRPC(shared, "p2", q2, false) {
-		t.Fatal("send to p2 failed")
-	}
-	if <-read {
-		t.Fatal("p1's writer read a publish as an answer")
-	}
-
-	ans := testDataRPC(root, 1)
-	gs.sendingSolicited = true
-	if !gs.doSendRPC(ans, "p1", q1, false) || !ans.solicited {
-		t.Fatalf("answer solicited %v, want true", ans.solicited)
-	}
-	gs.sendingSolicited = false
-	if !gs.doSendRPC(ans, "p2", q2, false) || ans.solicited {
-		t.Fatalf("resent as a push, solicited %v, want false", ans.solicited)
-	}
-}

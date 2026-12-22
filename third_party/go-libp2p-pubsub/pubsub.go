@@ -105,11 +105,6 @@ type PubSub struct {
 	// Preprocess and validation, and again when validation finishes (WithSpecV05's D′: a chunk of a
 	// group past its lifetime is ignored). processLoop goroutine.
 	admitMsg func(*Message) bool
-	// onVerdict, when set, hears each non-local message's validation verdict (seacast_accept.go).
-	onVerdict func(src peer.ID, msg *Message, result ValidationResult)
-	// admitUnsubscribed, when set, admits a received message on a topic we neither subscribe to nor
-	// relay (seacast_want.go: the sampler's answers). processLoop goroutine.
-	admitUnsubscribed func(m *pb.Message, from peer.ID) bool
 	// expiry holds the ids past their deadline (deadline.go): refused at ingress and when
 	// validation finishes, and filtered by the writer.
 	expiry expirySet
@@ -118,12 +113,6 @@ type PubSub struct {
 	// writersBlocked counts the writer goroutines inside a stream write: the hose estimate's
 	// sign that the transport, not the node, is the bottleneck.
 	writersBlocked atomic.Int64
-	// repairWritten, when set, hears each written RPC that carries rebuilt chunks (repairobs.go).
-	// Writer goroutines.
-	repairWritten func(to peer.ID, n int, at time.Time)
-	// repairPopped, when set, hears each pop of an RPC that carries rebuilt chunks (repairobs.go).
-	// Each peer queue holds a copy.
-	repairPopped func(to peer.ID, fate RepairFate, n int, waited time.Duration)
 	// reads counts what the inbound stream readers took from their streams (readcount.go).
 	reads readCounter
 
@@ -221,9 +210,8 @@ type PubSub struct {
 	// sendDelay, when set (test-only F2b injection, measurement-plan section 15), stalls this
 	// node's outbound writer per RPC, so its rpcQueue backs up and overflows through the
 	// normal doDropRPC path -- real queue pressure from a slow drain, not a probabilistic
-	// strip (that is F2a). Models a node whose send path cannot keep up. Atomic, in nanoseconds: a fixture
-	// may set it after the network is up (seacast_probewrite_test.go).
-	sendDelay atomic.Int64
+	// strip (that is F2a). Models a node whose send path cannot keep up.
+	sendDelay time.Duration
 	// readDelay, when set (E7 slow-reader injection), elapses before each inbound read.
 	readDelay time.Duration
 
@@ -327,8 +315,6 @@ type Message struct {
 	ReceivedFrom  peer.ID
 	ValidatorData any
 	Local         bool
-	// rebuilt marks a publication of chunks this node rebuilt (WithRebuiltPublication).
-	rebuilt bool
 }
 
 func (m *Message) GetFrom() peer.ID {
@@ -373,21 +359,11 @@ type RPC struct {
 	// solicited marks an IWANT answer: the peer asked for these frames after any bitmap it
 	// sent, so the dispatch-time cancel and projection leave them alone (havebitmap.go).
 	solicited bool
-	// own marks a push of chunks this node published and did not rebuild (choose.go, §4.12's
-	// own_chunk), set at enqueue; never an answer.
-	own bool
-	// repair marks a push of chunks this node rebuilt (§4.6's push_rebuilt), set by the router before it
-	// enqueues it; the writer counts the frames written (OutboundStat.RepairFrames). Measurement only.
-	repair bool
-	// queuedAt is when a peer queue took a repair RPC, with WithRepairPopped only. Measurement only.
-	queuedAt time.Time
 	// asks is every ask id the writer writes with this RPC, lost ones included, for v0.5's E
 	// (specv05.go): set by the writer as it pops the RPC, read at the write. lostOnly marks an RPC
 	// whose asks a class loss took entirely: reported at the write, then nothing is written.
 	asks     []string
 	lostOnly bool
-	// done, if set, is told the outcome of the RPC's write (HookHandle.Send).
-	done func(error)
 }
 
 func (rpc *RPC) From() peer.ID {
@@ -1197,7 +1173,6 @@ func (p *PubSub) handlePendingPeers() {
 		rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 		rpcQueue.credits = p.dispatchCredits
 		rpcQueue.hose, rpcQueue.peer = p.hose, pid
-		rpcQueue.repairPopped = p.repairPopped
 		if p.queueHooks != nil {
 			p.queueHooks(rpcQueue)
 		}
@@ -1217,7 +1192,6 @@ func (p *PubSub) clearPeerFromTopicsState(pid peer.ID) {
 	for t := range p.partialInterest {
 		p.clearPartialInterest(t, pid)
 	}
-	watcher, _ := p.rt.(subscriptionWatcher)
 	for t, tmap := range p.topics {
 		if _, ok := tmap[pid]; ok {
 			delete(tmap, pid)
@@ -1225,9 +1199,6 @@ func (p *PubSub) clearPeerFromTopicsState(pid peer.ID) {
 				delete(p.topics, t)
 			}
 			p.notifyLeave(t, pid)
-			if watcher != nil {
-				watcher.peerSubscribed(pid, t, false)
-			}
 		}
 	}
 }
@@ -1269,7 +1240,6 @@ func (p *PubSub) handleDeadPeers() {
 			rpcQueue := newRpcQueue(p.peerOutboundQueueSize)
 			rpcQueue.credits = p.dispatchCredits
 			rpcQueue.hose, rpcQueue.peer = p.hose, pid
-			rpcQueue.repairPopped = p.repairPopped
 			if p.queueHooks != nil {
 				p.queueHooks(rpcQueue)
 			}
@@ -1721,7 +1691,6 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 		}
 	}
 
-	watcher, _ := p.rt.(subscriptionWatcher)
 	for _, subopt := range subs {
 		t := subopt.GetTopicid()
 
@@ -1747,9 +1716,6 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 					peer := rpc.from
 					topic.sendNotification(PeerEvent{PeerJoin, peer})
 				}
-				if watcher != nil {
-					watcher.peerSubscribed(rpc.from, t, true)
-				}
 			}
 		} else {
 			// subscribe=false with partial flags set is a peer telling us it wants partial
@@ -1768,9 +1734,6 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 					delete(p.topics, t)
 				}
 				p.notifyLeave(t, rpc.from)
-				if watcher != nil {
-					watcher.peerSubscribed(rpc.from, t, false)
-				}
 			}
 		}
 	}
@@ -1789,17 +1752,8 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 
 	case AcceptAll:
 		var toPush []*Message
-		claimer, _ := p.rt.(messageClaimer)
 		for _, pmsg := range rpc.GetPublish() {
-			if claimer != nil && claimer.claimed(pmsg.GetTopic()) {
-				// The router's hooks run the topic (RouterHooks): they take the message once the
-				// checks before the seen cache pass it.
-				if p.vetMessage(&Message{Message: pmsg, ReceivedFrom: rpc.from}) {
-					claimer.claimMessage(rpc.from, pmsg)
-				}
-				continue
-			}
-			if !(p.subscribedToMsg(pmsg) || p.canRelayMsg(pmsg) || (p.admitUnsubscribed != nil && p.admitUnsubscribed(pmsg, rpc.from))) {
+			if !(p.subscribedToMsg(pmsg) || p.canRelayMsg(pmsg)) {
 				p.logger.Debug("received message in topic we didn't subscribe to; ignoring message")
 				continue
 			}
@@ -1839,31 +1793,6 @@ func DefaultPeerFilter(pid peer.ID, topic string) bool {
 // shouldPush filters a message before validating and pushing it
 // It returns true if the message can be further validated and pushed
 func (p *PubSub) shouldPush(msg *Message) bool {
-	if !p.vetMessage(msg) {
-		return false
-	}
-
-	// have we already seen and validated this message?
-	src := msg.ReceivedFrom
-	id := p.idGen.ID(msg)
-	if p.seenMessage(id) {
-		p.tracer.DuplicateMessage(msg)
-		if gs, ok := p.rt.(*GossipSubRouter); ok {
-			gs.underReportNote(src, id)
-			gs.discloseTraded(src, id)
-			gs.noteDuplicate(id, src)
-			gs.seacastAckDuplicate(id, src) // the hose's acknowledgement off the path; on it, the path's own
-		}
-		return false
-	}
-
-	return true
-}
-
-// vetMessage is shouldPush's checks before the seen cache: the blacklists, the signing policy, and
-// a message that claims to be the node's own. A message on a topic the router's hooks claim passes
-// them before the hooks take it.
-func (p *PubSub) vetMessage(msg *Message) bool {
 	src := msg.ReceivedFrom
 	// reject messages from blacklisted peers
 	if p.blacklist.Contains(src) {
@@ -1890,6 +1819,19 @@ func (p *PubSub) vetMessage(msg *Message) bool {
 	if peer.ID(msg.GetFrom()) == self && src != self {
 		p.logger.Debug("dropping message claiming to be from self but forwarded from peer", "peer", src)
 		p.tracer.RejectMessage(msg, RejectSelfOrigin)
+		return false
+	}
+
+	// have we already seen and validated this message?
+	id := p.idGen.ID(msg)
+	if p.seenMessage(id) {
+		p.tracer.DuplicateMessage(msg)
+		if gs, ok := p.rt.(*GossipSubRouter); ok {
+			gs.underReportNote(src, id)
+			gs.discloseTraded(src, id)
+			gs.noteDuplicate(id, src)
+			gs.hoseAckDuplicate(id, src)
+		}
 		return false
 	}
 
