@@ -220,9 +220,9 @@ type smallConfig struct {
 	sgStripe                                                 int             // SMSG_SG_STRIPE_MBPS: the uplink at which a source stripes, in bits per second (-1: none does)
 	sgPace                                                   int             // SMSG_SG_GOSSIP_PACE: their nodes' ticks a heartbeat in place of SEGMENT_GOSSIP_PACE's (0: that one's)
 	sgWoof                                                   bool            // SMSG_SG_WOOF: the aggregates on seacast-go configured as WOOF (smallSGWoof)
-	sgSeacast                                                *smallSGSeacast // SMSG_SG_R: the SEACAST row's push degrees beside the whole arm (smallsgseacast_test.go)
 	sgWoofPush, sgWoofDelay                                  time.Duration   // SMSG_SG_WOOF_PUSH_PHASE_MS, SMSG_SG_WOOF_REQUEST_DELAY_MS: network 2's timings (0: network 3's)
 	sgSukun                                                  bool            // SMSG_WOOF_ENGINE=sukunrt: the WOOF arm's aggregates on sukunrt's go-waggle woof package (smallsgsukun_test.go)
+	sgSukunStop                                              bool            // SMSG_WOOF_STOPFETCH=1: that package's StopFetching on a covered aggregate (smallsgsukunstop_test.go)
 	order                                                    map[string]bool // SMSG_ORDER: the background kinds whose arrivals each node records (smallorder_test.go)
 	orderDump                                                string          // SMSG_ORDER_DUMP: the file those arrivals are appended to each slot, "" none
 	hdrKind                                                  string          // SMSG_SEG_HEADER's kind: the seg kind's headers, "" none
@@ -476,9 +476,7 @@ func TestSmallMessages(t *testing.T) {
 		t.Logf("%s", tiersLine(tiers))
 	}
 	rate := envMbps("SEGMENT_UP_MBPS", defaultRate)
-	// A shape with parity (SMSG_SEG_SHAPES) is a coded group of the slot test's own, which SEGMENT_RS_CODE codes beside
-	// an arm without SEGMENT_PARITY; smallSegShapesFromEnv checks the shapes below.
-	cell := q6CellFromEnvShaped(t, segShapesCoded(os.Getenv("SMSG_SEG_SHAPES")))
+	cell := q6CellFromEnv(t)
 	if len(cell.arms) != 1 || (cell.arms[0] != "whole" && cell.arms[0] != "phase") {
 		t.Fatalf("SEGMENT_ARMS must be one arm, whole or phase, got %v", cell.arms)
 	}
@@ -2732,9 +2730,6 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		if l := sg.woofSetup(); l != "" {
 			t.Logf("      %s", l)
 		}
-		if sg.seacast != nil { // a node's settings at push degree 0, for the row's line
-			t.Logf("      %s", sg.seacastSetup(v.uplinks, sg.cp.nodeConfig(0, 0, 0)))
-		}
 		if l := sg.stripeLine(v.uplinks); l != "" {
 			t.Logf("      %s", l)
 		}
@@ -2750,12 +2745,9 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	// subscriptions, and the counts over every partition's goroutines.
 	// SMSG_TIMELINE_MS (smalltimeline_test.go): the slots' traffic and arrivals over time, counted by each node's
 	// tracer; set before any bubble runs.
-	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts, sg.timelineExtra())
+	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts)
 	for i := range own {
 		own[i].tl = tl
-	}
-	if tl != nil && pn != nil {
-		partCfg.LinkTap = tl.link // each node's access link, as it carries the packets
 	}
 	cpus := make([]*smallCPU, n)
 	views := make([]smallNodeView, n)

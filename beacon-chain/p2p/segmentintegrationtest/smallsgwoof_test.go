@@ -80,7 +80,11 @@ func smallSGWoofFromEnv(t *testing.T, cfg *smallConfig, names string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.sgWoof, cfg.sgWoofPush, cfg.sgWoofDelay, cfg.sgSukun = on, times.push, times.delay, sukun
+	stop, err := smallSGSukunStopCheck(os.Getenv, sukun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.sgWoof, cfg.sgWoofPush, cfg.sgWoofDelay, cfg.sgSukun, cfg.sgSukunStop = on, times.push, times.delay, sukun, stop
 }
 
 // smallSGWoofTimes is network 2's timings: EIP-8529's PUSH_PHASE (push) and REQUEST_DELAY (delay). Zero is network 3's.

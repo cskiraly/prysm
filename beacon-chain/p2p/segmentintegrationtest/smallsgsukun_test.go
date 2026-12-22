@@ -90,10 +90,12 @@ func smallSGSukunConfig(times smallSGWoofTimes, genesis time.Time, slot time.Dur
 	return c
 }
 
-// smallSGSukunResults is where an App's checks answer: the node's woof.Woof.
+// smallSGSukunResults is where an App's checks answer, and where SMSG_WOOF_STOPFETCH's rule calls: the node's
+// woof.Woof.
 type smallSGSukunResults interface {
 	HeaderResult(req woof.HeaderRequest, res woof.Result, root woof.Root)
 	AggregateResult(req woof.AggregateRequest, valid bool)
+	smallSGSukunStopper
 }
 
 // smallSGSukun is the engine's state: each aggregate's id, header, proof and proof_chunks_root, made before any node
@@ -124,6 +126,8 @@ type smallSGSukun struct {
 	sentMsgs, sentBytes, recvMsgs, recvBytes [woof.NumKinds]atomic.Int64
 	foreign, headerChecks, badHeaders        atomic.Int64
 	aggChecks, badProofs, delivered          atomic.Int64
+	// sf is SMSG_WOOF_STOPFETCH's rule (smallsgsukunstop_test.go), nil without the knob.
+	sf *smallSGSukunStop
 }
 
 // newSmallSGSukun makes the engine's aggregates from the cell's chunks (chunks, message k's under the seacast-go cut;
@@ -223,20 +227,10 @@ func (sk *smallSGSukun) message(i int, sent bool, id woof.AggregateID, kind woof
 			tap.tracer.ExternalRecv(size, chunk, false)
 		}
 	}
-	var tl *smallTimeline // the slot timeline: a metadata message as control, a chunk message of a known id as data
-	if tap.own != nil {
-		tl = tap.own.tl
-	}
-	if !chunk {
-		tl.externalCtl(i, 0, int64(size), sent) // woof_meta, the engine's one control type (timelineExtra)
-	}
 	k, ok := sk.idOf[id]
 	if !ok {
 		sk.foreign.Add(1)
 		return
-	}
-	if chunk {
-		tl.externalData(i, tap.kind[k], int64(size), sent)
 	}
 	switch {
 	case sent && chunk:
@@ -289,6 +283,9 @@ func (sk *smallSGSukun) publish(k, pub int) error {
 		return err
 	}
 	sk.admitted[k].Store(true)
+	if sk.sf != nil { // the publisher holds its own aggregate
+		sk.sf.hold(pub, k, sk.ids, sk.nodes[pub])
+	}
 	return nil
 }
 
@@ -319,6 +316,9 @@ func (a *smallSGSukunApp) VerifyHeader(req woof.HeaderRequest) {
 		return
 	}
 	a.res.HeaderResult(req, woof.Accept, a.sk.roots[k])
+	if a.sk.sf != nil {
+		a.sk.sf.header(a.i, k, a.sk.ids, a.res)
+	}
 }
 
 func (a *smallSGSukunApp) VerifyAggregate(req woof.AggregateRequest) {
@@ -333,6 +333,9 @@ func (a *smallSGSukunApp) VerifyAggregate(req woof.AggregateRequest) {
 		a.sk.delivered.Add(1)
 	}
 	a.res.AggregateResult(req, true)
+	if a.sk.sf != nil {
+		a.sk.sf.hold(a.i, k, a.sk.ids, a.res)
+	}
 }
 
 // label is the engine's name in the cell's lines: the author's at the recommended values, and the timings named
@@ -369,15 +372,20 @@ func (sk *smallSGSukun) kindsLine() string {
 // setupLine is the engine's settings for the cell's setup lines.
 func (sk *smallSGSukun) setupLine() string {
 	c := smallSGSukunConfig(sk.times, time.Time{}, sk.slot)
+	stop := "" // the line without SMSG_WOOF_STOPFETCH is the earlier cells' to the byte
+	if sk.sf != nil {
+		stop = "; SMSG_WOOF_STOPFETCH: a node calls the package's StopFetching on an aggregate whose votes a held aggregate " +
+			"of its committee covers (EIP-8529's MAY), when it comes to hold the covering one and at the covered one's header"
+	}
 	return fmt.Sprintf("%s: PUSH_PEERS %d, PUSH_PHASE %v, ANNOUNCE_INTERVAL %v, MAX_REQUESTS_PER_PEER %d, REQUEST_DELAY %v, "+
 		"REQUEST_TIMEOUT %v + %v a byte, serve limit %d, buffered messages a header check %d, slots of %v from the cell's first, "+
 		"inclusion delay %d, clock disparity %v; the package's queue to a peer %d; go-waggle in its default stream mode (a "+
 		"node sends on the streams its peers open, as the package's own tests run it; network 3's binding runs in the "+
 		"outbound mode); headers and aggregates accepted at once; "+
 		"no aggregate rule (pq-silver's isn't EIP-8529's); the package draws from its own source, seeded by the runtime, so two "+
-		"runs of one seed can differ in the aggregates' timings",
+		"runs of one seed can differ in the aggregates' timings%s",
 		sk.label(), c.PushPeers, c.PushPhase, c.AnnounceInterval, c.MaxRequestsPerPeer, c.RequestDelay, c.RequestTimeout,
-		c.RequestTimeoutPerByte, c.ServeLimit, c.MaxBuffered, c.SlotDuration, c.InclusionDelay, c.ClockDisparity, woof.SendQueueSize)
+		c.RequestTimeoutPerByte, c.ServeLimit, c.MaxBuffered, c.SlotDuration, c.InclusionDelay, c.ClockDisparity, woof.SendQueueSize, stop)
 }
 
 // smallSGSukunPairs is the (node, aggregate) pairs of the aggregates published and admitted: delivered, and the
@@ -494,6 +502,10 @@ func (sk *smallSGSukun) line(s, links, up int, published, refused, routed int64,
 		}
 		return strings.Join(parts, ", ")
 	}
+	stop := "" // the line without SMSG_WOOF_STOPFETCH is the earlier cells' to the byte
+	if sk.sf != nil {
+		stop = sk.sf.line(sk.msgs)
+	}
 	return fmt.Sprintf("sukunrt's woof, slot %d (counts since setup, over every node): links %d of %d up at setup; publishes %d, "+
 		"refused %d; delivered pairs %d of %d (of the admitted publishes), undelivered: heard of it at least %v before the "+
 		"slot's end and received no chunk %d (where 678's stall lands: a peer the package added after its announcement, or one "+
@@ -503,12 +515,12 @@ func (sk *smallSGSukun) line(s, links, up int, published, refused, routed int64,
 		"aggregates checked %d (proof not the published one %d), messages "+
 		"about an id not of the cell %d; delivered on the kinds' gossipsub topics %d; sent %s; received %s; pushed %d, served "+
 		"%d, requests sent %d, ignored %d, expired %d; chunks received %d, duplicates %d (%d B), duplicate headers %d; "+
-		"announces to a peer with every chunk %d; completed %d, invalid %d; rejects: %s; ignores: %s",
+		"announces to a peer with every chunk %d; completed %d, invalid %d; rejects: %s; ignores: %s%s",
 		s+1, up, links, published, refused, p.delivered, p.pairs, sk.stallAfter(), p.heardNoChunk, p.heardRecent, p.someChunks, p.unheard,
 		sk.headerChecks.Load(), sk.badHeaders.Load(), sk.aggChecks.Load(), sk.badProofs.Load(), sk.foreign.Load(), routed,
 		kinds(&sk.sentMsgs, &sk.sentBytes), kinds(&sk.recvMsgs, &sk.recvBytes), st.Pushed, st.Served, st.RequestsSent,
 		st.RequestsIgnored, st.RequestExpiries, st.ChunksReceived, st.DuplicateChunks, st.DuplicateChunkBytes,
-		st.DuplicateHeaders, st.AnnouncesToComplete, st.Completed, st.Invalid, reasons(st.Rejects), reasons(st.Ignores))
+		st.DuplicateHeaders, st.AnnouncesToComplete, st.Completed, st.Invalid, reasons(st.Rejects), reasons(st.Ignores), stop)
 }
 
 // TestSmallSGSukunCheck: SMSG_WOOF_ENGINE runs only as sukunrt, only in the WOOF arm's cell, and never with a knob that
@@ -582,6 +594,8 @@ func (r *smallSGSukunResultsRec) HeaderResult(_ woof.HeaderRequest, res woof.Res
 func (r *smallSGSukunResultsRec) AggregateResult(_ woof.AggregateRequest, valid bool) {
 	r.aggs = append(r.aggs, valid)
 }
+
+func (r *smallSGSukunResultsRec) StopFetching(woof.AggregateID) {}
 
 // TestSmallSGSukunApp: each aggregate is the cell's message, with one aggregator a message and the message's slot; its
 // proof is the cut's chunks in order and its root the package's; the App accepts the aggregate's own header and proof,
