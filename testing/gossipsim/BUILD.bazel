@@ -6,7 +6,6 @@ go_library(
     srcs = [
         "geo.go",
         "links.go",
-        "netdump.go",
         "network.go",
         "partition.go",
         "payload.go",

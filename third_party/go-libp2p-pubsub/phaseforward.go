@@ -73,11 +73,6 @@ type phaseForwarding struct {
 	meshless      bool
 	announceWidth int
 
-	// allJoined widens a forwarding node's announce beyond the mesh: each message it forwards is
-	// also offered, at forward time, to every joined topic peer outside the mesh not known to hold
-	// it, while the push and its holder decay stay on the mesh (WithPhaseAnnounceAllJoined).
-	allJoined bool
-
 	// Selection policy for the pushed subset (design-space §13 nomenclature). Default is
 	// sel=rank: the per-(message, peer) hash, blind to need with no floor on a receiver's
 	// per-segment push in-degree. sel=rr rotates a deterministic peer order by a per-router
@@ -439,69 +434,10 @@ func WithPhaseMeshless(announceWidth int) Option {
 		if announceWidth < 0 {
 			return fmt.Errorf("announce width must be non-negative")
 		}
-		if gs.phaseForward.allJoined {
-			return fmt.Errorf("the meshless phase excludes announce to all joined")
-		}
 		gs.phaseForward.meshless = true
 		gs.phaseForward.announceWidth = announceWidth
 		return nil
 	}
-}
-
-// WithPhaseAnnounceAllJoined widens a forwarding node's announce relation to every joined topic
-// peer: each message it forwards is offered at once, as the phase's immediate IHAVE, to the joined
-// gossipsub peers outside the mesh too, unless they are known to hold it. The push, its candidates
-// and its holder decay stay on the mesh, so only who learns of the message changes (SEACAST
-// protocol-v2.md §4.4's announce_extra under ALL_JOINED, which takes no colour: the link filter
-// colours mesh links only, and a peer outside the mesh is in no push relation). The publisher's own
-// messages keep their source policy. Unlike WithPhaseMeshless, which also moves the push off the
-// mesh. Requires WithPhaseForwarding; excludes WithPhaseMeshless.
-func WithPhaseAnnounceAllJoined() Option {
-	return func(ps *PubSub) error {
-		gs, ok := ps.rt.(*GossipSubRouter)
-		if !ok {
-			return fmt.Errorf("announce to all joined requires a gossipsub router")
-		}
-		if gs.phaseForward == nil {
-			return fmt.Errorf("announce to all joined requires WithPhaseForwarding first")
-		}
-		if gs.phaseForward.meshless {
-			return fmt.Errorf("announce to all joined excludes the meshless phase")
-		}
-		gs.phaseForward.allJoined = true
-		return nil
-	}
-}
-
-// joinedOffers returns the joined topic peers outside the mesh to offer mid at forward time,
-// rank-ordered like the push: gossipsub-capable, at or above the gossip threshold, not direct, not
-// the sender or the message's author, and not known to hold mid (an IDONTWANT or HAVE, or an
-// announce when announce holders are on). The link filter does not apply: it colours mesh links.
-func (pf *phaseForwarding) joinedOffers(gs *GossipSubRouter, mid string, csum checksum, mesh map[peer.ID]struct{}, joined map[peer.ID]peerTopicState, from, author peer.ID) []peer.ID {
-	var out []peer.ID
-	for p := range joined {
-		if _, inMesh := mesh[p]; inMesh || p == from || p == author {
-			continue
-		}
-		if _, direct := gs.direct[p]; direct {
-			continue
-		}
-		if !gs.feature(GossipSubFeatureMesh, gs.peers[p]) || gs.score.Score(p) < gs.gossipThreshold {
-			continue
-		}
-		if _, held := gs.unwanted[p][csum]; held || gs.announcedHolder(mid, p) {
-			continue
-		}
-		out = append(out, p)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		ri, rj := phaseRank(mid, out[i]), phaseRank(mid, out[j])
-		if ri != rj {
-			return ri > rj
-		}
-		return out[i] > out[j]
-	})
-	return out
 }
 
 // PhaseSourceMode selects the source-side staggering policy.
@@ -987,19 +923,13 @@ func (pf *phaseForwarding) trim(gs *GossipSubRouter, mid string, csum checksum, 
 	return pf.trimTopic(gs, "", mid, csum, gmap, tosend, fromSelf)
 }
 
-// trimTopic is trimDegree at topic's push degree (degreeFor).
+// trimTopic caps the mesh members of tosend at max(0, degree - knownHolders), where degree
+// is topic's push degree (degreeFor), removing the over-budget ones and returning them,
+// rank-ordered, so the caller can announce to them instead. Peers outside the mesh set
+// (direct and floodsub peers) are never trimmed. fromSelf applies the source policy: it may
+// widen the push (WidePush), and the caller narrows or defers the returned announce list per
+// srcMode; a held peer is never pushed.
 func (pf *phaseForwarding) trimTopic(gs *GossipSubRouter, topic, mid string, csum checksum, gmap map[peer.ID]struct{}, tosend map[peer.ID]struct{}, fromSelf bool) []peer.ID {
-	return pf.trimDegree(gs, mid, csum, gmap, tosend, fromSelf, pf.degreeFor(topic))
-}
-
-// trimDegree caps the mesh members of tosend at max(0, degree - knownHolders), where degree is
-// the base push degree given: a topic's (trimTopic, trim), or an object type's R_NODE on
-// SEACAST's path (seacast.go). It removes the over-budget ones and returns them, rank-ordered,
-// so the caller can announce to them instead. Peers outside the mesh set (direct and floodsub
-// peers) are never trimmed. fromSelf applies the source policy: it may widen the push
-// (WidePush), and the caller narrows or defers the returned announce list per srcMode; a held
-// peer is never pushed.
-func (pf *phaseForwarding) trimDegree(gs *GossipSubRouter, mid string, csum checksum, gmap map[peer.ID]struct{}, tosend map[peer.ID]struct{}, fromSelf bool, base int) []peer.ID {
 	holders := 0
 	if !pf.fixedBudget {
 		for p := range gmap {
@@ -1010,7 +940,7 @@ func (pf *phaseForwarding) trimDegree(gs *GossipSubRouter, mid string, csum chec
 			}
 		}
 	}
-	degree := base
+	degree := pf.degreeFor(topic)
 	if fromSelf && pf.srcMode == PhaseSourceWidePush {
 		degree = pf.srcDegree
 	} else if fromSelf && pf.srcPushDegree > 0 {
@@ -1476,37 +1406,6 @@ func WithIWantDiscipline(window time.Duration) Option {
 	}
 }
 
-// WithAskUplink scales the ask window by this node's own uplink (protocol-v2 §4.13): IWANT_WINDOW
-// times max(1, askUplink / uplink), so it is the discipline's window at askUplink and above and
-// stretches in proportion below it (five times at a fifth). Every reader of the window is scaled; a
-// topic's own ask wait (WithIWantTopicWindow) is not, and the promise is WithIHaveCommitmentPark's
-// own figure and does not change. Requires WithIWantDiscipline first; uplink and askUplink in bits
-// per second.
-func WithAskUplink(askUplink, uplink int64) Option {
-	return func(ps *PubSub) error {
-		gs, ok := ps.rt.(*GossipSubRouter)
-		if !ok || gs.iwantWindow <= 0 {
-			return fmt.Errorf("ask scaling requires WithIWantDiscipline first")
-		}
-		if askUplink <= 0 || uplink <= 0 {
-			return fmt.Errorf("ask scaling needs positive uplinks")
-		}
-		if scale := float64(askUplink) / float64(uplink); scale > 1 {
-			gs.iwantWindow = time.Duration(float64(gs.iwantWindow) * scale)
-		}
-		return nil
-	}
-}
-
-// AskWindow is the node's ask window (IWANT_WINDOW, after any ask scaling); 0 without the
-// discipline. Set at construction, so safe to read from any goroutine afterwards.
-func (p *PubSub) AskWindow() time.Duration {
-	if gs, ok := p.rt.(*GossipSubRouter); ok {
-		return gs.iwantWindow
-	}
-	return 0
-}
-
 // WithIWantTopicWindow gives the topics that fn accepts their own ask wait in place of
 // WithIWantDiscipline's window. An id takes its topic's wait when an IHAVE that names it
 // reaches the ask decision. That wait then governs everything the window governs for the id:
@@ -1635,7 +1534,7 @@ func (gs *GossipSubRouter) tailHedgeMid(mid string) int {
 		if gs.peerParkedFor(p, mid) {
 			continue
 		}
-		if !gs.requestAllowed(p, gs.offerTopic[mid], mid) {
+		if gs.requestGate != nil && !gs.requestGate.Allow(p, gs.offerTopic[mid], mid) {
 			continue
 		}
 		cands = append(cands, p)
@@ -1784,7 +1683,7 @@ func WithSendDelay(d time.Duration) Option {
 		if d <= 0 {
 			return fmt.Errorf("send delay must be positive")
 		}
-		ps.sendDelay.Store(int64(d))
+		ps.sendDelay = d
 		return nil
 	}
 }
@@ -2131,7 +2030,6 @@ func (gs *GossipSubRouter) clearIWantBudgetFor(mid string) {
 	if gs.iwantPromised != nil {
 		delete(gs.iwantPromised, mid)
 	}
-	gs.seacastAsksClosed(mid) // delivered: no ask of it is open any more
 	if gs.pullOutstanding != nil {
 		delete(gs.pullOutstanding, mid)
 		gs.redrivePulls()
@@ -2246,11 +2144,7 @@ func (gs *GossipSubRouter) promiseDue(mid string, from peer.ID, promisedAt, deci
 		}
 	}
 	gs.notePromiseBreak(mid, from)
-	// The ask's record outlives a broken promise until its window has run: the asker moves on only by
-	// the window (protocol-v2 §4.13, protocol.md §6.1: promise_due leaves asked_at alone). With the
-	// window shorter than the promise, as at every uplink without ask scaling, it has always run by
-	// now.
-	if at, ok := gs.iwantAsked[mid]; ok && at.Equal(decidedAt) && time.Since(at) >= gs.iwantWindow {
+	if at, ok := gs.iwantAsked[mid]; ok && at.Equal(decidedAt) {
 		delete(gs.iwantAsked, mid)
 		if gs.iwantCount != nil {
 			delete(gs.iwantCount, mid)
@@ -2265,7 +2159,6 @@ func (gs *GossipSubRouter) promiseDue(mid string, from peer.ID, promisedAt, deci
 // notePromiseBreak charges peer p for an unserved ask of mid (its promise deadline elapsed
 // undelivered), parking it once its breaks reach parkK. No-op when enforcement is off.
 func (gs *GossipSubRouter) notePromiseBreak(mid string, p peer.ID) {
-	gs.seacastAskClosed(p, mid) // the ask closed unanswered: p may be asked again (seacast_ask.go)
 	if gs.iwantPromised == nil {
 		return
 	}
@@ -2278,7 +2171,6 @@ func (gs *GossipSubRouter) notePromiseBreak(mid string, p peer.ID) {
 	if gs.parkBreaksCtr != nil {
 		gs.parkBreaksCtr.Add(1)
 	}
-	gs.observePull("break", p, mid)
 	if gs.parkGroups != nil {
 		gs.noteGroupBreak(mid, p)
 		return
@@ -2291,7 +2183,6 @@ func (gs *GossipSubRouter) notePromiseBreak(mid string, p peer.ID) {
 			}
 		}
 		gs.parkedUntil[p] = time.Now().Add(gs.parkTTL)
-		gs.observePull("park", p, mid)
 	}
 }
 
@@ -2370,31 +2261,6 @@ func WithIHaveCommitmentPark(k int, promise, ttl time.Duration, breaks, parks *a
 		gs.parkBreaksCtr = breaks
 		gs.parksCtr = parks
 		return nil
-	}
-}
-
-// WithPullObserver hands fn this router's commitment events, for a trace of one node's pulls (the
-// harness's SEGMENT_PULL_TRACE): "break", an ask of mid to p closed unanswered at its promise;
-// "park", p parked or its park extended (for mid's group when parking is per group); "drop", an
-// announcement of mid by a parked p ignored at receipt; "parked", an announcement of mid by a
-// parked p not asked now; "lrarm", the last resort armed for mid (no peer); "lrask", its ask of
-// mid sent to p. An instrument: it changes nothing. fn runs on the router's goroutine and must not
-// block.
-func WithPullObserver(fn func(kind string, p peer.ID, mid string)) Option {
-	return func(ps *PubSub) error {
-		gs, ok := ps.rt.(*GossipSubRouter)
-		if !ok {
-			return fmt.Errorf("pull observer requires a gossipsub router")
-		}
-		gs.pullObs = fn
-		return nil
-	}
-}
-
-// observePull reports a commitment event to WithPullObserver's fn, if one is set.
-func (gs *GossipSubRouter) observePull(kind string, p peer.ID, mid string) {
-	if gs.pullObs != nil {
-		gs.pullObs(kind, p, mid)
 	}
 }
 
@@ -3059,7 +2925,6 @@ func (gs *GossipSubRouter) sweepOffers() {
 			delete(gs.offerVouched, root)
 		}
 	}
-	var retry []string
 	for mid, peers := range gs.offerTable {
 		for p, at := range peers {
 			if time.Since(at) >= offerTTL {
@@ -3068,18 +2933,10 @@ func (gs *GossipSubRouter) sweepOffers() {
 				if gs.v05LastResort() {
 					gs.dropOrder(mid, p)
 				}
-				if gs.seacastOfferDropped(p, mid) {
-					retry = append(retry, mid) // its ask went with the offer (F13): ask another announcer
-				}
 			}
 		}
 		if len(peers) == 0 {
 			gs.clearOffers(mid)
-		}
-	}
-	for _, mid := range retry {
-		if !gs.haveSeen(mid) {
-			gs.retryOfferedPull(mid)
 		}
 	}
 }
@@ -3087,59 +2944,44 @@ func (gs *GossipSubRouter) sweepOffers() {
 // retryOfferedPull runs on the router goroutine one window after an ask was granted. If the id
 // is still missing and no ask is in flight, it re-asks the best remembered announcer:
 // untried first, then least-recently tried, in deterministic peer order.
-// It returns the peer asked, and whether an ask went out (the deferred offers' accounting).
-func (gs *GossipSubRouter) retryOfferedPull(mid string) (pick peer.ID, sent bool) {
+func (gs *GossipSubRouter) retryOfferedPull(mid string) {
 	if gs.offerTable == nil {
-		return "", false
+		return
 	}
 	if gs.haveSeen(mid) {
 		gs.clearOffers(mid)
-		return "", false
+		return
 	}
 	if gs.expiredID(mid) {
-		return "", false // the group passed its lifetime (v0.5's D′)
-	}
-	if gs.seacastStopPulled(mid) {
-		return "", false // retry_offer returns at stop_pull, the probed cell's included (seacast_complete.go)
-	}
-	if gs.seacastDeferOffer("", mid) {
-		return "", false // [D8] its group's START_DELAY has not run: asked at the instant (seacast_delay.go)
+		return // the group passed its lifetime (v0.5's D′)
 	}
 	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
-		return "", false // an ask is in flight; its own retry timer will fire
+		return // an ask is in flight; its own retry timer will fire
 	}
 	if gs.v05LastResort() {
 		gs.retryV05(mid) // every announcer in announcement order, and the last resort
-		return "", false
+		return
 	}
 	offers := gs.offerTable[mid]
 	if len(offers) == 0 {
-		return "", false
+		return
 	}
 	cands := make([]peer.ID, 0, len(offers))
-	anyOutstanding := false
 	for p := range offers {
-		if gs.peerParkedFor(p, mid) || gs.seacastTiedTo(p, mid) {
+		if gs.peerParkedFor(p, mid) {
 			continue
 		}
-		if !gs.requestAllowed(p, gs.offerTopic[mid], mid) {
-			continue
-		}
-		if gs.seacastAskOutstanding(p, mid) {
-			anyOutstanding = true
+		if gs.requestGate != nil && !gs.requestGate.Allow(p, gs.offerTopic[mid], mid) {
 			continue
 		}
 		cands = append(cands, p)
 	}
 	if len(cands) == 0 {
-		if anyOutstanding {
-			gs.seacastRetryLater(mid)
-		}
-		return "", false
+		return
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
 	tried := gs.offerTried[mid]
-	found := false
+	pick, found := peer.ID(""), false
 	var oldest time.Time
 	for _, p := range cands {
 		t, was := tried[p]
@@ -3152,21 +2994,18 @@ func (gs *GossipSubRouter) retryOfferedPull(mid string) (pick peer.ID, sent bool
 		}
 	}
 	if !found || !gs.iwantAllowed(mid, pick) {
-		return "", false
+		return
 	}
 	if gs.offerRetryCtr != nil {
 		gs.offerRetryCtr.Add(1)
 	}
-	if gs.seacast == nil {
-		gs.iasked[pick]++ // with the path, only asks in reply to offers count (protocol-v2.md §4.3)
-	}
+	gs.iasked[pick]++
 	gs.gossipTracer.AddPromise(pick, []string{mid})
 	gs.noteIWantSent(pick, []string{mid})
 	if gs.requestGate != nil {
 		gs.requestGate.Committed(pick, []string{mid})
 	}
 	gs.sendRPC(pick, rpcWithControl(nil, nil, []*pb.ControlIWant{{MessageIDs: []string{mid}}}, nil, nil, nil), false)
-	return pick, true
 }
 
 // WithPullMemory keeps the offers the IWANT discipline could not act on (today they are
@@ -3252,15 +3091,11 @@ func (gs *GossipSubRouter) redrivePulls() {
 		if gs.haveSeen(c.mid) {
 			continue // delivered: drop for good
 		}
-		if !gs.requestAllowed(c.from, c.topic, c.mid) {
+		if gs.requestGate != nil && !gs.requestGate.Allow(c.from, c.topic, c.mid) {
 			continue // gate refusal is final for this candidate
 		}
 		if gs.peerParkedFor(c.from, c.mid) {
 			continue // parked announcer: never re-ask
-		}
-		if gs.seacastTiedTo(c.from, c.mid) || gs.seacastAskOutstanding(c.from, c.mid) {
-			keep = append(keep, c) // its copy waits for its root, or an ask of it is open: not now
-			continue
 		}
 		if _, out := gs.pullOutstanding[c.mid]; out {
 			keep = append(keep, c) // id in flight elsewhere: not eligible NOW, keep the offer
@@ -3279,9 +3114,7 @@ func (gs *GossipSubRouter) redrivePulls() {
 	}
 	gs.pullBacklog = append(keep, gs.pullBacklog[scanned:]...)
 	for p, mids := range perPeer {
-		if gs.seacast == nil {
-			gs.iasked[p] += len(mids) // with the path, only asks in reply to offers count
-		}
+		gs.iasked[p] += len(mids)
 		gs.gossipTracer.AddPromise(p, mids)
 		gs.noteIWantSent(p, mids)
 		if gs.requestGate != nil {

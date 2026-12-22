@@ -164,7 +164,7 @@ func TestLinkDisclosure(t *testing.T) {
 		if !gs.havePendAll("f", []string{all}) {
 			t.Fatal("the HAVE was not parked")
 		}
-		if got := q.have.pending[root]; got == nil || fmt.Sprint(got.bits.Bytes()) != fmt.Sprint(bitmap(0, 1, 2).Bytes()) {
+		if got := q.have.pending[root]; got == nil || fmt.Sprint(got.Bytes()) != fmt.Sprint(bitmap(0, 1, 2).Bytes()) {
 			t.Fatalf("parked %v, want f's budget: frames 0 1 2", got)
 		}
 	})

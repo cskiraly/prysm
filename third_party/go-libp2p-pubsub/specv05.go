@@ -1,8 +1,6 @@
 package pubsub
 
 import (
-	cryptorand "crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -99,30 +97,6 @@ type specV05 struct {
 	// armed, and the parked announcers it has asked, and when.
 	lrArmedKeys map[string]bool
 	askedParked map[string]map[peer.ID]time.Time
-	// orderKey is the secret of the node's own order of the announcers beyond a chunk's ordered list
-	// (protocol.md §6.1's own_order, §8.1; spec f6c19db), drawn at random at its first use and never
-	// sent. Router goroutine.
-	orderKey    [32]byte
-	orderKeySet bool
-}
-
-// ownRank is the reference rank of p as an announcer of (root, index): the first eight bytes of
-// SHA-256 over the node's secret, the group, the index and the peer id. Larger is tried first.
-func (v *specV05) ownRank(root string, index uint32, p peer.ID) uint64 {
-	if !v.orderKeySet {
-		if _, err := cryptorand.Read(v.orderKey[:]); err != nil {
-			panic(fmt.Sprintf("own order: drawing the secret: %v", err))
-		}
-		v.orderKeySet = true
-	}
-	h := sha256.New()
-	h.Write(v.orderKey[:])
-	h.Write([]byte(root))
-	var ix [4]byte
-	binary.BigEndian.PutUint32(ix[:], index)
-	h.Write(ix[:])
-	h.Write([]byte(p))
-	return binary.BigEndian.Uint64(h.Sum(nil)[:8])
 }
 
 type offeredGroup struct {
@@ -192,15 +166,8 @@ func WithSpecV05(rules SpecV05, ctr *SpecV05Counters) Option {
 		}
 		if rules.Expiry {
 			// A received chunk of a group past its lifetime is ignored before anything else sees it:
-			// no Preprocess (no IDONTWANT), no validation, no delivery, no forwarding (§4.2). An
-			// admission installed before this one (SEACAST's gate, seacast_accept.go) still runs.
-			prevAdmit := ps.admitMsg
-			ps.admitMsg = func(m *Message) bool {
-				if gs.expiredID(ps.idGen.ID(m)) {
-					return false
-				}
-				return prevAdmit == nil || prevAdmit(m)
-			}
+			// no Preprocess (no IDONTWANT), no validation, no delivery, no forwarding (§4.2).
+			ps.admitMsg = func(m *Message) bool { return !gs.expiredID(ps.idGen.ID(m)) }
 		}
 		return nil
 	}
@@ -211,18 +178,14 @@ func (gs *GossipSubRouter) v05OfferSkipped() bool   { return gs.v05 != nil && gs
 func (gs *GossipSubRouter) v05LastResort() bool     { return gs.v05 != nil && gs.v05.LastResort }
 func (gs *GossipSubRouter) v05Expiry() bool         { return gs.v05 != nil && gs.v05.Expiry }
 
-// expired reports whether root is past its active lifetime: D′'s timed tombstone, or, on SEACAST's
-// path, the path's tombstone or a slot that left the live window (seacast_window.go).
+// expired reports whether root is past its active lifetime (D′): only its tombstone is left.
 func (gs *GossipSubRouter) expired(root string) bool {
-	if gs.v05Expiry() && gs.have != nil && gs.have.tomb[root] > 0 {
-		return true
-	}
-	return gs.seacastRootExpired(root)
+	return gs.v05Expiry() && gs.have != nil && gs.have.tomb[root] > 0
 }
 
 // expiredID reports whether the group mid names is past its lifetime.
 func (gs *GossipSubRouter) expiredID(mid string) bool {
-	if !gs.v05Expiry() && gs.seacast == nil {
+	if !gs.v05Expiry() {
 		return false
 	}
 	root, _, ok := gs.groupIndex(mid)
@@ -307,13 +270,6 @@ func (gs *GossipSubRouter) promisesFromWrite(p peer.ID, mids []string, at time.T
 	}
 	wait := max(0, gs.parkPromise-time.Since(at))
 	for _, mid := range mids {
-		gs.seacastAskClosed(p, mid) // written: the promise is the outstanding ask from here
-		if _, _, _, _, v4, _ := decodeWantV2(mid); v4 {
-			// A v4 WANT is a direct ask (a sampler's, a forwarder's, the probe's, the repair
-			// sample's): it opens no offer promise (protocol-v2 §4.10); the probe keeps
-			// its own of DEFER_WINDOW (seacast_claims.go).
-			continue
-		}
 		if gs.haveSeen(mid) || gs.expiredID(mid) {
 			continue // arrived, or its group died, between the write and this event: nothing is owed
 		}
@@ -346,10 +302,8 @@ func (gs *GossipSubRouter) promisesFromWrite(p peer.ID, mids []string, at time.T
 // --- A′: a push that does not happen is offered instead ---
 
 // unpush forgets a push to p of mid that will not be made, and owes p the offer when it is a
-// mesh peer of the topic or, at the source of mid's group, a peer of the pool the push was planned
-// from (protocol-v2.md §4.7's unpush and source_pool, spec 43fe953: with no mesh peer, the topic's
-// links). Any other push outside the mesh (the source's wide first hop beside a mesh) is forgotten
-// but not offered. Router goroutine.
+// mesh peer of the topic. A push to a connection outside the mesh (the source's wide first hop)
+// is forgotten but not offered. Router goroutine.
 func (gs *GossipSubRouter) unpush(p peer.ID, topic, mid string) {
 	h := gs.have
 	root, index, ok := h.index(mid)
@@ -362,7 +316,7 @@ func (gs *GossipSubRouter) unpush(p peer.ID, topic, mid string) {
 		}
 	}
 	gs.v05.ctr.Unpushed.Add(1)
-	if _, inMesh := gs.mesh[topic][p]; !inMesh && !gs.seacastSourceOwes(p, topic, root) {
+	if _, inMesh := gs.mesh[topic][p]; !inMesh {
 		return
 	}
 	var b haveBits
@@ -517,18 +471,7 @@ func (gs *GossipSubRouter) announcers(mid string) (out []peer.ID, listed int) {
 			more = append(more, p)
 		}
 	}
-	// The node's own order (protocol.md §6.1's own_order, spec f6c19db): by the keyed rank, larger
-	// first, then the larger peer id, as §5.3's tie-break. The same over a chunk's retries.
-	rank := make(map[peer.ID]uint64, len(more))
-	for _, p := range more {
-		rank[p] = gs.v05.ownRank(root, index, p)
-	}
-	sort.Slice(more, func(i, j int) bool {
-		if rank[more[i]] != rank[more[j]] {
-			return rank[more[i]] > rank[more[j]]
-		}
-		return more[i] > more[j]
-	})
+	sort.Slice(more, func(i, j int) bool { return more[i] < more[j] })
 	return append(out, more...), listed
 }
 
@@ -572,10 +515,10 @@ func (gs *GossipSubRouter) retryV05(mid string) {
 	anns, listed := gs.announcers(mid)
 	var cands []peer.ID
 	for _, p := range anns {
-		if gs.peerParkedFor(p, mid) || gs.seacastTiedTo(p, mid) {
+		if gs.peerParkedFor(p, mid) {
 			continue
 		}
-		if !gs.requestAllowed(p, gs.offerTopicOf(mid, p), mid) {
+		if gs.requestGate != nil && !gs.requestGate.Allow(p, gs.offerTopicOf(mid, p), mid) {
 			continue
 		}
 		cands = append(cands, p)
@@ -584,17 +527,7 @@ func (gs *GossipSubRouter) retryV05(mid string) {
 		gs.lastResort(mid)
 		return
 	}
-	free := cands[:0:0]
-	for _, p := range cands {
-		if !gs.seacastAskOutstanding(p, mid) {
-			free = append(free, p)
-		}
-	}
-	if len(free) == 0 {
-		gs.seacastRetryLater(mid) // every announcer not yet answered: look again later (protocol.md §6.1)
-		return
-	}
-	pick, found := gs.pickAnnouncer(mid, free)
+	pick, found := gs.pickAnnouncer(mid, cands)
 	if !found || !gs.iwantAllowed(mid, pick) {
 		return
 	}
@@ -606,16 +539,13 @@ func (gs *GossipSubRouter) retryV05(mid string) {
 
 // sendAsk sends one ask of mid to p, recorded as every ask is; reports whether the queue took it.
 func (gs *GossipSubRouter) sendAsk(p peer.ID, mid string, anns []peer.ID, listed int) bool {
-	gs.seacastNoteAskOutside(p, mid) // §4.5's may_be_asked on the ordinary asks: counted, not refused
 	for i, q := range anns {
 		if q == p && i >= listed {
 			gs.v05.ctr.BeyondList.Add(1)
 			break
 		}
 	}
-	if gs.seacast == nil {
-		gs.iasked[p]++ // with the path, only asks in reply to offers count (protocol-v2.md §4.3)
-	}
+	gs.iasked[p]++
 	gs.gossipTracer.AddPromise(p, []string{mid})
 	gs.noteIWantSent(p, []string{mid})
 	if gs.requestGate != nil {
@@ -642,9 +572,6 @@ func (gs *GossipSubRouter) lastResort(mid string) {
 	done := gs.v05.askedParked[k]
 	allDone := true
 	for _, p := range anns {
-		if gs.seacastTiedTo(p, mid) {
-			continue // a tied announcer is passed over (protocol.md's last_resort)
-		}
 		if !gs.peerParkedFor(p, mid) {
 			return // someone can be asked the ordinary way
 		}
@@ -657,7 +584,6 @@ func (gs *GossipSubRouter) lastResort(mid string) {
 	}
 	gs.v05.lrArmedKeys[k] = true
 	gs.v05.ctr.LastResortsArmed.Add(1)
-	gs.observePull("lrarm", "", mid)
 	wait := gs.parkPromise << min(len(done), 16)
 	time.AfterFunc(wait, func() {
 		select {
@@ -673,8 +599,8 @@ func (gs *GossipSubRouter) lastResort(mid string) {
 func (gs *GossipSubRouter) askParked(mid string) {
 	k := gs.chunkKey(mid)
 	delete(gs.v05.lrArmedKeys, k)
-	if gs.haveSeen(mid) || gs.expiredID(mid) || gs.seacastStopPulled(mid) {
-		return // ask_parked returns at stop_pull, the probed cell's included (seacast_complete.go)
+	if gs.haveSeen(mid) || gs.expiredID(mid) {
+		return
 	}
 	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
 		return // someone was asked meanwhile
@@ -682,11 +608,8 @@ func (gs *GossipSubRouter) askParked(mid string) {
 	anns, listed := gs.announcers(mid)
 	allowed := anns[:0:0]
 	for _, p := range anns {
-		if !gs.requestAllowed(p, gs.offerTopicOf(mid, p), mid) {
+		if gs.requestGate != nil && !gs.requestGate.Allow(p, gs.offerTopicOf(mid, p), mid) {
 			continue // stop-pull, or a gate that cannot authenticate the group yet
-		}
-		if gs.seacastTiedTo(p, mid) || gs.seacastAskOutstanding(p, mid) {
-			continue // its copy waits for its root, or an ask of it is open
 		}
 		allowed = append(allowed, p)
 	}
@@ -711,7 +634,6 @@ func (gs *GossipSubRouter) askParked(mid string) {
 		return
 	}
 	gs.v05.ctr.LastResortAsks.Add(1)
-	gs.observePull("lrask", pick, mid)
 	if gs.sendAsk(pick, mid, anns, listed) && gs.peerParkedFor(pick, mid) {
 		if gs.v05.askedParked[k] == nil {
 			gs.v05.askedParked[k] = make(map[peer.ID]time.Time)
@@ -872,13 +794,18 @@ func (gs *GossipSubRouter) replayLedger() {
 // expireGroup leaves root's tombstone and drops its pull state and its queued sends. Router
 // goroutine, from the heartbeat, as the group's holdings age out.
 func (gs *GossipSubRouter) expireGroup(root string) {
+	gs.expireGroupMemo(root, nil)
+}
+
+// expireGroupMemo is expireGroup with the queued frames' ids kept in memo, when memo is not nil,
+// so that a caller expiring many groups at once (expireIDs, one group per vote) computes each
+// frame's id once rather than once per group and peer. A frame's id depends only on the frame,
+// so the memo changes no outcome, only the time.
+func (gs *GossipSubRouter) expireGroupMemo(root string, memo map[*pb.Message]string) {
 	h := gs.have
 	h.tomb[root] = h.holdTTL
 	h.own.kill(root)
-	if gs.v05 != nil {
-		gs.v05.ctr.Expired.Add(1)
-	}
-	gs.seacastGroupAged(root) // a path root: the tombstone until the window passes it
+	gs.v05.ctr.Expired.Add(1)
 	inGroup := func(mid string) bool {
 		r, _, ok := gs.groupIndex(mid)
 		return ok && r == root
@@ -906,16 +833,7 @@ func (gs *GossipSubRouter) expireGroup(root string) {
 			delete(gs.iwantPromised, mid) // nobody is parked for a group that died
 		}
 	}
-	if gs.seacast != nil {
-		for mid := range gs.seacast.askQueued {
-			if inGroup(mid) {
-				gs.seacastAsksClosed(mid)
-			}
-		}
-		gs.seacast.probeAsksForget(root)  // the probe's and the repair sample's exemptions go with it
-		gs.seacastProbeQueuesForget(root) // and the probe's state at the writers (seacast_probe.go)
-	}
-	if gs.v05 != nil && gs.v05.LastResort {
+	if gs.v05.LastResort {
 		for _, byRoot := range gs.v05.offered {
 			delete(byRoot, root)
 		}
@@ -933,37 +851,26 @@ func (gs *GossipSubRouter) expireGroup(root string) {
 	if gs.p == nil {
 		return
 	}
-	ofMsg := func(m *pb.Message) bool { return inGroup(gs.p.idGen.RawID(m)) }
-	// A control id of any form names its group: a v1 holding, a v4 holding (its flags), a v4 WANT
-	// (the probe's, the repair sample's, a sampler's or a forwarder's; protocol-v2 §4.5), and the
-	// ids groupIndex reads (a chunk's, a v1 WANT). The v4 forms counted apart.
-	v4 := 0
+	rawID := gs.p.idGen.RawID
+	if memo != nil {
+		rawID = func(m *pb.Message) string {
+			id, ok := memo[m]
+			if !ok {
+				id = gs.p.idGen.RawID(m)
+				memo[m] = id
+			}
+			return id
+		}
+	}
+	ofMsg := func(m *pb.Message) bool { return inGroup(rawID(m)) }
 	ofID := func(id string) bool {
 		if r, _, ok := decodeHave(id); ok {
-			return r == root
-		}
-		if r, ok := seacastHaveRoot(id); ok {
-			if r == root {
-				v4++
-			}
-			return r == root
-		}
-		if r, _, _, _, ok, malformed := decodeWantV2(id); ok && !malformed {
-			if r == root {
-				v4++
-			}
 			return r == root
 		}
 		return inGroup(id)
 	}
 	for _, q := range gs.p.peers {
-		n := q.discardGroup(root, ofMsg, ofID)
-		if gs.v05 != nil {
-			gs.v05.ctr.ExpiredDiscards.Add(int64(n))
-		}
-	}
-	if gs.seacast != nil {
-		gs.seacast.ctr.ExpiredV4Discards.Add(int64(v4))
+		gs.v05.ctr.ExpiredDiscards.Add(int64(q.discardGroup(root, ofMsg, ofID)))
 	}
 }
 

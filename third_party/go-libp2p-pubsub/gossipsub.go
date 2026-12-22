@@ -592,7 +592,6 @@ type GossipSubRouter struct {
 	logger     *slog.Logger
 	peers      map[peer.ID]protocol.ID // peer protocols
 	extensions *extensionsState
-	hooks      RouterHooks // nil: none (WithRouterHooks)
 
 	direct         map[peer.ID]struct{}                         // direct peers
 	mesh           map[string]map[peer.ID]struct{}              // topic meshes
@@ -603,10 +602,8 @@ type GossipSubRouter struct {
 	peerhave       map[peer.ID]int                              // number of IHAVEs received from peer in the last heartbeat
 	peerdontwant   map[peer.ID]int                              // number of IDONTWANTs received from peer in the last heartbeat
 	unwanted       map[peer.ID]map[checksum]int                 // TTL of the message ids peers don't want
-	pruneQueued    bool                                         // an IDONTWANT also removes copies already queued to the peer (WithIDontWantPrunesQueue)
 	have           *haveState                                   // optional HAVE bitmaps in place of IDONTWANT for structured-id groups (havebitmap.go)
 	phaseForward   *phaseForwarding                             // optional push-pull phase transition on the eager-push path
-	seacast        *seacast                                     // optional: SEACAST's next version on the topics its types own (seacast.go)
 	groupPush      *groupPush                                   // optional group-aware push suppression over phase forwarding
 	groupHeaders   *groupHeaders                                // optional: each group's header a message of its own (groupheader.go)
 	hold           *groupHold                                   // optional: all but one group of a slot and committee held until their level 2 (hold.go)
@@ -634,17 +631,16 @@ type GossipSubRouter struct {
 	paced          *pacedGossip                                 // WithPacedGossip: heartbeat IHAVEs released one per tick
 	parkBreaksCtr  *atomic.Int64                                // exposure counters, may be nil
 	parksCtr       *atomic.Int64
-	pullObs        func(kind string, p peer.ID, mid string) // WithPullObserver: a trace's commitment events, nil off
-	promiseRecheck bool                                     // a promise whose index we hold by its deadline is absolved (parkscope.go)
-	promiseHeld    atomic.Int64                             // promises due with the index already held, absolved or not
-	iwantHedge     time.Duration                            // optional: permit a 2nd IWANT after this elapsed
-	iwantCount     map[string]int                           // outstanding IWANTs per id, for the hedge cap
-	adaptHedge     *adaptiveHedge                           // optional: two-controller adaptive hedge (delay + AIMD rate)
-	tailK          int                                      // optional tail hedge: outstanding IWANTs per id allowed once the node is in the tail (0 = off)
-	tailOn         bool                                     // set on the router goroutine by EnterTailHedge
-	reqLedger      map[string]*RequestRecord                // passive request observation (requestobs.go); nil when off
-	reqUnasked     int                                      // first arrivals of ids never asked for
-	tailExtraCtr   *atomic.Int64                            // hedged (extra) asks issued, may be nil
+	promiseRecheck bool                      // a promise whose index we hold by its deadline is absolved (parkscope.go)
+	promiseHeld    atomic.Int64              // promises due with the index already held, absolved or not
+	iwantHedge     time.Duration             // optional: permit a 2nd IWANT after this elapsed
+	iwantCount     map[string]int            // outstanding IWANTs per id, for the hedge cap
+	adaptHedge     *adaptiveHedge            // optional: two-controller adaptive hedge (delay + AIMD rate)
+	tailK          int                       // optional tail hedge: outstanding IWANTs per id allowed once the node is in the tail (0 = off)
+	tailOn         bool                      // set on the router goroutine by EnterTailHedge
+	reqLedger      map[string]*RequestRecord // passive request observation (requestobs.go); nil when off
+	reqUnasked     int                       // first arrivals of ids never asked for
+	tailExtraCtr   *atomic.Int64             // hedged (extra) asks issued, may be nil
 	// the tail hedge's bounds and schedule (tailbounds.go); zero bounds and no schedule = the hedge as first built
 	tailBoundID, tailBoundGroup, tailBoundPeer                   int
 	tailAsks                                                     map[string]int  // asks per id over its life, first and retries included
@@ -695,7 +691,6 @@ type GossipSubRouter struct {
 	rarityAnnounce                                               map[string]*phaseHolderEntry     // shared announcer tracking for rarest-first pull and rarity drain
 	rarityHold                                                   map[string]*phaseHolderEntry     // delivered-evidence tracking (IDONTWANT-fed): distinct peers known to HOLD a mid
 	sendingSolicited                                             bool                             // transient: the RPC being sent answers an IWANT and must not be rarity-ranked
-	sendingOwn                                                   bool                             // transient: the RPC being sent pushes our own chunks (choose.go)
 	pullBudgetMax                                                int                              // cap on concurrently outstanding pulled ids; 0 = unbounded
 	pullMemory                                                   bool                             // keep offers the discipline could not act on; re-drive on move-on/refund
 	redriveCtr                                                   *atomic.Int64                    // pull-memory diagnostics: re-driven asks
@@ -799,10 +794,6 @@ func (gs *GossipSubRouter) Attach(p *PubSub) {
 
 	// start using the same msg ID function as PubSub for caching messages.
 	gs.mcache.SetMsgIdFn(p.idGen.ID)
-
-	if gs.hooks != nil {
-		gs.hooks.Attach(&HookHandle{gs: gs})
-	}
 
 	// start the heartbeat
 	go gs.heartbeatTimer()
@@ -920,9 +911,6 @@ loop:
 	if gs.feature(GossipSubFeatureExtensions, proto) {
 		helloPacket = gs.extensions.OnNewOutboundStream(p, helloPacket)
 	}
-	if gs.hooks != nil {
-		gs.hooks.PeerUp(p, proto)
-	}
 	return helloPacket
 }
 
@@ -945,10 +933,6 @@ func (gs *GossipSubRouter) OnClosedOutboundStream(p peer.ID) {
 	delete(gs.unwanted, p)
 	gs.haveForget(p)
 	gs.v05PeerGone(p)
-	gs.seacastPeerGone(p)
-	if gs.hooks != nil {
-		gs.hooks.PeerDown(p)
-	}
 }
 
 func (gs *GossipSubRouter) EnoughPeers(topic string, suggested int) bool {
@@ -1013,9 +997,6 @@ func (gs *GossipSubRouter) AcceptFrom(p peer.ID) AcceptStatus {
 func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 	tmids := make(map[string][]string)
 	for _, msg := range msgs {
-		if gs.seacastPreprocess(from, msg) {
-			continue // the path's topics: the effects wait for the verdict (seacast_accept.go)
-		}
 		mid := gs.p.idGen.ID(msg)
 		gs.underReportNote(from, mid)
 		gs.discloseTraded(from, mid)
@@ -1124,9 +1105,6 @@ func (gs *GossipSubRouter) idontwantMesh(topic string, mids []string, from peer.
 }
 
 func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
-	if gs.hooks != nil {
-		defer gs.hooks.EndRPC(rpc.from)
-	}
 	err := gs.extensions.HandleRPC(rpc)
 	if err != nil {
 		gs.logger.Warn("error in handling RPC", "from", rpc.from, "err", err)
@@ -1134,31 +1112,13 @@ func (gs *GossipSubRouter) HandleRPC(rpc *RPC) {
 
 	ctl := rpc.GetControl()
 	if ctl == nil {
-		if gs.hooks != nil {
-			gs.hooks.EndAsks(rpc.from)
-		}
 		return
 	}
 
-	// The hooks see each kind of entry in its phase, ahead of gossipsub's handler of the kind. A
-	// peer below the gossip threshold has its offers and asks ignored, the hooks' as gossipsub's.
-	gossip := gs.hooks != nil && gs.score.Score(rpc.from) >= gs.gossipThreshold
-	if gossip && len(ctl.Ihave) > 0 {
-		ctl.Ihave = gs.hooks.Offers(rpc.from, ctl.Ihave)
-	}
 	iwant := gs.handleIHave(rpc.from, ctl)
-	if gossip && len(ctl.Iwant) > 0 {
-		ctl.Iwant = gs.hooks.Asks(rpc.from, ctl.Iwant)
-	}
 	iWantResponses := gs.handleIWant(rpc.from, ctl)
-	if gs.hooks != nil {
-		gs.hooks.EndAsks(rpc.from)
-	}
 	prune := gs.handleGraft(rpc.from, ctl)
 	gs.handlePrune(rpc.from, ctl)
-	if gs.hooks != nil && len(ctl.Idontwant) > 0 {
-		ctl.Idontwant = gs.hooks.Holdings(rpc.from, ctl.Idontwant)
-	}
 	gs.handleIDontWant(rpc.from, ctl)
 
 	if len(iwant) == 0 && len(iWantResponses) == 0 && len(prune) == 0 {
@@ -1204,51 +1164,29 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	// With the pull rules scoped to the phase topics, the check is per id too, since the
 	// park covers those topics only.
 	if gs.parkGroups == nil && !gs.pullScopeOn() && gs.peerParked(p) {
-		if gs.pullObs != nil {
-			for _, ih := range ctl.GetIhave() {
-				for _, mid := range ih.GetMessageIDs() {
-					gs.observePull("drop", p, mid)
-				}
-			}
-		}
 		return nil
 	}
 
-	// IHAVE flood protection. With SEACAST's path installed the two limits apply as protocol-v2.md
-	// §4.3 writes them (seacast_ihave.go): MaxIHaveMessages counts the offer-bearing RPCs only, over
-	// either limit the offers are still recorded and what would be asked is held back to the next
-	// heartbeat, and only asks in reply to offers count against MaxIHaveLength.
-	overLimit := false
-	if gs.seacast != nil {
-		if len(ctl.GetIhave()) == 0 {
-			return nil // not an offer-bearing RPC: nothing to count, nothing to ask
+	// IHAVE flood protection
+	gs.peerhave[p]++
+	// Announce-rate observation, beside the counter the limit reads: peerhave counts every
+	// control-bearing RPC, so record separately the ones that actually carried an IHAVE.
+	if gs.peerhaveIHave != nil && len(ctl.GetIhave()) > 0 {
+		gs.peerhaveIHave[p]++
+	}
+	if gs.peerhave[p] > gs.params.MaxIHaveMessages {
+		gs.logger.Debug("IHAVE: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerhave[p])
+		if len(ctl.GetIhave()) > 0 {
+			IHaveFramesIgnored.Add(1)
 		}
-		gs.peerhave[p]++
-		if gs.peerhaveIHave != nil {
-			gs.peerhaveIHave[p]++
+		return nil
+	}
+	if gs.iasked[p] >= gs.params.MaxIHaveLength {
+		gs.logger.Debug("IHAVE: peer has already advertised too many messages; ignoring", "peer", p, "messageCount", gs.iasked[p])
+		if len(ctl.GetIhave()) > 0 {
+			IHaveFramesIgnored.Add(1)
 		}
-		overLimit = gs.peerhave[p] > gs.params.MaxIHaveMessages || gs.iasked[p] >= gs.params.MaxIHaveLength
-	} else {
-		gs.peerhave[p]++
-		// Announce-rate observation, beside the counter the limit reads: peerhave counts every
-		// control-bearing RPC, so record separately the ones that actually carried an IHAVE.
-		if gs.peerhaveIHave != nil && len(ctl.GetIhave()) > 0 {
-			gs.peerhaveIHave[p]++
-		}
-		if gs.peerhave[p] > gs.params.MaxIHaveMessages {
-			gs.logger.Debug("IHAVE: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerhave[p])
-			if len(ctl.GetIhave()) > 0 {
-				IHaveFramesIgnored.Add(1)
-			}
-			return nil
-		}
-		if gs.iasked[p] >= gs.params.MaxIHaveLength {
-			gs.logger.Debug("IHAVE: peer has already advertised too many messages; ignoring", "peer", p, "messageCount", gs.iasked[p])
-			if len(ctl.GetIhave()) > 0 {
-				IHaveFramesIgnored.Add(1)
-			}
-			return nil
-		}
+		return nil
 	}
 
 	// iwant is the dedup set, and doubles as the id-to-topic map the request gate needs: an id
@@ -1278,9 +1216,6 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			// know, and asks by index for the rest; each is then an announce like any other.
 			// One that carries load may be held first, for the delay the normal lane would
 			// have imposed on it (WithHaveAskDelay).
-			if gs.seacastOfferIgnored(mid) {
-				continue // a v4 or unknown-version pseudo id in an offer: ignored, counted, never asked for
-			}
 			announced := []string{mid}
 			if root, load, enc, ok := decodeHaveLoad(mid); ok {
 				if delay := gs.haveAskDelay(load); delay > 0 {
@@ -1294,16 +1229,11 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			}
 		}
 	}
-	if overLimit {
-		gs.seacastHoldBack(candidates, p) // recorded as offers; asked at the next heartbeat
-		return nil
-	}
 	return gs.askFrom(p, candidates, iwant)
 }
 
 // considerAnnounced records one announced id from p and makes it a candidate to ask for.
 func (gs *GossipSubRouter) considerAnnounced(p peer.ID, topic, mid string, iwant map[string]string, candidates *[]string) {
-	gs.seacastNoteRoot(topic, mid) // an offer may be the path's first word of a group: its window applies
 	if !gs.pullScoped(topic) {
 		// Off the phase topics (WithPhaseScopedPull): stock gossipsub's ask of an id not seen,
 		// with no offer, holder evidence or park.
@@ -1333,21 +1263,9 @@ func (gs *GossipSubRouter) considerAnnounced(p peer.ID, topic, mid string, iwant
 	if gs.v05LastResort() {
 		gs.noteOffered(p, topic, mid)
 	}
-	if gs.seacastDeferOffer(p, mid) {
-		return // [D8] its group's START_DELAY has not run: recorded, asked at the instant (seacast_delay.go)
-	}
-	if gs.seacastTiedTo(p, mid) {
-		gs.seacast.ctr.TiedPassedOver.Add(1)
-		return // its copy waits for its root: not asked for the index meanwhile (seacast_tie.go)
-	}
-	if gs.seacastAskOutstanding(p, mid) {
-		gs.seacast.ctr.AskOutstanding.Add(1)
-		return // an ask of it to p is open: no second ask of a peer at once (seacast_ask.go)
-	}
 	if (gs.parkGroups != nil || gs.pullScopeOn()) && gs.peerParkedFor(p, mid) {
 		// B′: a parked announcer is not asked now, but when every announcer is parked each is
 		// asked once more, later.
-		gs.observePull("parked", p, mid)
 		gs.lastResort(mid)
 		return
 	}
@@ -1373,9 +1291,6 @@ func (gs *GossipSubRouter) askFrom(p peer.ID, candidates []string, iwant map[str
 	// ids we ask for by ordering its IHAVE -- while making selection and dispatch the same set.
 	allowance := gs.params.MaxIHaveLength - gs.iasked[p]
 	if allowance <= 0 {
-		if gs.seacast != nil {
-			gs.seacastHoldBack(candidates, p)
-		}
 		return nil
 	}
 	gs.shuffleStrings(candidates)
@@ -1388,10 +1303,6 @@ func (gs *GossipSubRouter) askFrom(p peer.ID, candidates []string, iwant map[str
 		sort.SliceStable(candidates, func(a, b int) bool {
 			return gs.rarityCount(candidates[a]) < gs.rarityCount(candidates[b])
 		})
-	}
-	if gs.seacast != nil && len(candidates) > allowance {
-		gs.seacastHoldBack(candidates[allowance:], p) // over the ask limit: held back, not dropped
-		candidates = candidates[:allowance]
 	}
 
 	// The pull budget caps concurrently outstanding ids across all peers, so which candidate
@@ -1465,7 +1376,7 @@ func (gs *GossipSubRouter) selectIWants(candidates []string, topicOf map[string]
 		if len(out) >= allowance {
 			break
 		}
-		if !gs.requestAllowed(p, topicOf[mid], mid) {
+		if gs.requestGate != nil && !gs.requestGate.Allow(p, topicOf[mid], mid) {
 			gs.noteDeclined(p, topicOf[mid], mid)
 			continue
 		}
@@ -1515,76 +1426,22 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		}
 		gs.p.upload.noteAsksIn(n, inMesh)
 	}
-	var hoardCount map[string]int // a hoarder's probe test needs the RPC's asks per group (seacast_fault.go)
-	if gs.seacastHoards() {
-		hoardCount = gs.seacastAsksPerGroup(ctl)
-	}
 	for _, iwant := range ctl.GetIwant() {
 		for _, mid := range iwant.GetMessageIDs() {
-			// A v4 WANT (seacast_wire.go) resolves as the indexed ask it carries, its flags kept; a
-			// malformed one, an unknown pseudo id, or one for a root of the phase path is dropped
-			// and counted.
-			resolved, standing, hops, probe, drop := gs.seacastWantIn(mid)
-			if drop {
-				continue
-			}
-			mid = resolved
 			// An ask by index resolves to the id we hold there, or to nothing.
 			askRoot, askIndex, byIndex := decodeWant(mid)
-			// (R5) p's probe of our claim: the first marked ask of the group from p, of an index we
-			// claim, is answered whatever p's holdings say (seacast_probe.go).
-			flagged := probe && byIndex && gs.seacastProbeOfClaim(p, askRoot, askIndex)
-			if hoardCount != nil {
-				r, i, known := askRoot, askIndex, byIndex
-				if !known && gs.have != nil {
-					r, i, known = gs.have.index(mid) // an ask by chunk id names its group too
-				}
-				if known && gs.seacastHoardRefuses(p, r, i, hoardCount) {
-					continue
-				}
-			}
 			if gs.expiredID(mid) {
 				continue // an ask for a group past its lifetime is ignored, without penalty (v0.5's D′)
 			}
-			// A DECLARED asker's WANT is its interest (draft §4.5, §1.2), recorded before anything
-			// refuses the ask, and standing whether or not the WANT says so.
-			if byIndex && gs.seacastDeclare(p, askRoot, askIndex) {
-				standing = true
+			mid, skip := gs.haveResolveWant(mid)
+			if skip || gs.discloseRefuses(p, mid) || gs.originOfferRefuses(mid) {
+				continue
 			}
-			if byIndex && !flagged && gs.havePeerHolds(p, askRoot, askIndex) {
+			if byIndex && gs.havePeerHolds(p, askRoot, askIndex) {
 				// The peer's own HAVE names the index: the ask is stale, overtaken by that HAVE on
 				// the urgent lane, and the HAVE wins (the spec's §4.5, which also penalises; an
 				// honest asker drops such asks before writing them).
 				AsksForHeldDropped.Add(1)
-				continue
-			}
-			// (R6) at the type's SERVE_LIMIT for this peer and group: refused without penalty. An
-			// ask by its id counts as one by index: the limit is the group's, however the chunk is
-			// named (an IHAVE without bitmaps names ids; the harness's cells ask by index).
-			limitRoot := askRoot
-			if !byIndex && gs.have != nil {
-				if r, _, ok := gs.have.index(mid); ok && len(r) == haveRootLen {
-					limitRoot = r
-				}
-			}
-			if limitRoot != "" && gs.seacastServeLimited(p, limitRoot) {
-				continue
-			}
-			mid, skip := gs.haveResolveWant(mid)
-			if skip {
-				switch {
-				case byIndex && flagged && gs.seacastKeepProbe(p, askRoot, askIndex):
-					// (R5) claimed, not stored: we are decoding; the first per asker and group is
-					// answered when it is, once, in place of p's standing WANT of the index.
-				case byIndex && standing && !gs.seacastProbeKept(p, askRoot, askIndex):
-					gs.seacastStand(p, askRoot, askIndex) // §4.10: answered when the chunk arrives
-				}
-				if byIndex && hops > 0 {
-					gs.seacastRoute(p, askRoot, askIndex, hops) // §4.5 route_want: one step on
-				}
-				continue
-			}
-			if gs.discloseRefuses(p, mid) || gs.originOfferRefuses(mid) {
 				continue
 			}
 			gs.offerAnswered(p, mid)
@@ -1603,18 +1460,8 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 			}
 
 			msg, count, ok := gs.mcache.GetForPeer(mid, p)
-			fromStore := false
-			if !ok {
-				// The message cache let it go: the path's type may still hold it (seacast_store.go).
-				msg, ok = gs.seacastStoreGet(mid)
-				fromStore = ok
-			}
 			if !ok {
 				continue
-			}
-			n, onPath := gs.seacastServeCount(mid, p)
-			if onPath {
-				count = n // one count per (id, peer) whichever answered, the cache or the store (draft §4.5)
 			}
 
 			if !gs.p.peerFilter(p, msg.GetTopic()) {
@@ -1625,21 +1472,12 @@ func (gs *GossipSubRouter) handleIWant(p peer.ID, ctl *pb.ControlMessage) []*pb.
 				gs.logger.Debug("IWANT: Peer has asked for message too many times; ignoring request", "peer", p, "messageID", mid)
 				continue
 			}
-			if fromStore {
-				gs.seacast.ctr.ServedFromStore.Add(1) // an answer from the store, past the bound's test
-			}
 
 			if gs.originHoldDefers(p, mid, msg) {
 				continue // our own message, held from p: answered when the hold ends
 			}
 
 			gs.rebuiltServed(mid)
-			if onPath {
-				gs.seacastServed(p, mid) // served[p][g]++ against the type's SERVE_LIMIT (draft §4.5)
-			}
-			if flagged {
-				gs.seacastServeProbe(p, askRoot, mid) // (R5) the cap taken, the answer's exemption at the writer
-			}
 			ihave[mid] = msg.Message
 		}
 	}
@@ -1757,8 +1595,6 @@ func (gs *GossipSubRouter) handleGraft(p peer.ID, ctl *pb.ControlMessage) []*pb.
 		gs.logger.Debug("GRAFT: add mesh link from peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Graft(p, topic)
 		peers[p] = struct{}{}
-		gs.meshGrafted(p, topic, GraftAccepted)
-		gs.seacastJoinPush(p, topic, false) // a GRAFT accepted: p joins the push relation (part 6)
 	}
 
 	if len(prune) == 0 {
@@ -1785,10 +1621,7 @@ func (gs *GossipSubRouter) handlePrune(p peer.ID, ctl *pb.ControlMessage) {
 
 		gs.logger.Debug("PRUNE: Remove mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Prune(p, topic)
-		if _, in := peers[p]; in {
-			delete(peers, p)
-			gs.meshPruned(p, topic)
-		}
+		delete(peers, p)
 		// is there a backoff specified by the peer? if so obey it.
 		backoff := prune.GetBackoff()
 		if backoff > 0 {
@@ -1846,15 +1679,6 @@ func (gs *GossipSubRouter) handleIDontWant(p peer.ID, ctl *pb.ControlMessage) {
 	totalUnwantedIds := 0
 	// Remember all the unwanted message ids
 	var unwanted map[checksum]int
-	// prune collects them for one pass over the peer's queue (WithIDontWantPrunesQueue).
-	var prune map[checksum]struct{}
-	defer func() {
-		if len(prune) > 0 {
-			if q, ok := gs.p.peers[p]; ok {
-				q.pruneUnwanted(prune, gs.queuedChecksum)
-			}
-		}
-	}()
 	gs.hoseAckAt, gs.hoseAckIdx = time.Time{}, nil
 	for _, idontwant := range idontwants {
 		if at, idx, ok := hoseStampOf(idontwant.GetMessageIDs()); ok {
@@ -1895,12 +1719,6 @@ mainIDWLoop:
 				}
 			}
 			unwanted[computeChecksum(mid)] = gs.params.IDontWantMessageTTL
-			if gs.pruneQueued {
-				if prune == nil {
-					prune = make(map[checksum]struct{})
-				}
-				prune[computeChecksum(mid)] = struct{}{}
-			}
 			// Group-aware push suppression counts distinct group members a peer has
 			// evidenced; IDONTWANT is that evidence, the same channel the per-message
 			// decay uses.
@@ -2015,50 +1833,20 @@ func (gs *GossipSubRouter) connector() {
 }
 
 func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishOptions) {
-	if gs.hooks != nil {
-		// The hooks publish and forward their topics: a claimed message takes no part in the batch.
-		kept := make([]*Message, 0, len(messages))
-		for _, msg := range messages {
-			if !gs.claimed(msg.GetTopic()) {
-				kept = append(kept, msg)
-			}
-		}
-		messages = kept
-	}
 	strategy := opts.Strategy
 	var originPushed map[string]map[peer.ID]struct{}
 	if gs.have != nil && gs.have.originHave {
 		originPushed = make(map[string]map[peer.ID]struct{})
 	}
 	for _, msg := range messages {
-		gs.seacastOriginOpen(msg) // v0.9's source: its state before anything of the group is sent
-	}
-	for _, msg := range messages {
 		msgID := gs.p.idGen.ID(msg)
-		onPath := gs.seacastType(msg.GetTopic()) != nil
 		gs.offerVouch(msg)
 		for p, rpc := range gs.rpcs(msg) {
 			if len(rpc.Publish) > 0 {
 				gs.haveOriginPushed(originPushed, msgID, p)
 			}
 			gs.haveOriginLead(p, rpc)
-			gs.seacastOriginLead(p, rpc) // v0.9: a push target's first chunk follows a holding naming it
-			if onPath {
-				gs.seacast.ctr.WriteBytes.Add(int64(proto.Size(&rpc.RPC))) // the path's write, apart (the reporting path)
-			}
 			strategy.AddRPC(p, msgID, rpc)
-		}
-	}
-	gs.seacastStoreOwn(messages) // the path's own chunks into their types' stores (§4.7)
-
-	// The batch's chunks published WithRebuiltPublication are not our own (choose.go).
-	var rebuilt map[*pb.Message]bool
-	for _, msg := range messages {
-		if msg.rebuilt {
-			if rebuilt == nil {
-				rebuilt = make(map[*pb.Message]bool)
-			}
-			rebuilt[msg.Message] = true
 		}
 	}
 	// Our HAVE leaves before the batch's data, so no relay pushes the frames back (WithOriginHave).
@@ -2083,24 +1871,8 @@ func (gs *GossipSubRouter) PublishBatch(messages []*Message, opts *BatchPublishO
 		if rpc = gs.withoutUnwanted(rpc, p); rpc == nil {
 			continue
 		}
-		gs.sendingOwn = ownBatch(rpc, rebuilt)
 		gs.sendRPC(p, rpc, rpc.urgent)
-		gs.sendingOwn = false
 	}
-}
-
-// ownBatch reports whether a published batch's RPC pushes only our own chunks: every message in it
-// published here and none WithRebuiltPublication (choose.go). Router goroutine.
-func ownBatch(rpc *RPC, rebuilt map[*pb.Message]bool) bool {
-	if len(rpc.Publish) == 0 {
-		return false
-	}
-	for _, m := range rpc.Publish {
-		if rebuilt[m] {
-			return false
-		}
-	}
-	return true
 }
 
 // withoutUnwanted returns rpc with any message p has sent an IDONTWANT for removed, or nil when
@@ -2150,26 +1922,6 @@ func (gs *GossipSubRouter) withoutUnwanted(rpc *RPC, p peer.ID) *RPC {
 //
 // TestShallowRPCCopyCarriesEveryField pins the field list by reflection: a field added to pb.RPC
 // upstream fails that test rather than being silently dropped from every filtered send.
-// WithIDontWantPrunesQueue makes a peer's IDONTWANT also remove the copies of that message already
-// queued to the peer and not yet written. Without it an IDONTWANT is checked only before a copy is
-// queued, so a copy queued earlier still goes out on the wire (withoutUnwanted and the publish loop's
-// comment). Removed copies count as cancelled in the queue's outbound stats.
-func WithIDontWantPrunesQueue() Option {
-	return func(ps *PubSub) error {
-		gs, ok := ps.rt.(*GossipSubRouter)
-		if !ok {
-			return fmt.Errorf("IDONTWANT queue pruning requires a gossipsub router")
-		}
-		gs.pruneQueued = true
-		return nil
-	}
-}
-
-// queuedChecksum names a queued message as the unwanted sets do.
-func (gs *GossipSubRouter) queuedChecksum(m *pb.Message) checksum {
-	return computeChecksum(gs.p.idGen.RawID(m))
-}
-
 func shallowRPCCopy(rpc *RPC) *RPC {
 	out := &RPC{from: rpc.from}
 	out.Subscriptions = rpc.Subscriptions
@@ -2179,45 +1931,20 @@ func shallowRPCCopy(rpc *RPC) *RPC {
 	out.TestExtension = rpc.TestExtension
 	// An answer stays an answer through a dispatch-time filter: the hose and the upload count read it.
 	out.solicited = rpc.solicited
-	out.own = rpc.own
-	out.repair = rpc.repair
-	out.queuedAt = rpc.queuedAt
-	// A copy that replaces a queued RPC carries its receipt to the write (HookHandle.Send).
-	out.done = rpc.done
 	return out
 }
 
 func (gs *GossipSubRouter) Publish(msg *Message) {
-	if gs.claimed(msg.GetTopic()) {
-		return // the hooks publish and forward their topics
-	}
-	onPath := gs.seacastType(msg.GetTopic()) != nil
-	if onPath {
-		gs.seacastOriginOpen(msg) // v0.9's source: before the accept's holding, which then names nothing yet
-		gs.seacastAccepted(msg)   // the fill at ACCEPT, and the holding to the scope and the sender
-	} else {
-		gs.haveOrigin([]*Message{msg}, nil) // our HAVE ahead of the data, as PublishBatch sends it
-	}
+	gs.haveOrigin([]*Message{msg}, nil) // our HAVE ahead of the data, as PublishBatch sends it
 	gs.offerVouch(msg)
-	// Our own chunk: published here, not rebuilt (choose.go). A message we forward was received from
-	// a peer.
-	gs.sendingOwn = ownPublication(msg, gs.p.host.ID())
 	for p, rpc := range gs.rpcs(msg) {
 		gs.haveOriginLead(p, rpc)
-		gs.seacastOriginLead(p, rpc) // v0.9: a push target's first chunk follows a holding naming it
-		if onPath {
-			gs.seacast.ctr.WriteBytes.Add(int64(proto.Size(&rpc.RPC))) // the path's write, apart (the reporting path)
-		}
 		gs.sendRPC(p, rpc, rpc.urgent)
 	}
-	gs.sendingOwn = false
 }
 
 func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 	return func(yield func(peer.ID, *RPC) bool) {
-		if gs.claimed(msg.GetTopic()) {
-			return // the hooks forward their topics
-		}
 		if gs.expiredID(gs.p.idGen.ID(msg)) {
 			// A late copy of a group past its lifetime: not served, forwarded or announced (v0.5's
 			// D′). The application has it delivered regardless; what it does with it is its own.
@@ -2322,16 +2049,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				tosend[p] = struct{}{}
 			}
 
-			// The phase path on the topics its matcher accepts, and SEACAST's path on the topics
-			// its types own, the latter running the same machinery under the type's push budget in
-			// this step (seacast.go); the two never claim one topic (WithSeacast, Join).
-			_, onSeacast := gs.seacastDegree(topic)
-			if onSeacast {
-				gs.seacastNoteRoot(topic, gs.p.idGen.ID(msg))
-			} else {
-				gs.seacastNoteOffRoot(topic, gs.p.idGen.ID(msg))
-			}
-			if gs.phaseForward != nil && (gs.phaseForward.match(topic) || onSeacast) {
+			if gs.phaseForward != nil && gs.phaseForward.match(topic) {
 				mid := gs.p.idGen.ID(msg)
 				cand := gmap
 				fromSelf := from == gs.p.host.ID()
@@ -2382,21 +2100,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 						gs.groupPush.vetoes.Add(int64(len(groupVetoed)))
 					}
 				}
-				if d, ok := gs.seacastDegree(topic); ok {
-					announce = gs.phaseForward.trimDegree(gs, mid, csum, cand, tosend, fromSelf, d)
-					if d == 0 && len(tosend) > 0 {
-						// A pull-only type (EAGER false, the rows): nothing is pushed on its topics,
-						// whatever a source's push degree would make of the budget; the peers the
-						// trim kept are offered instead (seacast_cross.go's rule at the forward).
-						for p := range tosend {
-							announce = append(announce, p)
-							delete(tosend, p)
-						}
-						gs.seacast.ctr.NonEagerPushesHeld.Add(int64(len(announce)))
-					}
-				} else {
-					announce = gs.phaseForward.trimTopic(gs, topic, mid, csum, cand, tosend, fromSelf)
-				}
+				announce = gs.phaseForward.trimTopic(gs, topic, mid, csum, cand, tosend, fromSelf)
 				if wideSrc {
 					// Pushes range over every connection; the announce stays with the mesh,
 					// so non-mesh peers are not invited to pull from the source.
@@ -2407,15 +2111,6 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 						}
 					}
 					announce = kept
-				}
-				if (gs.phaseForward.allJoined || gs.seacastAnnounceAllJoined(topic)) && !fromSelf {
-					// ALL_JOINED: the joined peers outside the mesh learn of the message now too;
-					// the push and its decay above were decided over the mesh alone. Router-wide
-					// by the phase option, or per type on the path (seacast_gossip.go, §4.4).
-					announce = append(announce, gs.phaseForward.joinedOffers(gs, mid, csum, gmap, tmap, from, peer.ID(msg.GetFrom()))...)
-					if !gs.phaseForward.allJoined {
-						gs.seacast.ctr.AnnouncedAllJoined.Add(1)
-					}
 				}
 				if fromSelf && gs.phaseForward.srcMode == PhaseSourceDelay {
 					// The source's announce is deferred, not dropped: by the time it fires,
@@ -2430,27 +2125,6 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 				if fromSelf && gs.discloseDefer(topic, mid, announce) {
 					// Link disclosure: the source announces a frame when it pops, as a relay at receipt.
 					announce = nil
-				}
-				if onSeacast && gs.seacastDutyNone(topic) {
-					// A node of duty NONE (a sampler, §1.2) receives only: it pushes nothing and
-					// offers nothing of the chunks it accepts; its holding reaches the sender
-					// alone (seacastAccepted). Without this a sampler's topic peers pull the cell
-					// from it and serve it back to the sampler's own standing requests.
-					for p := range tosend {
-						delete(tosend, p)
-					}
-					announce = nil
-				}
-				if onSeacast && fromSelf {
-					// v0.7's single offer at the source: no peer is offered a chunk it is pushed (part 6's
-					// instrument, want 0).
-					gs.seacast.ctr.SourceOfferOverlap.Add(int64(seacastSourceOverlap(announce, tosend)))
-				}
-				if onSeacast && fromSelf && gs.seacastOriginPlan(gs.p.idGen.ID(msg), tosend) {
-					announce = nil // v0.9: the source offers at each chunk's acknowledgement (seacast_origin.go)
-				}
-				if onSeacast {
-					gs.seacastNoteDispatch(len(tosend), len(announce))
 				}
 			}
 		}
@@ -2574,10 +2248,6 @@ func (gs *GossipSubRouter) Join(topic string) {
 	if ok {
 		return
 	}
-	if gs.seacastJoinRefused(topic) {
-		gs.logger.Warn("JOIN refused: the topic is owned by a SEACAST type and matched by the phase path", "topic", topic)
-		return
-	}
 
 	gs.logger.Debug("JOIN topic", "topic", topic)
 	gs.tracer.Join(topic)
@@ -2626,9 +2296,7 @@ func (gs *GossipSubRouter) Join(topic string) {
 	for p := range gmap {
 		gs.logger.Debug("JOIN: Add mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Graft(p, topic)
-		gs.meshGrafted(p, topic, GraftJoined)
 		gs.sendGraft(p, topic)
-		gs.seacastJoinPush(p, topic, true) // our own GRAFT: in the relation at once on gossipsub's wires
 	}
 }
 
@@ -2646,7 +2314,6 @@ func (gs *GossipSubRouter) Leave(topic string) {
 	for p := range gmap {
 		gs.logger.Debug("LEAVE: Remove mesh link to peer in topic", "peer", p, "topic", topic)
 		gs.tracer.Prune(p, topic)
-		gs.meshPruned(p, topic)
 		gs.sendPrune(p, topic, true)
 		// Add a backoff to this peer to prevent us from eagerly
 		// re-grafting this peer into our mesh if we rejoin this
@@ -2696,10 +2363,6 @@ func (gs *GossipSubRouter) sendRPC(p peer.ID, out *RPC, urgent bool) bool {
 		if out = gs.groupHeaders.lead(gs, p, q, out); out == nil {
 			return true
 		}
-	}
-	if gs.seacast != nil {
-		// After the hold and the headers: the checks read what enters the writer now.
-		gs.seacastOrderSend(p, out) // the ordering checks on what enters the writer (seacast_order.go)
 	}
 	if gs.have != nil && gs.have.ledger != nil {
 		// Every send path, IWANT answers to gossip peers included, must reach the ledger.
@@ -2823,16 +2486,7 @@ func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bo
 	}
 	// An IWANT answer is exempt from the dispatch-time cancel and projection (havebitmap.go):
 	// the asker proved it lacks the frame after any bitmap it sent.
-	// Written only when they change: a publish RPC goes to every peer as one object, and the
-	// queues it already sits in read the flags on their writers' goroutines. solicited is always
-	// false there; only an answer, built for its one peer, sets it. own is set the same way for
-	// every peer of one publish.
-	if rpc.solicited != gs.sendingSolicited {
-		rpc.solicited = gs.sendingSolicited
-	}
-	if own := gs.sendingOwn && !gs.sendingSolicited; rpc.own != own {
-		rpc.own = own
-	}
+	rpc.solicited = gs.sendingSolicited
 	var err error
 	switch {
 	case urgent:
@@ -2903,7 +2557,6 @@ func (gs *GossipSubRouter) heartbeatTimer() {
 }
 
 func (gs *GossipSubRouter) heartbeat() {
-	var pathTopics []string // the path's topics, gossiped once over the types after the loops (seacast_gossip.go)
 	start := time.Now()
 	defer func() {
 		if gs.params.SlowHeartbeatWarning > 0 {
@@ -2937,10 +2590,6 @@ func (gs *GossipSubRouter) heartbeat() {
 	gs.clearNqgAsked()
 	gs.clearPhaseHolders()
 
-	if gs.hooks != nil {
-		gs.hooks.Heartbeat()
-	}
-
 	// apply IWANT request penalties
 	gs.applyIwantPenalties()
 
@@ -2963,7 +2612,6 @@ func (gs *GossipSubRouter) heartbeat() {
 		prunePeer := func(p peer.ID) {
 			gs.tracer.Prune(p, topic)
 			delete(peers, p)
-			gs.meshPruned(p, topic)
 			gs.addBackoff(p, topic, false)
 			topics := toprune[p]
 			toprune[p] = append(topics, topic)
@@ -2973,8 +2621,6 @@ func (gs *GossipSubRouter) heartbeat() {
 			gs.logger.Debug("HEARTBEAT: Add mesh link to peer in topic", "peer", p, "topic", topic)
 			gs.tracer.Graft(p, topic)
 			peers[p] = struct{}{}
-			gs.meshGrafted(p, topic, GraftHeartbeat)
-			gs.seacastJoinPush(p, topic, true) // our own GRAFT, at the heartbeat
 			topics := tograft[p]
 			tograft[p] = append(topics, topic)
 		}
@@ -3132,10 +2778,6 @@ func (gs *GossipSubRouter) heartbeat() {
 
 		// 2nd arg are mesh peers excluded from gossip. We already push
 		// messages to them, so its redundant to gossip IHAVEs.
-		if gs.seacastType(topic) != nil {
-			pathTopics = append(pathTopics, topic)
-			continue
-		}
 		gs.emitGossip(topic, peers)
 	}
 
@@ -3175,13 +2817,8 @@ func (gs *GossipSubRouter) heartbeat() {
 
 		// 2nd arg are fanout peers excluded from gossip. We already push
 		// messages to them, so its redundant to gossip IHAVEs.
-		if gs.seacastType(topic) != nil {
-			pathTopics = append(pathTopics, topic)
-			continue
-		}
 		gs.emitGossip(topic, peers)
 	}
-	gs.seacastEmitGossip(pathTopics) // §4.8: one job per selected peer over the types
 
 	// send coalesced GRAFT/PRUNE messages (will piggyback gossip)
 	gs.sendGraftPrune(tograft, toprune, noPX)
@@ -3211,7 +2848,6 @@ func (gs *GossipSubRouter) clearIHaveCounters() {
 		// throw away the old map and make a new one
 		gs.peerhave = make(map[peer.ID]int)
 	}
-	gs.seacastRetryHeldBack() // the limits start again: what they held back is retried (§4.8)
 
 	if len(gs.iasked) > 0 {
 		// throw away the old map and make a new one
@@ -3333,9 +2969,6 @@ func (gs *GossipSubRouter) sendGraftPrune(tograft, toprune map[peer.ID][]string,
 // emitGossip emits IHAVE gossip advertising items in the message cache window
 // of this topic.
 func (gs *GossipSubRouter) emitGossip(topic string, exclude map[peer.ID]struct{}) {
-	if gs.claimed(topic) {
-		return // the hooks gossip their topics
-	}
 	mids := gs.mcache.GetGossipIDs(topic)
 
 	// Send gossip to GossipFactor peers above threshold, with a minimum of D_lazy.

@@ -119,17 +119,8 @@ func wholeArm(t *testing.T, payload []byte) wireArm {
 // segmentedArm encodes the payload as K authenticated segments, exactly as the publisher would.
 func segmentedArm(t *testing.T, payload []byte, segmentSize int, sk bls.SecretKey, slot primitives.Slot) wireArm {
 	t.Helper()
-	return segmentedArmPrefixed(t, payload, segmentSize, sk, slot, structuredIDsEnabled())
-}
-
-// segmentedArmPrefixed is segmentedArm with each segment's structured prefix if prefix is set, whatever the cell's
-// ids (putStructuredPrefixes).
-func segmentedArmPrefixed(t *testing.T, payload []byte, segmentSize int, sk bls.SecretKey, slot primitives.Slot, prefix bool) wireArm {
-	t.Helper()
 	segs := signedSegments(t, sk, slot, 3, payload, segmentSize)
-	if prefix {
-		putStructuredPrefixes(segs, slot, groupIDFor(t, payload, segmentSize))
-	}
+	applyStructuredPrefixes(segs, slot, groupIDFor(t, payload, segmentSize))
 	enc := encoder.SszNetworkEncoder{}
 	out := wireArm{name: fmt.Sprintf("segmented/K=%d", len(segs)), known: map[digest]int{}}
 	for i, s := range segs {
@@ -152,13 +143,6 @@ func segmentedArmPrefixed(t *testing.T, payload []byte, segmentSize int, sk bls.
 // byte basis (snappy-compressed) matches the plain segmented arm.
 func codedArm(t *testing.T, payload []byte, segmentSize, parity int, sk bls.SecretKey, slot primitives.Slot) wireArm {
 	t.Helper()
-	return codedArmPrefixed(t, payload, segmentSize, parity, slot, structuredIDsEnabled())
-}
-
-// codedArmPrefixed is codedArm with each segment's structured prefix if prefix is set, whatever the cell's ids
-// (putStructuredPrefixes). A coded segment carries no signature, so it takes no key.
-func codedArmPrefixed(t *testing.T, payload []byte, segmentSize, parity int, slot primitives.Slot, prefix bool) wireArm {
-	t.Helper()
 	h, err := segments.HasherByID(segments.HashSHA256)
 	require.NoError(t, err)
 	code, codeName := rsCodeFromEnv(t)
@@ -178,9 +162,7 @@ func codedArmPrefixed(t *testing.T, payload []byte, segmentSize, parity int, slo
 		require.NoError(t, err)
 		wire[i] = &ethpb.ExecutionPayloadSegment{Segment: raw}
 	}
-	if prefix {
-		putStructuredPrefixes(wire, slot, msgs[0].Descriptor.GroupID(h))
-	}
+	applyStructuredPrefixes(wire, slot, msgs[0].Descriptor.GroupID(h))
 	for i, m := range wire {
 		var buf bytes.Buffer
 		_, err = enc.EncodeGossip(&buf, m)

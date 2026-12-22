@@ -31,11 +31,6 @@ import (
 //	                                   uplink × (SEGMENT_HOSE_STATIC_RTT_MS (112) + D0) / the mean frame
 //	SEGMENT_HOSE_FRAME_SLOTS=1         a batched answer takes a slot per frame, not one for the batch
 //	SEGMENT_HOSE_PEER_CAP=<frames>     at most this many frames in flight to any one peer
-//	SEGMENT_HOSE_BYTE_UNIT=1           the window counts data bytes (protocol-v2 §4.11, X3 recommended,
-//	                                   experimental): W_BYTES = the static W × the frame size it was
-//	                                   sized with; the entry chosen before the room; control takes none
-//	                                   (fork HoseConfig.ByteUnit; not with SEGMENT_HOSE_BYTES or
-//	                                   SEGMENT_HOSE_MSG_SLOTS, whose byte window is another)
 //	SEGMENT_HOSE_MSG_SLOTS=<n>|uplink  the window over whole messages: n on every node, or each
 //	                                   node's from its uplink as the static window's, with the
 //	                                   message as the frame, plus one
@@ -67,7 +62,6 @@ type hoseKnobs struct {
 	local      bool // the estimate measured at a local plateau
 	forward    bool // the estimate from stamped forward delay; every node stamps its acknowledgements
 	sourceOnly bool
-	bytes      bool // SEGMENT_HOSE_BYTE_UNIT: the window in bytes, ByteUnit set by sized
 	msgUplink  bool // SEGMENT_HOSE_MSG_SLOTS=uplink: the whole-message window sized from each node's uplink
 	frameBytes int
 	prior      float64       // the estimate's start, a multiple of the node's uplink
@@ -138,13 +132,6 @@ func hoseFromEnv(t *testing.T) *hoseKnobs {
 			t.Fatal("SEGMENT_HOSE_ESTIMATE and SEGMENT_HOSE_STATIC are two ways to set one window")
 		}
 	}
-	// SEGMENT_HOSE_BYTE_UNIT=1: X3's byte mode (fork HoseConfig.ByteUnit). SEGMENT_HOSE_BYTES sets
-	// another byte window (fork HoseConfig.Bytes), and the fork refuses the two together; checked
-	// here too, before the whole-message window's early return would drop this knob unread.
-	byteUnit := os.Getenv("SEGMENT_HOSE_BYTE_UNIT")
-	if byteUnit != "" && (os.Getenv("SEGMENT_HOSE_BYTES") != "" || os.Getenv("SEGMENT_HOSE_MSG_SLOTS") != "") {
-		t.Fatal("SEGMENT_HOSE_BYTE_UNIT is a byte window of its own: not with SEGMENT_HOSE_BYTES or SEGMENT_HOSE_MSG_SLOTS")
-	}
 	// SEGMENT_HOSE_MSG_SLOTS=<n>: the window over whole messages (Q153), a fixed n slots on every
 	// node, IDONTWANT as the acknowledgement; needs no bitmaps and no sizing from the uplink.
 	// SEGMENT_HOSE_MSG_SLOTS=uplink: each node's window from its own uplink, card 14's static
@@ -187,12 +174,6 @@ func hoseFromEnv(t *testing.T) *hoseKnobs {
 	}
 	if os.Getenv("SEGMENT_HAVE_BITMAP") == "" || os.Getenv("SEGMENT_HAVE_DISPATCH") == "" {
 		t.Fatal("SEGMENT_HOSE needs SEGMENT_HAVE_BITMAP and SEGMENT_HAVE_DISPATCH")
-	}
-	if byteUnit != "" {
-		if k.staticRTT == 0 || k.estimate {
-			t.Fatal("SEGMENT_HOSE_BYTE_UNIT needs SEGMENT_HOSE_STATIC: the draft's W is fixed")
-		}
-		k.bytes = true
 	}
 	return k
 }
@@ -289,11 +270,6 @@ func (k *hoseKnobs) sized(t *testing.T, links []simlibp2p.NodeLinkSettingsAndCou
 	}
 	t.Logf("      hose static: round trip %v + target %v over %d-byte frames: node 0 window %.0f, relays %.0f..%.0f",
 		c.staticRTT, c.cfg.Target, frameBytes, c.static[0], slices.Min(c.static[1:]), slices.Max(c.static[1:]))
-	if c.bytes {
-		c.cfg.ByteUnit = frameBytes
-		t.Logf("      hose bytes (X3 recommended, experimental): W_BYTES = W × %d data bytes, the framing not counted: node 0 %.0f B, relays %.0f..%.0f B",
-			frameBytes, c.static[0]*float64(frameBytes), slices.Min(c.static[1:])*float64(frameBytes), slices.Max(c.static[1:])*float64(frameBytes))
-	}
 	return &c
 }
 
@@ -479,10 +455,8 @@ func hoseLines(t *testing.T, nw *simNetwork, pub int, offBase []pubsub.OfferStat
 	var off pubsub.OfferStat
 	offers := false
 	var late int64
-	var unit int
-	var over, ctl, dup, ownPicks, ansPicks int64
 	read := func(set []int) (w, lo, hi, qd50, qd90, qmean, wait float64, acks, touts, gated int64, peak int, n int) {
-		late, unit, over, ctl, dup, ownPicks, ansPicks = 0, 0, 0, 0, 0, 0, 0
+		late = 0
 		var ws, los, his, q50, q90, qm, wt []float64
 		ansN, a50s, a90s, off, offers = 0, nil, nil, pubsub.OfferStat{}, false
 		for _, i := range set {
@@ -497,10 +471,6 @@ func hoseLines(t *testing.T, nw *simNetwork, pub int, offBase []pubsub.OfferStat
 			acks += s.Acks
 			touts += s.Timeouts
 			late += s.LateAcks
-			unit = max(unit, s.ByteUnit)
-			over, ctl, dup = over+s.Oversized, ctl+s.ControlNoRoom, dup+s.DupRoomBack
-			o, a := nw.Pubsubs[i].ChooseStats() // atomics: this report runs outside the bubble
-			ownPicks, ansPicks = ownPicks+o, ansPicks+a
 			gated += s.Gated
 			peak = max(peak, s.PeakInflight)
 			if s.Answers > 0 {
@@ -532,14 +502,6 @@ func hoseLines(t *testing.T, nw *simNetwork, pub int, offBase []pubsub.OfferStat
 		}
 		l := fmt.Sprintf("hose [%s %d]: W end %.1f low %.1f high %.1f; queueing p50 %.0fms p90 %.0fms mean %.0fms; acks %d timeouts %d (late acks %d) gated %d wait %.0fms peak in flight %d",
 			name, n, w, lo, hi, q50, q90, qm, acks, touts, late, gated, wait, peak)
-		if unit > 0 {
-			l += fmt.Sprintf(" bytes (the byte window, X3 recommended, experimental: unit %d B; oversized %d, control without room %d, rooms back for a second copy %d)",
-				unit, over, ctl, dup)
-		}
-		if ownPicks > 0 || ansPicks > 0 || os.Getenv("SEGMENT_OWN_FIRST") != "" || os.Getenv("SEGMENT_ANSWERS_FIRST") != "" {
-			l += fmt.Sprintf("; chosen ahead of the head, cumulative over the run (protocol-v2 §4.12, X3 recommended, experimental): own chunks %d, answers %d",
-				ownPicks, ansPicks)
-		}
 		if ansN > 0 {
 			l += fmt.Sprintf("; answers %d, queueing p50 %.0fms p90 %.0fms", ansN, hoseMedian(a50s), hoseMedian(a90s))
 		}

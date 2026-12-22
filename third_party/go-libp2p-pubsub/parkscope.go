@@ -50,9 +50,6 @@ func WithIHaveParkPerGroup(scope func(mid string) (string, bool)) Option {
 
 // parkScopeOf is the group mid belongs to; "" for an id outside any group.
 func (gs *GossipSubRouter) parkScopeOf(mid string) string {
-	if root, _, _, _, ok, malformed := decodeWantV2(mid); ok && !malformed {
-		return root // a v4 WANT (the probe's, a sample's): its group, whatever the id parser makes of it
-	}
 	if gs.parkScope != nil {
 		if g, ok := gs.parkScope(mid); ok {
 			return g
@@ -90,7 +87,6 @@ func (gs *GossipSubRouter) noteGroupBreak(mid string, p peer.ID) {
 			gs.parksCtr.Add(1)
 		}
 		e.until = now.Add(gs.parkTTL)
-		gs.observePull("park", p, mid)
 	}
 }
 
@@ -165,7 +161,6 @@ func (gs *GossipSubRouter) haveHolds(mid string) bool {
 
 // absolvePromise closes p's promise for mid without a charge, as a delivery would.
 func (gs *GossipSubRouter) absolvePromise(mid string, p peer.ID) {
-	gs.seacastAskClosed(p, mid) // nothing of ours is open to p for mid any more (seacast_ask.go)
 	if peers := gs.iwantPromised[mid]; peers != nil {
 		delete(peers, p)
 		if len(peers) == 0 {

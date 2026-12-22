@@ -27,16 +27,6 @@ type pacedJob struct {
 	topic string
 	mids  []string
 	at    time.Time
-	// topics is a typed job's ids per topic (seacast_gossip.go, §4.8: one job per peer over the
-	// path's types); topic and mids are empty then, and the release sends one IHAVE entry per
-	// topic in one RPC, each filtered at release as a single topic's is.
-	topics []pacedTopicIDs
-}
-
-// pacedTopicIDs is one topic's ids within a typed job.
-type pacedTopicIDs struct {
-	topic string
-	mids  []string
 }
 
 type pacedGossip struct {
@@ -128,20 +118,6 @@ func (gs *GossipSubRouter) gossipTo(p peer.ID, topic string, mids []string) {
 	gs.startPacer()
 }
 
-// gossipToTyped hands one peer's typed heartbeat job, several topics' ids at once, to the pacer, or
-// queues one IHAVE per topic for the heartbeat's flush. Router goroutine.
-func (gs *GossipSubRouter) gossipToTyped(p peer.ID, topics []pacedTopicIDs) {
-	if gs.paced == nil {
-		for _, t := range topics {
-			topic := t.topic
-			gs.enqueueGossip(p, &pb.ControlIHave{TopicID: &topic, MessageIDs: gs.haveIHaveIDs(p, t.mids)})
-		}
-		return
-	}
-	gs.paced.queue = append(gs.paced.queue, pacedJob{p: p, topics: topics, at: time.Now()})
-	gs.startPacer()
-}
-
 // pacedBorn stamps an id entering the message cache. Router goroutine.
 func (gs *GossipSubRouter) pacedBorn(mid string) {
 	if gs.paced != nil {
@@ -184,25 +160,6 @@ func (gs *GossipSubRouter) releaseGossip() {
 	if !ok {
 		return
 	}
-	if len(j.topics) > 0 {
-		// A typed job: one IHAVE entry per topic, in one RPC.
-		var ihaves []*pb.ControlIHave
-		for _, t := range j.topics {
-			ids := gs.haveIHaveIDs(j.p, t.mids)
-			if len(ids) == 0 {
-				continue
-			}
-			topic := t.topic
-			ihaves = append(ihaves, &pb.ControlIHave{TopicID: &topic, MessageIDs: ids})
-		}
-		if len(ihaves) == 0 {
-			gs.paced.emptied.Add(1)
-			return
-		}
-		gs.paced.released.Add(1)
-		gs.sendRPC(j.p, rpcWithControl(nil, ihaves, nil, nil, nil, nil), false)
-		return
-	}
 	ids := gs.haveIHaveIDs(j.p, mids)
 	if len(ids) == 0 {
 		gs.paced.emptied.Add(1)
@@ -237,39 +194,6 @@ func (gs *GossipSubRouter) nextPaced(now time.Time) (pacedJob, []string, bool) {
 		}
 		if _, ok := gs.peers[j.p]; !ok {
 			pg.dropped.Add(1)
-			continue
-		}
-		if len(j.topics) > 0 {
-			// A typed job: each topic's ids filtered as a single topic's are; a topic left with
-			// nothing is dropped from the job, a job left with nothing old enough waits at the back.
-			var kept []pacedTopicIDs
-			young := false
-			for _, t := range j.topics {
-				mids := make([]string, 0, len(t.mids))
-				for _, mid := range t.mids {
-					if gs.haveSeenBy(j.p, mid) {
-						continue
-					}
-					if b, ok := pg.born[mid]; ok && now.Sub(b) < pg.minAge {
-						young = true
-						continue
-					}
-					mids = append(mids, mid)
-				}
-				if len(mids) > 0 {
-					kept = append(kept, pacedTopicIDs{topic: t.topic, mids: mids})
-				}
-			}
-			if len(kept) > 0 {
-				j.topics = kept
-				return j, nil, true
-			}
-			if young {
-				pg.deferred.Add(1)
-				pg.queue = append(pg.queue, j)
-				return pacedJob{}, nil, false
-			}
-			pg.emptied.Add(1)
 			continue
 		}
 		mids := make([]string, 0, len(j.mids))
