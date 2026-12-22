@@ -260,12 +260,15 @@ func (p *PubSub) handlePeerDead(s network.Stream) {
 
 func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, outgoing *rpcQueue, firstMessage chan *RPC) {
 	writeRpc := func(rpc *RPC) error {
-		if p.sendDelay > 0 {
+		if d := time.Duration(p.sendDelay.Load()); d > 0 {
 			select {
-			case <-time.After(p.sendDelay):
+			case <-time.After(d):
 			case <-ctx.Done():
 				return ctx.Err()
 			}
+		}
+		if rpc = outgoing.dropSettledProbes(rpc); rpc == nil {
+			return nil // only a probe settled while queued was left: not written (probe_settled)
 		}
 		outgoing.noteAsksWritten(rpc) // v0.5's E: the promise starts now
 		if rpc.lostOnly {
@@ -320,6 +323,10 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 			p.rpcLogger.Debug("failed to send message", "peer", s.Conn().RemotePeer(), "rpc", rpc, "err", err)
 			return err
 		}
+		outgoing.noteRepairWritten(rpc)
+		if rpc.repair && p.repairWritten != nil {
+			p.repairWritten(s.Conn().RemotePeer(), len(rpc.Publish), time.Now())
+		}
 		p.upload.noteWithID(rpc, total, s.Conn().RemotePeer(), p.idGen.RawID)
 		p.rpcLogger.Debug("sent", "peer", s.Conn().RemotePeer(), "rpc", rpc)
 		return nil
@@ -349,6 +356,10 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 		}
 
 		err = writeRpc(rpc)
+		if rpc.done != nil {
+			rpc.done(err)
+			outgoing.hookWritten.Add(1)
+		}
 		outgoing.afterWrite()
 		if err != nil {
 			s.Reset()

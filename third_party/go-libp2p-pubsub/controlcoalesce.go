@@ -54,9 +54,10 @@ func controlOnly(rpc *RPC) bool {
 // pending maps. The clone is shallow on purpose — the published messages are shared pointers that
 // nothing mutates, so folding control onto a queued *data* RPC costs one small allocation and not a
 // copy of the payload. That case is the one that matters: on a link that keeps up, the RPC already
-// waiting is usually a segment push rather than another control RPC.
+// waiting is usually a segment push rather than another control RPC. The result takes dst's place,
+// so it carries dst's receipt to the write (HookHandle.Send).
 func mergedControl(dst, src *RPC) *RPC {
-	out := &RPC{RPC: pb.RPC{Publish: dst.Publish, Subscriptions: dst.Subscriptions, Control: &pb.ControlMessage{}}, from: dst.from}
+	out := &RPC{RPC: pb.RPC{Publish: dst.Publish, Subscriptions: dst.Subscriptions, Control: &pb.ControlMessage{}}, from: dst.from, done: dst.done}
 	for _, c := range []*pb.ControlMessage{dst.GetControl(), src.GetControl()} {
 		if c == nil {
 			continue
@@ -80,7 +81,7 @@ func dedupeHave(lists []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	n, dup := 0, false
 	for _, l := range lists {
 		for _, mid := range l.GetMessageIDs() {
-			if root, _, ok := decodeHave(mid); ok {
+			if root, ok := seacastHaveRoot(mid); ok {
 				if _, seen := last[root]; seen {
 					dup = true
 				}
@@ -96,7 +97,7 @@ func dedupeHave(lists []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	i := 0
 	for _, l := range lists {
 		for _, mid := range l.GetMessageIDs() {
-			if root, _, ok := decodeHave(mid); !ok || last[root] == i {
+			if root, ok := seacastHaveRoot(mid); !ok || last[root] == i {
 				kept = append(kept, mid)
 			}
 			i++

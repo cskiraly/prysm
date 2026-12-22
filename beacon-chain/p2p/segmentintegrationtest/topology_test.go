@@ -18,13 +18,16 @@ package segmentintegrationtest
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -136,9 +139,36 @@ func startBackgroundTraffic(t *testing.T, nw *simNetwork, ctx context.Context, w
 // IHAVE fan-out, so holding it fixed isolates a change in push width from a change in announce
 // width -- and the announce plane is what the pull arms feed on. SEGMENT_IDONTWANT_THRESHOLD
 // moves the message size above which IDONTWANT is emitted.
+//
+// SEGMENT_ANNOUNCE_EXTRA, the announce width beyond the mesh (SEACAST protocol-v2.md's [D5]
+// ANNOUNCE_EXTRA), is the one exception, since it is about the announce width itself. sample (the
+// default) is the mesh plus heartbeat gossip, as before. none and all set Dlazy and GossipFactor to
+// zero, so no heartbeat gossip leaves at all: under none a node offers what it holds only along its
+// mesh; under all it also offers each message it forwards to every joined peer outside the mesh at
+// forward time (WithPhaseAnnounceAllJoined, in phasePubsubOptsMatch), which is why the spec's
+// send_gossip offers nothing under ALL_JOINED. Under a link filter both also remove the filter's
+// lazy channel, the inactive-link ids gossiped to mesh peers.
 func meshParams() pubsub.GossipSubParams {
 	o := meshOverrides()
-	return gossipsim.MeshParams(o.MeshDegree, o.IDontWantThreshold)
+	pp := gossipsim.MeshParams(o.MeshDegree, o.IDontWantThreshold)
+	switch v := announceExtra(); v {
+	case "sample":
+	case "none", "all":
+		pp.Dlazy, pp.GossipFactor = 0, 0
+	}
+	return pp
+}
+
+// announceExtra is SEGMENT_ANNOUNCE_EXTRA: none, sample (the default) or all.
+func announceExtra() string {
+	switch v := os.Getenv("SEGMENT_ANNOUNCE_EXTRA"); v {
+	case "", "sample":
+		return "sample"
+	case "none", "all":
+		return v
+	default:
+		panic(fmt.Sprintf("bad SEGMENT_ANNOUNCE_EXTRA %q (want none, sample or all)", v))
+	}
 }
 
 func meshOverrides() gossipsim.Overrides {
@@ -258,6 +288,12 @@ func simNetworkConfig(t *testing.T, cfg networkConfig) gossipsim.NetworkConfig {
 		t.Logf("latency model geo: %s", summary)
 	default:
 		t.Fatalf("bad SEGMENT_LATENCY_MODEL %q", os.Getenv("SEGMENT_LATENCY_MODEL"))
+	}
+	// SEGMENT_TIER_DELAY adds each tier's egress delay on top (tiers_test.go), as a devnet's tc
+	// netem does; partitioned cells take this function too, so their window check stays a lower bound.
+	if delayed, summary := tierDelayFromEnv(t, latency, n, meshGraphSeed(t)); summary != "" {
+		latency = delayed
+		t.Logf("%s", summary)
 	}
 
 	opts, perNode := substrateOpts(t, n, cfg.links, cfg.pubsubOpts, cfg.perNodeOpts)
@@ -685,6 +721,27 @@ func substrateOpts(t *testing.T, n int, links []simlibp2p.NodeLinkSettingsAndCou
 		t.Logf("offered groups kept per connection: %d (SEGMENT_OFFERED_ROOTS; the fork's default %d)", k, pubsub.OfferedRootsPerPeer)
 	}
 
+	// SEGMENT_ASK_UPLINK_MBPS=<m>: each node's ask window scaled by max(1, m / its uplink), the promise
+	// unchanged (protocol-v2 §4.13, ASK_UPLINK; 50 in the draft). Needs the discipline.
+	askUplink := envMbps("SEGMENT_ASK_UPLINK_MBPS", 0)
+	uplinks := nodeUplinks(links)
+	if askUplink > 0 {
+		if os.Getenv("SEGMENT_IWANT_DISCIPLINE_MS") == "" {
+			t.Fatal("SEGMENT_ASK_UPLINK_MBPS needs SEGMENT_IWANT_DISCIPLINE_MS")
+		}
+		ms, _ := strconv.Atoi(os.Getenv("SEGMENT_IWANT_DISCIPLINE_MS"))
+		byUp := map[int]int{}
+		for _, u := range uplinks {
+			byUp[u]++
+		}
+		var cls []string
+		for _, u := range slices.Sorted(maps.Keys(byUp)) {
+			scale := math.Max(1, float64(askUplink)/float64(u))
+			cls = append(cls, fmt.Sprintf("%d at %.0f Mbps: %.0f ms", byUp[u], float64(u)/1e6, float64(ms)*scale))
+		}
+		t.Logf("ask scaling (protocol-v2 §4.13, ASK_UPLINK %.0f Mbps): the ask window per uplink, the promise unchanged: %s",
+			float64(askUplink)/1e6, strings.Join(cls, "; "))
+	}
 	perNode := func(i int) []pubsub.Option {
 		out := []pubsub.Option{pubsub.WithIHaveRPCObservation(announceStats)}
 		if coalesceControl {
@@ -693,13 +750,18 @@ func substrateOpts(t *testing.T, n int, links []simlibp2p.NodeLinkSettingsAndCou
 		if rr.active && rr.large(i) {
 			out = append(out, reqOpts...)
 		}
+		if askUplink > 0 && (!rr.active || rr.large(i)) && i < len(uplinks) {
+			out = append(out, pubsub.WithAskUplink(int64(askUplink), int64(uplinks[i])))
+		}
 		if perNodeBase != nil {
 			out = append(out, perNodeBase(i)...)
 		}
 		if detRand {
 			out = append(out, pubsub.WithDeterministicRand(detSeed*1000003+int64(i)))
 		}
-		if withholdSet[i] {
+		// SEGMENT_DAS_FAULT=hoard|hoardm (part 4's machine, das_test.go): the drawn nodes hoard instead;
+		// a hoarder answers its probes, so it withholds nothing here (the toy's "faulty and not hoard").
+		if f := os.Getenv("SEGMENT_DAS_FAULT"); withholdSet[i] && f != "hoard" && f != "hoardm" {
 			out = append(out, pubsub.WithIWantWithholding(withholdDelay, &withheld))
 			if withholdFrom >= 0 {
 				from := uint32(withholdFrom)
@@ -831,78 +893,80 @@ func meshLinks(t *testing.T, n, defaultRate int) []simlibp2p.NodeLinkSettingsAnd
 	if tiers := tiersFromEnv(t, n); tiers != nil {
 		return gossipsim.WithFlowBuckets(tierLinks(tiers))
 	}
-	sym := func(bps int) simnet.NodeBiDiLinkSettings {
-		return simnet.NodeBiDiLinkSettings{
-			Downlink: simnet.LinkSettings{BitsPerSecond: bps},
-			Uplink:   simnet.LinkSettings{BitsPerSecond: bps},
-		}
+	var out []simlibp2p.NodeLinkSettingsAndCount
+	for _, c := range linkClasses(t, n, defaultRate) {
+		out = append(out, simlibp2p.NodeLinkSettingsAndCount{
+			LinkSettings: simnet.NodeBiDiLinkSettings{
+				Downlink: simnet.LinkSettings{BitsPerSecond: c.Down},
+				Uplink:   simnet.LinkSettings{BitsPerSecond: c.Up},
+			},
+			Count: c.Count,
+		})
 	}
+	return gossipsim.WithFlowBuckets(out)
+}
 
-	var validator simnet.NodeBiDiLinkSettings
-	up := envMbps("SEGMENT_UP_MBPS", 0)
-	down := envMbps("SEGMENT_DOWN_MBPS", 0)
-	if up > 0 || down > 0 {
+// linkClasses is meshLinks' population as named classes in node order, which the cross-check
+// dump's resolved-network record carries (gossipsim.LinkClass): node 0 alone, "builder" under
+// SEGMENT_BUILDER_UP_MBPS and "source" on the validator link otherwise; then the datacenter block,
+// the slow block and the "home" rest; under the heterogeneity sweep one "sigma" class per node
+// after node 0. meshLinks flattens it, so the record and the network cannot disagree.
+func linkClasses(t *testing.T, n, defaultRate int) []gossipsim.LinkClass {
+	t.Helper()
+	if os.Getenv("SEGMENT_TIERS") != "" {
+		t.Fatal("SEGMENT_TIERS: the links are the tiers', which the resolved-network record does not carry")
+	}
+	sym := func(bps int) (int, int) { return bps, bps }
+
+	var up, down int
+	if envMbps("SEGMENT_UP_MBPS", 0) > 0 || envMbps("SEGMENT_DOWN_MBPS", 0) > 0 {
+		up = envMbps("SEGMENT_UP_MBPS", 0)
+		down = envMbps("SEGMENT_DOWN_MBPS", 0)
 		if up == 0 {
 			up = envMbps("SEGMENT_MESH_MBPS", defaultRate)
 		}
 		if down == 0 {
 			down = 10 * up
 		}
-		validator = simnet.NodeBiDiLinkSettings{
-			Downlink: simnet.LinkSettings{BitsPerSecond: down},
-			Uplink:   simnet.LinkSettings{BitsPerSecond: up},
-		}
 	} else {
-		validator = sym(envMbps("SEGMENT_MESH_MBPS", defaultRate))
+		up, down = sym(envMbps("SEGMENT_MESH_MBPS", defaultRate))
 	}
 
 	// node 0 is the publisher: a datacenter builder if configured, else a plain (home) node.
-	node0 := validator
+	node0 := gossipsim.LinkClass{Name: "source", Up: up, Down: down, Count: 1}
 	if b := envMbps("SEGMENT_BUILDER_UP_MBPS", 0); b > 0 {
-		node0 = sym(b)
+		node0.Name = "builder"
+		node0.Up, node0.Down = sym(b)
 	}
 
 	// The heterogeneity sweep replaces the class blocks with a drawn population, one entry per
 	// node. The builder keeps its own link: mixing the first hop into the population's spread
 	// would confound it with the relay path, which Q33 already paid for once.
-	if up := sigmaUplinks(t, n, validator.Uplink.BitsPerSecond); up != nil {
-		ratio := float64(validator.Downlink.BitsPerSecond) / float64(validator.Uplink.BitsPerSecond)
-		out := []simlibp2p.NodeLinkSettingsAndCount{{LinkSettings: node0, Count: 1}}
+	if ups := sigmaUplinks(t, n, up); ups != nil {
+		ratio := float64(down) / float64(up)
+		out := []gossipsim.LinkClass{node0}
 		for i := 1; i < n; i++ {
-			out = append(out, simlibp2p.NodeLinkSettingsAndCount{
-				LinkSettings: simnet.NodeBiDiLinkSettings{
-					Downlink: simnet.LinkSettings{BitsPerSecond: int(float64(up[i]) * ratio)},
-					Uplink:   simnet.LinkSettings{BitsPerSecond: up[i]},
-				},
-				Count: 1,
-			})
+			out = append(out, gossipsim.LinkClass{Name: "sigma", Up: ups[i], Down: int(float64(ups[i]) * ratio), Count: 1})
 		}
-		t.Logf("      %s", sigmaLinkLine(up))
-		return gossipsim.WithFlowBuckets(out)
+		t.Logf("      %s", sigmaLinkLine(ups))
+		return out
 	}
 
 	rest := n - 1
 	dcCount, slowCount := meshLinkCounts(t, n)
 
-	out := []simlibp2p.NodeLinkSettingsAndCount{{LinkSettings: node0, Count: 1}}
+	out := []gossipsim.LinkClass{node0}
 	if dcCount > 0 {
-		out = append(out, simlibp2p.NodeLinkSettingsAndCount{
-			LinkSettings: sym(envMbps("SEGMENT_DATACENTER_MBPS", 1000*simlibp2p.OneMbps)),
-			Count:        dcCount,
-		})
+		dc, _ := sym(envMbps("SEGMENT_DATACENTER_MBPS", 1000*simlibp2p.OneMbps))
+		out = append(out, gossipsim.LinkClass{Name: "datacenter", Up: dc, Down: dc, Count: dcCount})
 	}
 	if slowCount > 0 {
 		slowUp := envMbps("SEGMENT_SLOW_UP_MBPS", 10*simlibp2p.OneMbps)
-		out = append(out, simlibp2p.NodeLinkSettingsAndCount{
-			LinkSettings: simnet.NodeBiDiLinkSettings{
-				Downlink: simnet.LinkSettings{BitsPerSecond: envMbps("SEGMENT_SLOW_DOWN_MBPS", 2*slowUp)},
-				Uplink:   simnet.LinkSettings{BitsPerSecond: slowUp},
-			},
-			Count: slowCount,
-		})
+		out = append(out, gossipsim.LinkClass{Name: "slow", Up: slowUp, Down: envMbps("SEGMENT_SLOW_DOWN_MBPS", 2*slowUp), Count: slowCount})
 	}
-	out = append(out, simlibp2p.NodeLinkSettingsAndCount{LinkSettings: validator, Count: rest - dcCount - slowCount})
-	return gossipsim.WithFlowBuckets(out)
+	// The home block is appended even when empty, as meshLinks always did.
+	out = append(out, gossipsim.LinkClass{Name: "home", Up: up, Down: down, Count: rest - dcCount - slowCount})
+	return out
 }
 
 // regimeRule is the oracle regime rule (hedge-and-adaptivity plan, E4/E5): SEGMENT_A_REGIME_RULE=1
@@ -1070,6 +1134,14 @@ func phasePubsubOptsMatch(t *testing.T, r int, match func(string) bool) []pubsub
 	opts := []pubsub.Option{
 		pubsub.WithGossipSubParams(pp),
 		pubsub.WithPhaseForwarding(match, r),
+	}
+	// SEGMENT_ANNOUNCE_EXTRA=all: offers to every joined peer at forward time, the push and its
+	// decay on the mesh as before (meshParams turns heartbeat gossip off for it).
+	if announceExtra() == "all" {
+		if os.Getenv("SEGMENT_PHASE_MESHLESS") != "" {
+			t.Fatal("SEGMENT_ANNOUNCE_EXTRA=all excludes SEGMENT_PHASE_MESHLESS")
+		}
+		opts = append(opts, pubsub.WithPhaseAnnounceAllJoined())
 	}
 	if os.Getenv("SEGMENT_PHASE_ANNOUNCE_HOLDERS") != "" {
 		opts = append(opts, pubsub.WithPhaseAnnounceHolders())

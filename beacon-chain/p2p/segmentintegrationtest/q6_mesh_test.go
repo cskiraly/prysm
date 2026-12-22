@@ -246,6 +246,8 @@ type q6Variant struct {
 	offBase []pubsub.OfferStat
 	// askTracers is each node's ask log under SEGMENT_ASK_TRACE (asktrace_test.go), by node index.
 	askTracers map[int]*askTracer
+	// pullTracers is the traced nodes' pull logs under SEGMENT_PULL_TRACE (asktrace_test.go).
+	pullTracers map[int]*pullTracer
 	// spyTracers is each node's spy log under SEGMENT_SPY_TRACE (spytrace_test.go), by node index.
 	spyTracers map[int]*spyTracer
 	// stem is the source's one-hop stem under SEGMENT_SRC_STEM (stem_test.go), nil otherwise;
@@ -265,6 +267,12 @@ type q6Variant struct {
 	// codes a pair as one group (SEGMENT_PAIR=joint).
 	pair       *pairState
 	buildJoint func(t *testing.T, m int) (wireArm, int)
+	// das is the column proxy under SEGMENT_DAS (das_test.go), nil otherwise.
+	das *dasState
+	// payV2 is the payload on SEACAST's path under SEGMENT_SEACAST_PAYLOAD (payload_seacast_test.go), nil otherwise.
+	payV2 *payloadPath
+	// payGo is the payload on seacast-go's path under SEGMENT_SEACASTGO_PAYLOAD (payload_seacastgo_test.go), nil otherwise.
+	payGo *seacastGoPath
 }
 
 // segmentLinkFilter is the symmetric per-(segment, link) activation predicate: sha256 over
@@ -456,6 +464,118 @@ func (v *q6Variant) groupNeed() int {
 	return v.arm.completeAt()
 }
 
+// groupFrames is one group's frame count: the arm's, or a column's under the column proxy.
+func (v *q6Variant) groupFrames() int {
+	if v.das != nil {
+		return v.das.cfg.rows
+	}
+	return len(v.arm.msgs)
+}
+
+// horizonless leaves the horizon's lines out under the column proxy, whose nodes want different sets.
+func (v *q6Variant) horizonless() bool { return v.das != nil }
+
+// completionFaulty is the column proxy's faulty set under a DAS fault (SEGMENT_DAS_FAULT), whose
+// nodes the completion gate reports apart: a liar's claim can cut it off its own custody, which is
+// the fault's effect on the liar, not a delivery failure of the protocol.
+func (v *q6Variant) completionFaulty() map[int]bool {
+	if v.das == nil || os.Getenv("SEGMENT_DAS_FAULT") == "" {
+		return nil
+	}
+	return v.das.faulty
+}
+
+// incompleteNode names a node's class (honest or faulty; supernode, row reconstructor, sampler or
+// ordinary) and the custody columns it has not completed, for the completion gate's line.
+func (v *q6Variant) incompleteNode(i int) string {
+	d := v.das
+	if d == nil {
+		return "no class"
+	}
+	class := "honest"
+	if d.faulty[i] {
+		class = "faulty"
+	}
+	switch {
+	case d.super[i]:
+		class += " supernode"
+	case d.sampler[i]:
+		class += " sampler"
+	case d.recon != nil && d.recon[i]:
+		class += " reconstructor"
+	default:
+		class += " ordinary"
+	}
+	if d.rowSubnet != nil && d.rowSubnet[i] >= 0 {
+		class += fmt.Sprintf(", row subnet %d", d.rowSubnet[i])
+	}
+	var short []string
+	d.mu.Lock()
+	for _, c := range d.custody[i] {
+		if _, ok := d.colAt[i][c]; !ok {
+			short = append(short, strconv.Itoa(c))
+		}
+	}
+	d.mu.Unlock()
+	if len(short) == 0 {
+		// Complete in the store but not signalled (the gate's smoke): its custody, for the trace.
+		var cs []string
+		for _, c := range d.custody[i] {
+			cs = append(cs, strconv.Itoa(c))
+		}
+		return fmt.Sprintf("%s; custody complete, not signalled: %s", class, strings.Join(cs, ","))
+	}
+	return fmt.Sprintf("%s; custody columns not complete: %s of %d", class, strings.Join(short, ","), len(d.custody[i]))
+}
+
+// takeHorizon and horizonLines are the column proxy's own horizon: the path's counters per node at
+// the deadline, read by population after the run (the DAS reporting path).
+// Under SEGMENT_SEACASTGO_PAYLOAD it also reads the hooks' receipts, which the arm's line reports.
+func (v *q6Variant) takeHorizon(at time.Duration) {
+	if v.das != nil {
+		v.das.takeHorizon(at)
+	}
+	if v.payGo != nil {
+		v.payGo.takeReceipts(v.nw)
+	}
+}
+
+// xcMesh is the cross-check dump's graph on seacast-go's Waggle arm: each node's push_out relation; nil otherwise.
+func (v *q6Variant) xcMesh(t *testing.T) [][]int {
+	if v.payGo == nil || !v.payGo.waggle {
+		return nil
+	}
+	return v.payGo.waggleMesh(t)
+}
+
+func (v *q6Variant) horizonLines() []string {
+	if v.das == nil {
+		return nil
+	}
+	return v.das.horizonLines()
+}
+
+// writtenRepair is the rebuilt chunks node i wrote to each peer on seacast-go's path (driver_test.go's
+// horizonRepairer), nil off it: the fork counts its own in OutboundStat.
+func (v *q6Variant) writtenRepair(i int) map[peer.ID][2]int64 {
+	if v.payGo == nil {
+		return nil
+	}
+	return v.payGo.repairTo(i)
+}
+
+// xcDasDump hands the cross-check dump the column proxy's state (xcheck_test.go's xcDasDumper),
+// nil off the proxy.
+func (v *q6Variant) xcDasDump() *dasState { return v.das }
+
+// shapeEdges adds the column proxy's custodian links to the cell's graph (driver_test.go's edgeShaper).
+func (v *q6Variant) shapeEdges(edges []edge) []edge {
+	if v.das == nil {
+		return edges
+	}
+	return v.das.shape(edges)
+}
+
 func (v *q6Variant) wireForm() wireForm {
 	return wireForm{msgs: len(v.arm.msgs), need: v.groupNeed(), unit: v.unit, total: v.arm.total, idBytes: idWidth(v.arm.msgs[0])}
 }
@@ -486,7 +606,32 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		if v.fast != nil && (i != 0 || v.fastNode0) && v.fast[i] {
 			r = v.fastR
 		}
-		if v.phaseMatch != nil {
+		if v.phaseMatch != nil && ((v.das != nil && v.das.cfg.seacast) || v.payV2 != nil || v.payGo != nil) {
+			// Each sets the phase matcher: the small-messages cells' topics, or the topics a SEACAST
+			// path leaves to phase forwarding. One or the other.
+			t.Fatal("a phase topic matcher (small messages) beside SEGMENT_SEACAST, SEGMENT_SEACAST_PAYLOAD or SEGMENT_SEACASTGO_PAYLOAD")
+		}
+		if v.das != nil && v.das.cfg.seacast {
+			// SEGMENT_SEACAST: the column topics on SEACAST's path, the phase matcher excluding
+			// them (the two paths never claim one topic; the path refuses the overlap).
+			colPrefix, rowPrefix := segmentTopic()+"/col/", segmentTopic()+"/row/"
+			opts = phasePubsubOptsMatch(t, r, func(topic string) bool {
+				return !strings.HasPrefix(topic, colPrefix) && !strings.HasPrefix(topic, rowPrefix)
+			})
+			opts = append(opts, v.das.seacastOpts(i, r)...)
+		} else if v.payV2 != nil {
+			// SEGMENT_SEACAST_PAYLOAD: the payload's topic on SEACAST's path at protocol-v2.md §6.1's setting, the
+			// phase matcher excluding it (payload_seacast_test.go); the push degree is the type's RNode, r as here.
+			pay := segmentTopic()
+			opts = phasePubsubOptsMatch(t, r, func(topic string) bool { return topic != pay })
+			opts = append(opts, v.payV2.opts(i, r)...)
+		} else if v.payGo != nil {
+			// SEGMENT_SEACASTGO_PAYLOAD: the payload's topic on seacast-go's node through the router hooks, the phase
+			// matcher excluding it as for v2's path (payload_seacastgo_test.go); the node's RNode is r as here.
+			pay := segmentTopic()
+			opts = phasePubsubOptsMatch(t, r, func(topic string) bool { return topic != pay })
+			opts = append(opts, v.payGo.opts(i, r, v.uplinks[i])...)
+		} else if v.phaseMatch != nil {
 			opts = append(phasePubsubOptsMatch(t, r, v.phaseMatch), pubsub.WithPhaseScopedPull())
 		} else {
 			opts = phasePubsubOpts(t, r)
@@ -545,6 +690,10 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		// After phasePubsubOpts: the option requires WithPhaseForwarding first.
 		opts = append(opts, pubsub.WithPhaseSourcePushDegree(v.phaseRSource))
 	}
+	if v.das != nil && v.das.cfg.reconPush > 0 && v.armName == "phase" && v.das.super[i] {
+		// A supernode's own publications are its rebuilt cells (SEGMENT_DAS_RECON_PUSH).
+		opts = append(opts, pubsub.WithPhaseSourcePushDegree(v.das.cfg.reconPush))
+	}
 	if v.phaseRQuota > 0 && v.armName == "phase" {
 		// After phasePubsubOpts and the HAVE options: the quota requires both.
 		opts = append(opts, pubsub.WithPhaseSourcePushQuota(v.phaseRQuota))
@@ -560,12 +709,13 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		// After the HAVE options: dilution requires the paced origin HAVE (SEGMENT_SRC_HAVE=dilute:<ms> sets it).
 		var count uint32
 		if v.haveComplete {
-			count = uint32(len(v.arm.msgs)) // lint:ignore uintcast -- a group's frame count, at most 256.
+			count = uint32(v.groupFrames()) // lint:ignore uintcast -- a group's frame count, at most 256.
 		}
 		opts = append(opts, pubsub.WithOriginDilute(v.srcDilute, v.groupNeed(), count, &v.disclose))
 	}
-	if v.phaseSelFewest && v.armName == "phase" {
-		// After phasePubsubOpts and the HAVE options: it requires both.
+	if v.phaseSelFewest && v.armName == "phase" && v.payGo == nil {
+		// After phasePubsubOpts and the HAVE options: it requires both. Not under SEGMENT_SEACASTGO_PAYLOAD, which
+		// leaves the HAVE options out, and whose cell has no topic on the phase path to select for.
 		opts = append(opts, pubsub.WithPhaseSelectFewest())
 		if v.phaseSelBacklog > 0 {
 			opts = append(opts, pubsub.WithPhaseSelectFewestBacklog(v.phaseSelBacklog))
@@ -575,7 +725,7 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		}
 		if v.phaseSelDraw != pubsub.PhaseSelectArgmax {
 			// The group's frame count is the deficit's reference for the proportional draw.
-			opts = append(opts, pubsub.WithPhaseSelectFewestTolerant(v.phaseSelDraw, len(v.arm.msgs)))
+			opts = append(opts, pubsub.WithPhaseSelectFewestTolerant(v.phaseSelDraw, v.groupFrames()))
 		}
 	}
 	if v.phaseSrcConns && v.armName == "phase" {
@@ -584,6 +734,21 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 	}
 	if v.stagger != nil {
 		opts = append(opts, v.stagger.opt(i))
+	}
+	if os.Getenv("SEGMENT_IDW_PRUNE") != "" {
+		// SEGMENT_IDW_PRUNE=1: an IDONTWANT also removes the copies already queued to its sender.
+		opts = append(opts, pubsub.WithIDontWantPrunesQueue())
+	}
+	if v.das != nil {
+		opts = append(opts, pubsub.WithRawTracer(v.das.tracers[i]))
+		if v.das.pull != nil && v.das.pull[i] != nil {
+			opts = append(opts, pubsub.WithRawTracer(v.das.pull[i]))
+		}
+		if i != 0 && os.Getenv("SEGMENT_HAVE_BITMAP") != "" && os.Getenv("SEGMENT_HAVE_BITMAP") != "ihave" {
+			// A node publishing cells from its mempool or its reconstruction says it holds them, as a
+			// receiver does; the source keeps tier 4's silent origin.
+			opts = append(opts, pubsub.WithOriginHave())
+		}
 	}
 	opts = append(opts, v.hose.opts(i, func() *simNetwork { return v.nwOf(i) })...)
 	if os.Getenv("SEGMENT_ASK_TRACE") != "" {
@@ -595,6 +760,16 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		v.askTracers[i] = a
 		v.gateMu.Unlock()
 		opts = append(opts, pubsub.WithRawTracer(a))
+	}
+	if pullTraceNodes(t)[i] {
+		pt := &pullTracer{}
+		v.gateMu.Lock()
+		if v.pullTracers == nil {
+			v.pullTracers = make(map[int]*pullTracer)
+		}
+		v.pullTracers[i] = pt
+		v.gateMu.Unlock()
+		opts = append(opts, pubsub.WithRawTracer(pt), pubsub.WithPullObserver(pt.observe))
 	}
 	if spyTraceOut() != "" {
 		s := &spyTracer{withSets: spyTraceSets()}
@@ -643,19 +818,50 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		}
 		opts = append(opts, pubsub.WithPullBudget(k))
 	}
-	// SEGMENT_CONTROL_COALESCE=1 folds a control-only RPC into the RPC already queued for that peer
-	// (controlcoalesce.go), on every node; q6Coalesced counts the folded RPCs over the network.
-	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
-		opts = append(opts, pubsub.WithControlCoalescing(&q6Coalesced))
-	}
 	return opts
 }
 
-// q6Coalesced counts the control RPCs folded under SEGMENT_CONTROL_COALESCE, over every node of the
-// network (the partitions share the process); the small-messages driver reads it per slot.
-var q6Coalesced atomic.Int64
-
 func (v *q6Variant) setup(t *testing.T, nw *simNetwork, p diffusionParams) diffusionRun {
+	if v.das != nil {
+		// The column proxy joins each node to its columns' topics instead of the segment topic.
+		v.pubID, v.nw, v.msgNum = nw.Hosts[v.pub].ID(), nw, 1
+		v.geo = cellGeoFor(t, nw.Len(), v.oneWay)
+		// SEGMENT_DAS_PAYLOAD: the segment topic too, the phase path's, beside the columns; joined
+		// after the columns, or before them (=first).
+		var topics []*pubsub.Topic
+		var subs []*pubsub.Subscription
+		cancelSubs := func() {}
+		payloadMesh := func(when string) {
+			var mesh, known []float64
+			for i, ps := range nw.Pubsubs {
+				mesh = append(mesh, float64(tracersMeshInTopic(v, i, segmentTopic())))
+				known = append(known, float64(len(ps.ListPeers(segmentTopic()))))
+			}
+			sort.Float64s(mesh)
+			sort.Float64s(known)
+			t.Logf("      payload topic %s: mesh per node min %.0f median %.0f max %.0f, known topic peers min %.0f median %.0f max %.0f",
+				when, mesh[0], mesh[len(mesh)/2], mesh[len(mesh)-1], known[0], known[len(known)/2], known[len(known)-1])
+		}
+		if v.das.cfg.payload && v.das.cfg.payloadFirst {
+			topics, subs, cancelSubs = joinAndSubscribeAll(t, nw, false)
+			payloadMesh("joined first, after its settle")
+		}
+		v.das.join(t, nw, v)
+		t.Logf("      %s", v.das.graphLine())
+		for _, pt := range v.pullTracers {
+			pt.setMessage(v.pullArm()) // the column proxy's cells return below, before the general setup
+		}
+		if v.das.cfg.payload && !v.das.cfg.payloadFirst {
+			topics, subs, cancelSubs = joinAndSubscribeAll(t, nw, false)
+			payloadMesh("joined after the columns, after its settle")
+		}
+		if v.das.cfg.payload {
+			v.das.uplinks, v.das.geo = v.uplinks, v.geo
+			cancel := func() { cancelSubs(); v.das.cancel() }
+			return &q6Run{v: v, nw: nw, topics: topics, subs: subs, cancelSubs: cancel, n: nw.Len()}
+		}
+		return &q6Run{v: v, nw: nw, cancelSubs: v.das.cancel, n: nw.Len()}
+	}
 	topics, subs, cancelSubs := joinAndSubscribeAll(t, nw, false)
 	v.pubID = nw.Hosts[v.pub].ID()
 	v.nw = nw
@@ -682,12 +888,21 @@ func (v *q6Variant) setup(t *testing.T, nw *simNetwork, p diffusionParams) diffu
 	for _, a := range v.askTracers {
 		a.setMessage(v.arm)
 	}
+	for _, pt := range v.pullTracers {
+		pt.setMessage(v.pullArm())
+	}
 	if v.phaseSelGuard > 0 {
 		v.guard.setup(t, nw)
 		v.guard.reset(v.pub)
 	}
 	v.setSpyMessage()
 	r := &q6Run{v: v, nw: nw, topics: topics, subs: subs, cancelSubs: cancelSubs, n: nw.Len()}
+	if v.payGo != nil {
+		// SEGMENT_SEACASTGO_PAYLOAD: every node's driver attached, the subscriptions drained; the cell's end stops the
+		// nodes' heartbeats before the subscriptions go.
+		v.payGo.setup(t, nw, subs)
+		r.cancelSubs = func() { v.payGo.stop(); cancelSubs() }
+	}
 	if v.pair != nil && v.pair.mode == "topics" {
 		var cancelB func()
 		r.topicsB, r.subsB, cancelB = v.pair.joinB(t, nw)
@@ -709,11 +924,30 @@ func (v *q6Variant) nextMessage(t *testing.T, m, pub int) {
 			group = string(k.group[:])
 		}
 	}
-	whole, segs, _ := v.build(t, m)
-	v.whole = whole
-	v.arm = whole
-	if v.armName != "whole" {
-		v.arm = segs
+	if v.das != nil {
+		b := dasBuild(t, v.das.cfg, m)
+		if v.das.cfg.rowsLive() {
+			dasBuildRows(t, b, v.das.cfg, v.das.seed) // the rows' map, roots, forms and ids (das_rows_test.go)
+		}
+		v.arm = b.msgArm(v.das.cfg)
+		v.das.newMessage(b)
+		if v.das.cfg.payload {
+			_, segs, _ := v.build(t, m)
+			v.das.payloadArm = segs
+		}
+	} else {
+		whole, segs, _ := v.build(t, m)
+		v.whole = whole
+		v.arm = whole
+		if v.armName != "whole" {
+			v.arm = segs
+		}
+		if v.payV2 != nil {
+			v.payV2.note(t, m, v.arm)
+		}
+		if v.payGo != nil {
+			v.payGo.note(t, m, v.arm)
+		}
 	}
 	if v.pair != nil {
 		v.pair.set(t, v, v.arm, m)
@@ -734,6 +968,9 @@ func (v *q6Variant) nextMessage(t *testing.T, m, pub int) {
 	v.offBase = hoseNewWindow(v.nw)
 	for _, a := range v.askTracers {
 		a.setMessage(v.arm)
+	}
+	for _, pt := range v.pullTracers {
+		pt.setMessage(v.pullArm())
 	}
 	v.setSpyMessage()
 	if v.stem != nil {
@@ -763,6 +1000,28 @@ func (v *q6Variant) onTimeout(*testing.T, int, int) {
 func (v *q6Variant) report(t *testing.T, s diffusionStats) {
 	if v.pair != nil {
 		t.Logf("        %s", v.pair.line(s.startAt, s.pub, s.n))
+	}
+	if v.das != nil && s.tracers != nil {
+		for _, l := range v.das.line(s, v.nw) {
+			t.Logf("        %s", l)
+		}
+	}
+	if v.payV2 != nil {
+		t.Logf("        %s", v.payV2.line(t))
+	}
+	if v.payGo != nil {
+		for _, l := range v.payGo.lines(t, s.msg) {
+			t.Logf("        %s", l)
+		}
+	}
+	if len(v.pullTracers) > 0 && v.nw != nil {
+		hosts := make([]peer.ID, len(v.nw.Hosts))
+		for i, h := range v.nw.Hosts {
+			hosts[i] = h.ID()
+		}
+		for _, l := range pullTraceReport(t, v.pullTracers, hosts, s.startAt, v.pullArm().completeAt()) {
+			t.Logf("        %s", l)
+		}
 	}
 	if out := diffusionOut(); diffusionCurves() && out != "" && len(v.arm.msgs) > 0 {
 		ids := segmentIDs(v.arm)
@@ -1077,18 +1336,35 @@ func (r *q6Run) settle(t *testing.T, tracers []*recordingTracer) string {
 	// Assert the mesh rather than trusting the sleep inside the join, and record the sizes: they
 	// are the evidence that connectivity degree and mesh degree now differ, which is what makes
 	// non-mesh peers exist.
+	if r.v.das != nil {
+		r.v.tracers = tracers
+		return r.v.das.settle(t, tracers)
+	}
 	if r.subsB != nil {
 		return summariseMesh(awaitMeshMany(t, tracers, 2, false))
 	}
 	// On the run's network, so that a partitioned cell's partitions check the mesh together.
 	sum := summariseMesh(awaitMeshOn(t, r.nw, tracers, false))
 	r.v.tracers = tracers
+	if r.v.payGo != nil && r.v.payGo.waggle {
+		// SEGMENT_SEACASTGO_WAGGLE: the binding's observers feed the tracers from here on.
+		r.v.payGo.settleWaggle(tracers)
+	}
 	if out := topoDumpOut(); out != "" {
 		line, err := writeTopoDump(out, r.nw, r.v.uplinks, r.v.geo)
 		if err != nil {
 			t.Fatalf("writing the topology dump: %v", err)
 		}
 		t.Logf("      %s", line)
+	}
+	if out := meshDumpOut(); out != "" {
+		lines, err := writeMeshDump(out, r.nw, tracers, r.v.geo)
+		if err != nil {
+			t.Fatalf("writing the mesh dump: %v", err)
+		}
+		for _, line := range lines {
+			t.Logf("      %s", line)
+		}
 	}
 	if r.v.stem != nil {
 		// The first message's stem is drawn once the publisher's mesh is up, so it can avoid it.
@@ -1244,8 +1520,10 @@ func (v *q6Variant) watchNode(ctx context.Context, idx int, ps *pubsub.PubSub, s
 		v.predictGaps = append(v.predictGaps, gap)
 		v.gateMu.Unlock()
 	}
-	// D6 step 2: the completed node holds every frame of the group and says so at once.
-	if v.haveComplete {
+	// D6 step 2: the completed node holds every frame of the group and says so at once. Not on v2's path
+	// (SEGMENT_SEACAST_PAYLOAD): the fork's machine makes the decode claim and decodes, and a HaveAll here would mark
+	// every chunk held before the decode installs, so it rebuilt and repaired nothing (step 5's repair trace).
+	if v.haveComplete && v.payV2 == nil {
 		if root, _, ok := haveIndexOf(lastMid); ok {
 			ps.HaveAll(sub.Topic(), root, uint32(len(arm.msgs)))
 			if v.rebuilt != nil {
@@ -1264,6 +1542,11 @@ func (v *q6Variant) watchNode(ctx context.Context, idx int, ps *pubsub.PubSub, s
 }
 
 func (r *q6Run) watch(ctx context.Context, wg *sync.WaitGroup, start time.Time, signal func(int, time.Duration)) {
+	if r.v.payGo != nil {
+		// SEGMENT_SEACASTGO_PAYLOAD: a node completes when its node completes the group (seacast-go's EvCompleted).
+		r.v.payGo.watch(ctx, wg, r.v.msgNum, r.v.pub, start, signal)
+		return
+	}
 	stem := -1
 	var handOff []int
 	if r.v.stem != nil {
@@ -1281,6 +1564,24 @@ func (r *q6Run) watch(ctx context.Context, wg *sync.WaitGroup, start time.Time, 
 		// The chosen are drawn from the publisher's mesh as it stands at publish.
 		r.v.stagger.arm(r.v.msgNum, r.v.pub, r.v.tracers[r.v.pub].MeshPeerIDs(), r.v.arm, start)
 	}
+	if r.v.das != nil {
+		r.v.das.arm(wg, start)
+	}
+	// SEGMENT_TEST_SILENT_FAULTY (the honest-only gate's smoke, test only): the lowest-numbered faulty node
+	// under a DAS fault never signals its completion, so the gate's wait ends on the honest nodes at the
+	// horizon and cancels that node's watcher.
+	silent := -1
+	if os.Getenv("SEGMENT_TEST_SILENT_FAULTY") != "" {
+		for i := range r.v.completionFaulty() {
+			if i != r.v.pub && (silent < 0 || i < silent) {
+				silent = i
+			}
+		}
+		// SEGMENT_TEST_SILENT_NODE picks the node instead (any class), to split a smoke's effect by node.
+		if n, err := strconv.Atoi(os.Getenv("SEGMENT_TEST_SILENT_NODE")); err == nil {
+			silent = n
+		}
+	}
 	for i := range r.n {
 		signal := signal
 		switch {
@@ -1297,7 +1598,17 @@ func (r *q6Run) watch(ctx context.Context, wg *sync.WaitGroup, start time.Time, 
 		go func(idx int) {
 			defer wg.Done()
 			ok := false
-			if r.v.pair != nil && r.v.pair.mode == "joint" {
+			if r.v.das != nil {
+				if r.v.das.cfg.payload {
+					// The payload's own watcher: its completion is recorded apart, not signalled.
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						r.v.das.watchPayload(ctx, r.v, idx, r.nw.Pubsubs[idx], r.subs[idx], start)
+					}()
+				}
+				ok = r.v.das.watchNode(ctx, r.v, idx, r.nw.Pubsubs[idx], r.nw.Hosts[idx].ID())
+			} else if r.v.pair != nil && r.v.pair.mode == "joint" {
 				ok = r.v.pair.watchJoint(ctx, r.v, idx, r.nw.Pubsubs[idx], r.subs[idx])
 			} else if r.v.pair != nil {
 				subs := []*pubsub.Subscription{r.subs[idx]}
@@ -1308,6 +1619,14 @@ func (r *q6Run) watch(ctx context.Context, wg *sync.WaitGroup, start time.Time, 
 			} else {
 				ok = r.v.watchNode(ctx, idx, r.nw.Pubsubs[idx], r.subs[idx])
 			}
+			if ok && idx == silent {
+				// The gate's smoke: this faulty node's completion is held back and (hold) its watcher
+				// kept until its context ends, as a faulty node that never completes keeps it.
+				if os.Getenv("SEGMENT_TEST_SILENT_FAULTY") == "hold" {
+					<-ctx.Done()
+				}
+				return
+			}
 			if ok {
 				signal(idx, time.Since(start))
 			}
@@ -1316,7 +1635,20 @@ func (r *q6Run) watch(ctx context.Context, wg *sync.WaitGroup, start time.Time, 
 }
 
 func (r *q6Run) publish(ctx context.Context, t *testing.T) error {
+	if r.v.payGo != nil {
+		// SEGMENT_SEACASTGO_PAYLOAD: the publisher's node publishes the group through its driver.
+		return r.v.payGo.publish(ctx, r.v.msgNum, r.v.pub)
+	}
 	arm := r.v.arm
+	if r.v.das != nil {
+		if err := r.v.das.publish(ctx, r.nw); err != nil {
+			return err
+		}
+		if r.v.das.cfg.payload {
+			return r.v.das.publishPayload(ctx, r.topics[r.v.pub], r.nw.Pubsubs[r.v.pub])
+		}
+		return nil
+	}
 	if r.v.pair != nil {
 		var topicB *pubsub.Topic
 		if r.topicsB != nil {
@@ -1519,4 +1851,22 @@ func (g *guardCounts) line(grace time.Duration) string {
 	defer g.mu.Unlock()
 	return fmt.Sprintf("sel-guard (grace %v): %d (peer, group) pairs demoted = attacker %d (%d distinct of %d) + honest %d (%d distinct) + unknown %d; by the publisher %d",
 		grace, g.attacker+g.honest+g.unknown, g.attacker, len(g.distinct), len(g.attackers), g.honest, len(g.honestPeers), g.unknown, g.bySource)
+}
+
+// tracersMeshInTopic is node i's mesh size in topic by the proxy's tracer (installed before setup;
+// the standard tracers reach the variant only at settle).
+func tracersMeshInTopic(v *q6Variant, i int, topic string) int {
+	if v.das == nil || i >= len(v.das.tracers) || v.das.tracers[i] == nil {
+		return 0
+	}
+	return len(v.das.tracers[i].meshOf(topic))
+}
+
+// pullArm is the payload the pull tracer follows: the payload beside the columns under the column
+// proxy (SEGMENT_DAS_PAYLOAD), else the cell's own arm.
+func (v *q6Variant) pullArm() wireArm {
+	if v.das != nil && len(v.das.payloadArm.msgs) > 0 {
+		return v.das.payloadArm
+	}
+	return v.arm
 }

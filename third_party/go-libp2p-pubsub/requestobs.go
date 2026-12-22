@@ -69,7 +69,9 @@ var errRequestObservationRouter error = requestObservationError{}
 // noteIWantSent records a dispatched IWANT. Router goroutine; called beside the promise tracker
 // at every dispatch site, so a request the tracer promises is a request the ledger holds.
 func (gs *GossipSubRouter) noteIWantSent(p peer.ID, mids []string) {
-	if gs.tailAsks != nil { // the tail hedge's lifetime count per id (tailbounds.go)
+	gs.seacastAskQueued(p, mids) // outstanding to p until written, dropped or closed (seacast_ask.go)
+	gs.seacastNoteAsked(p, mids) // the path's admission registry: the ask is known at the arrival (seacast_want.go)
+	if gs.tailAsks != nil {      // the tail hedge's lifetime count per id (tailbounds.go)
 		for _, mid := range mids {
 			gs.tailAsks[mid]++
 		}
@@ -91,6 +93,9 @@ func (gs *GossipSubRouter) noteIWantSent(p peer.ID, mids []string) {
 // noteIWantDropped marks the latest ask of each mid to p as dropped at the queue. Router
 // goroutine, from doDropRPC.
 func (gs *GossipSubRouter) noteIWantDropped(p peer.ID, mids []string) {
+	for _, mid := range mids {
+		gs.seacastAskClosed(p, mid) // never left: not outstanding
+	}
 	if gs.reqLedger == nil {
 		return
 	}
@@ -199,6 +204,17 @@ type OutboundStat struct {
 	// slots it took (WithDispatchCredits).
 	CreditWait     time.Duration
 	CreditAcquires int64
+	// OwnFirst and AnswersFirst count pops that chose an own chunk, or an answer, over the head
+	// (WithOwnChunksFirst, WithAnswersFirst; choose.go).
+	OwnFirst, AnswersFirst int64
+	// RepairFrames counts the rebuilt chunks written to the peer (§4.6's push_rebuilt), after the
+	// dispatch-time cancel, and RepairBytes their data bytes.
+	RepairFrames, RepairBytes int64
+	// HookSends counts the RPCs the queue took with a receipt (HookHandle.Send's done), HookReceipts
+	// the receipts fired (at the write, or as the queue closed), and HookPending those RPCs still
+	// queued or being written. The rest, HookSends - HookReceipts - HookPending, left the queue
+	// without a write and without a receipt. Measurement only.
+	HookSends, HookReceipts, HookPending int64
 }
 
 // OutboundStats snapshots every peer's outbound queue, on the router goroutine (the peer table

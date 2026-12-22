@@ -53,6 +53,11 @@ type HoseConfig struct {
 	// bounds its own uplink; this bounds what it commits to one receiver's downlink, which a
 	// fast sender fills long before its own window binds (Q144).
 	PeerCap int
+	// ByteUnit, when positive, makes the window count bytes (hosebytes.go): its capacity is the frame
+	// limit times ByteUnit, the frame size the window was sized with, and a frame takes its wire
+	// size in room (protocol-v2 §4.11, W_BYTES = W × CHUNK_BYTES). Zero keeps the frame count. It is
+	// the draft's byte mode, apart from Bytes below: not with Bytes, MessageSlots or Share.
+	ByteUnit int
 	// MessageSlots is the window over whole messages, for a node without HAVE bitmaps: a slot
 	// per message popped to a peer, returned by that peer's IDONTWANT for it or the timeout
 	// (Q153, the whole-message concurrency cap). The window is usually static and small, one to
@@ -94,7 +99,7 @@ type hoseWindow struct {
 
 	mu       sync.Mutex
 	w        float64
-	inflight int // frames or messages in flight, or bytes under cfg.Bytes
+	inflight int // frames or messages in flight, or bytes under cfg.Bytes or the byte mode (ByteUnit)
 	// waiters are the writers waiting for credit, in arrival order. Without a sharing rule a freed
 	// slot goes to the lowest class (WithFrameClassGrants), first come within it; all classes
 	// zero is plain FIFO. With one, the rule picks (share.go).
@@ -111,6 +116,13 @@ type hoseWindow struct {
 	waitTime         time.Duration
 	acquires, gateOn int64
 	peakInflight     int
+
+	// Byte mode (hosebytes.go), under mu: the writers waiting for room, first come first served, and
+	// the counters the draft's rules move: chunks admitted alone into an empty window though larger
+	// than it, control-only entries sent while the frame window would have held them, and rooms
+	// given back for a second copy in flight to the same peer.
+	line                                  []*hoseLineWaiter
+	oversized, controlNoRoom, dupRoomBack int64
 
 	// onFree, when set, is told that a slot is free after every waiting pop was served: the
 	// offer pump's kick (hoseoffer.go). Called under mu; it must only start work elsewhere.
@@ -143,6 +155,15 @@ func WithHoseWindow(cfg HoseConfig) Option {
 		if cfg.Timeout <= 0 || cfg.Kp <= 0 {
 			return fmt.Errorf("hose window needs a positive timeout and gain")
 		}
+		if cfg.ByteUnit < 0 {
+			return fmt.Errorf("hose window's byte unit must not be negative")
+		}
+		if gs, ok := ps.rt.(*GossipSubRouter); ok && cfg.ByteUnit > 0 && gs.have != nil && gs.have.classGrants {
+			return fmt.Errorf("a byte window's line is first come first served: no frame class grants")
+		}
+		if cfg.ByteUnit > 0 && (cfg.Bytes || cfg.MessageSlots || cfg.Share != nil) {
+			return fmt.Errorf("the byte mode (ByteUnit) has its own line: not with Bytes, MessageSlots or a sharing rule")
+		}
 		if cfg.Share != nil {
 			if err := cfg.Share.validate(); err != nil {
 				return err
@@ -152,6 +173,9 @@ func WithHoseWindow(cfg HoseConfig) Option {
 			}
 			if gs, ok := ps.rt.(*GossipSubRouter); ok && gs.have != nil && gs.have.class != nil {
 				return fmt.Errorf("a sharing rule and frame classes would rank the same frames: one or the other")
+			}
+			if gs, ok := ps.rt.(*GossipSubRouter); ok && gs.have != nil && (gs.have.ownFirst || gs.have.answersFirst) {
+				return errChooseAndShare
 			}
 		}
 		if cfg.Bytes && cfg.Estimate != nil {
@@ -187,25 +211,28 @@ func WithHoseAck() Option {
 
 // hoseAckDuplicate acknowledges a frame that arrived as a duplicate, which never reaches
 // Preprocess: without it the sender's slot waits out the full timeout and yields no sample, so
-// every answer overtaken by another copy read as a loss (Q131, the collapse at σ = 0.7).
-func (gs *GossipSubRouter) hoseAckDuplicate(mid string, from peer.ID) {
+// every answer overtaken by another copy read as a loss (Q131, the collapse at σ = 0.7). Reports
+// whether an acknowledgement was sent.
+func (gs *GossipSubRouter) hoseAckDuplicate(mid string, from peer.ID) bool {
 	if h := gs.p.hose; h != nil && h.cfg.MessageSlots && gs.have == nil {
 		// A duplicate whole message: its IDONTWANT went out on the first copy, to other peers;
 		// this sender's slot needs one too.
 		if from != gs.p.host.ID() && gs.feature(GossipSubFeatureIdontwant, gs.peers[from]) {
 			gs.sendRPC(from, rpcWithControl(nil, nil, nil, nil, nil, []*pb.ControlIDontWant{{MessageIDs: []string{mid}}}), true)
+			return true
 		}
-		return
+		return false
 	}
 	if !gs.hoseAck || gs.have == nil || from == gs.p.host.ID() || !gs.feature(GossipSubFeatureIdontwant, gs.peers[from]) {
-		return
+		return false
 	}
 	ids := append(gs.hoseAckIDs([]string{mid}), gs.haveOriginSentAck(from, mid)...)
 	if len(ids) == 0 {
-		return // our own frame under OriginHaveNone: no HAVE, so no acknowledgement
+		return false // our own frame under OriginHaveNone: no HAVE, so no acknowledgement
 	}
 	ack := rpcWithControl(nil, nil, nil, nil, nil, []*pb.ControlIDontWant{{MessageIDs: ids}})
 	gs.sendRPC(from, ack, true)
+	return true
 }
 
 // limit is the window as a frame or message count, or as bytes under cfg.Bytes.
@@ -332,7 +359,8 @@ func (h *hoseWindow) release(qd time.Duration, sampled, answer bool) {
 	h.releaseN(1, qd, sampled, answer)
 }
 
-// releaseN returns n of credit: a slot, or a frame's or message's bytes under cfg.Bytes.
+// releaseN returns n of credit: a slot, or a frame's or message's bytes under cfg.Bytes or the byte
+// mode (ByteUnit).
 func (h *hoseWindow) releaseN(n int, qd time.Duration, sampled, answer bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -390,6 +418,10 @@ func (h *hoseWindow) unusedN(n int) {
 }
 
 func (h *hoseWindow) wakeLocked() {
+	if h.byteMode() {
+		h.wakeLineLocked()
+		return
+	}
 	for len(h.waiters) > 0 && (h.cfg.Passive || h.inflight < h.limit()) {
 		best := h.pickWaiterLocked()
 		h.noteGrantLocked(best)
@@ -411,6 +443,12 @@ func (h *hoseWindow) free() float64 {
 	if h.cfg.Passive {
 		return math.Inf(1)
 	}
+	if h.byteMode() {
+		if len(h.line) > 0 {
+			return 0
+		}
+		return float64(h.capacityLocked()-h.inflight) / float64(h.cfg.ByteUnit)
+	}
 	if len(h.waiters) > 0 {
 		return 0
 	}
@@ -428,6 +466,7 @@ func (p *PubSub) ResetHoseStats() {
 	defer h.mu.Unlock()
 	h.samples, h.ansSamples = nil, nil
 	h.acks, h.timeouts, h.lateAcks, h.acquires, h.gateOn, h.waitTime = 0, 0, 0, 0, 0, 0
+	h.oversized, h.controlNoRoom, h.dupRoomBack = 0, 0, 0
 	h.wLo, h.wHi, h.peakInflight = h.w, h.w, h.inflight
 }
 
@@ -438,12 +477,16 @@ type HoseStat struct {
 	LateAcks            int64 // acknowledgements after a timeout, sampled (not in Acks)
 	Acquires, Gated     int64
 	WaitTime            time.Duration
-	PeakInflight        int
+	PeakInflight        int // frames, or in byte mode bytes
 	QueueP50, QueueP90  time.Duration
 	QueueMean, QueueMax time.Duration
 	// Answers is how many of the acks were pull answers, AnswerP50/P90 their queueing.
 	Answers              int
 	AnswerP50, AnswerP90 time.Duration
+	// ByteUnit is the byte mode's unit (0: frames); Oversized, ControlNoRoom and DupRoomBack its
+	// counters (hosebytes.go).
+	ByteUnit                              int
+	Oversized, ControlNoRoom, DupRoomBack int64
 }
 
 // HoseStats reads the node's hose window; ok is false when none is installed.
@@ -455,7 +498,8 @@ func (p *PubSub) HoseStats() (HoseStat, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := HoseStat{W: h.w, WLo: h.wLo, WHi: h.wHi, Acks: h.acks, Timeouts: h.timeouts, LateAcks: h.lateAcks,
-		Acquires: h.acquires, Gated: h.gateOn, WaitTime: h.waitTime, PeakInflight: h.peakInflight}
+		Acquires: h.acquires, Gated: h.gateOn, WaitTime: h.waitTime, PeakInflight: h.peakInflight,
+		ByteUnit: h.cfg.ByteUnit, Oversized: h.oversized, ControlNoRoom: h.controlNoRoom, DupRoomBack: h.dupRoomBack}
 	if n := len(h.samples); n > 0 {
 		sorted := append([]time.Duration(nil), h.samples...)
 		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
@@ -483,7 +527,7 @@ type sentFrame struct {
 	bound   bool  // pops were waiting on the window when it went: a rate under it is a floor
 	ans     bool
 	expired bool // its timeout returned the slot; a late acknowledgement still samples
-	cost    int  // the credit it holds: its bytes under HoseConfig.Bytes; 0 is one slot
+	cost    int  // the credit it holds: its bytes under HoseConfig.Bytes or the byte mode; 0 is one slot
 }
 
 // credit is the window credit a frame in flight holds.
@@ -798,6 +842,9 @@ func (q *rpcQueue) hoseExpire(root string, idx uint32, at time.Time) {
 	e.expired = true
 	q.hoseSent.at[root][idx] = e
 	q.hosePeerReleasedLocked()
+	if q.onHoseExpire != nil {
+		q.onHoseExpire(root, idx) // the first timeout only: a frame's later expiry below deletes it
+	}
 	q.hose.releaseN(e.credit(), 0, false, false)
 	time.AfterFunc(time.Duration(hoseLateHorizon-1)*q.hose.cfg.Timeout, func() { q.hoseExpire(root, idx, at) })
 }
@@ -854,6 +901,10 @@ func (q *rpcQueue) hoseCloseLocked() {
 		q.hoseHolding = false
 		q.hose.unusedN(q.hoseReservedLocked())
 		q.hoseReserved = 0
+	}
+	if q.hoseLine != nil {
+		q.hose.leaveLine(q.hoseLine)
+		q.hoseLine.signal() // a writer waiting for room wakes to the close
 	}
 	if q.hoseSent == nil {
 		return

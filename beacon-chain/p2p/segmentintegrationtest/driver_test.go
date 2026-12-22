@@ -18,6 +18,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -81,9 +83,31 @@ type diffusionStats struct {
 	horizon  *horizonSnapshot
 	compAt   []time.Duration
 	rxAtComp []int
+	// repairLate is the block's repair writes taken at the horizon, with SEGMENT_REPAIR_LATE
+	// (repairlate_test.go); nil without it.
+	repairLate *repairLate
+	// repairPops is the block's pops of rebuilt chunks taken at the horizon, with SEGMENT_REPAIR_LATE.
+	repairPops []repairPop
 	// pub is the message's publisher; msg and msgs place it in a multi-message cell (1 of 1
 	// otherwise).
 	pub, msg, msgs int
+	// The completion gate by class, for a variant whose faulty nodes are reported apart from it
+	// (completionClasser): the honest completions the gate waits for, the faulty ones it waits
+	// for only until the horizon, and the line naming each node still incomplete when the wait
+	// ended (empty when the variant names no classes and the wait did not time out).
+	honestDone, faultyDone int
+	completionLine         string
+}
+
+// completionClasser is an optional variant hook: a variant whose faulty nodes are reported apart
+// from the completion gate. The gate waits for every node until the horizon, as it always has, and
+// after it for the honest nodes only, so a faulty node that never completes (a liar cut off by its
+// own claim) ends neither the block nor the cell; its completion is reported on its own line.
+type completionClasser interface {
+	// completionFaulty is the set of faulty nodes, nil or empty when the cell has none.
+	completionFaulty() map[int]bool
+	// incompleteNode names node i's class and what it lacks, for the line of incomplete nodes.
+	incompleteNode(i int) string
 }
 
 // completionEvent is one node reaching its completion predicate, at a virtual time relative to
@@ -142,6 +166,42 @@ type prePublisher interface {
 	prePublish(t *testing.T, ctx context.Context, wg *sync.WaitGroup)
 }
 
+// edgeShaper is an optional variant hook: a variant whose nodes keep links a random regular graph
+// does not give them (the column proxy's custodian links, das_test.go) adds them to the cell's graph
+// before the network is built.
+type edgeShaper interface {
+	shapeEdges(edges []edge) []edge
+}
+
+// horizonless is an optional variant hook: true leaves the horizon's lines out of the report.
+type horizonless interface {
+	horizonless() bool
+}
+
+// horizonExtra is an optional variant hook: the variant reads its own state at the horizon (in
+// the bubble, at the deadline) and prints its own lines for it after the run.
+type horizonExtra interface {
+	takeHorizon(at time.Duration)
+	horizonLines() []string
+}
+
+// horizonRepairer is an optional variant hook: the rebuilt chunks node i wrote to each peer outside
+// the fork's queues since the message's publish, and their data bytes, which the horizon's repair
+// line counts beside the fork's (nil for none).
+type horizonRepairer interface {
+	writtenRepair(i int) map[peer.ID][2]int64
+}
+
+// shapedGraph is the base graph with the variant's links added, the base left as it was.
+func shapedGraph(t *testing.T, n int, v variant, base []edge) []edge {
+	t.Helper()
+	edges := append(make([]edge, 0, len(base)), base...)
+	if es, ok := v.(edgeShaper); ok {
+		edges = es.shapeEdges(edges)
+	}
+	return edges
+}
+
 // announceRetryCeiling is one tick past the longest sleep pubsub's announceRetry can take
 // (`1+rand.Intn(1000)` ms, upstream pubsub.go). See the drain in runDiffusion.
 const announceRetryCeiling = 1001 * time.Millisecond
@@ -169,6 +229,25 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 	if len(spoofers) > 0 {
 		t.Logf("      completion waits for %d nodes: %d IDONTWANT spoofers are reported by class, not waited for", need(0), len(spoofers))
 	}
+	// A classing variant's faulty nodes are waited for until the horizon only; the gate is the
+	// honest nodes' completion (needHonest), which equals need when there are none.
+	cls, _ := v.(completionClasser)
+	var faulty map[int]bool
+	if cls != nil {
+		faulty = cls.completionFaulty()
+	}
+	needHonest := func(pub int) int {
+		k := need(pub)
+		for i := range faulty {
+			if i != pub && !spoofers[i] {
+				k--
+			}
+		}
+		return k
+	}
+	if len(faulty) > 0 {
+		t.Logf("      completion gate: %d honest nodes; %d faulty nodes are waited for until the horizon (%v), then reported on their own line, not gated", needHonest(0), need(0)-needHonest(0), p.deadline)
+	}
 	mm, multi := v.(multiMessage)
 	if len(plan.pubs) > 1 && !multi {
 		t.Fatalf("SEGMENT_MESSAGES: the %s variant has no multi-message support", v.name())
@@ -179,6 +258,18 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 			t.Fatalf("the %s variant publishes the first message from node 0 only", v.name())
 		}
 		fp.setFirstPublisher(plan.pubs[0])
+	}
+	// Built once, before the bubble: the network and the cross-check's dump read the same links
+	// and graph, with the variant's links added (edgeShaper). The dump's resolved records come
+	// first, and with SEGMENT_XC_DUMP_ONLY they are the whole cell: nothing is built or run.
+	links, base := meshLinks(t, p.n, p.rate), meshGraph(t, p.n)
+	edges := shapedGraph(t, p.n, v, base)
+	xc := xcDumpOpen(t)
+	defer xc.close(t)
+	xc.resolved(t, p, base, edges, v)
+	if xcDumpOnly(t) {
+		t.Logf("      xcheck dump only: the resolved network (%d nodes, %d base links, %d added) and the assignment, no run", p.n, len(base), len(edges)-len(base))
+		return
 	}
 	var sums []messageSummary
 	synctest.Test(t, func(t *testing.T) {
@@ -203,6 +294,9 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 		pd, onPartialPath := v.(partialDiffusion)
 		for i := range tracers {
 			tracers[i] = newRecordingTracer()
+			if meshDumpOut() != "" {
+				tracers[i].TrackGrafts()
+			}
 			if diffusionCurves() {
 				tracers[i].TrackAnnounce()
 				if onPartialPath {
@@ -220,8 +314,6 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 		if driven {
 			gd.setGates(gates)
 		}
-		// Built once: the network and the cross-check's dump read the same links and graph.
-		links, edges := meshLinks(t, p.n, p.rate), meshGraph(t, p.n)
 		nw, stop := newSimNetwork(t, networkConfig{
 			links:   links,
 			edges:   edges,
@@ -233,7 +325,9 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 				if gates != nil {
 					opts = append(opts, pubsub.WithRequestGate(gates.nodes[i], gates.deferrals[i]))
 				}
-				return append(opts, v.pubsubOpts(t, i)...)
+				opts = append(opts, v.pubsubOpts(t, i)...)
+				// After the variant's options, whose WithGossipSubParams would reset it.
+				return append(opts, heartbeatPhaseLastOpts(i, p.seed)...)
 			},
 		})
 		var wg sync.WaitGroup
@@ -248,8 +342,6 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 		defer r.cancel()
 		stats.meshSummary = r.settle(t, tracers)
 		tMeshed := time.Now()
-		xc := xcDumpOpen(t)
-		defer xc.close(t)
 		xc.net(t, p, links, edges, pushDegreeOf(v))
 
 		ctx, cancel := context.WithTimeout(context.Background(), networkOpTimeout)
@@ -328,6 +420,16 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 			done := make(chan completionEvent, p.n)
 			uploadNewWindow(nw) // the settle heartbeats and the previous gap are not this message's
 			promiseNewWindow(nw)
+			// The dispatch ledger's readers (the horizon, the delay split) are done with the previous
+			// message and match only this one's data; emptying it keeps it from growing per message.
+			for _, ps := range nw.Pubsubs {
+				ps.ResetHaveLedger()
+			}
+			// SEACAST's live window (the fork's seacast_window.go): a cell's messages are its slots, and
+			// every router's current slot is this message's number; a no-op without the path.
+			for _, ps := range nw.Pubsubs {
+				ps.SeacastAdvanceSlot(uint64(m)) // lint:ignore uintcast -- a small positive message number.
+			}
 			linkBase, socketBase := downlinkBytes(nw), socketBytes(nw)
 			start := time.Now()
 			prevStart = start
@@ -339,11 +441,25 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 			stats.rxAtComp = make([]int, p.n)
 			stats.horizon = newHorizonSnapshot(t, p.n, p.deadline, stats.pub, base)
 			stats.horizon.degree, stats.horizon.askWindow = pushDegreeOf(v), xcAskWindow()
+			if hr, ok := v.(horizonRepairer); ok {
+				stats.horizon.repairExtra = hr.writtenRepair
+			}
 			horizonTimer := time.NewTimer(p.deadline)
 			defer horizonTimer.Stop()
 			takeHorizon := func() {
 				if !stats.horizon.taken {
+					if repairLateOn() {
+						ids := make([]peer.ID, len(nw.Hosts))
+						for i, hst := range nw.Hosts {
+							ids[i] = hst.ID()
+						}
+						stats.repairLate = resolveRepairWrites(ids, start)
+						stats.repairPops = takeRepairPops()
+					}
 					stats.horizon.take(nw, tracers)
+					if hx, ok := v.(horizonExtra); ok {
+						hx.takeHorizon(time.Since(start))
+					}
 				}
 			}
 			// Authority is dated from publish on the synthetic schedule: before the payload exists
@@ -353,21 +469,39 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 				gates.armAll()
 			}
 			signal := func(node int, at time.Duration) { done <- completionEvent{node: node, at: at} }
-			r.watch(ctx, &wg, start, signal)
-			xc.mesh(t, m, stats.pub, nw, tracers)
+			// The watchers run on their own context: a faulty node the gate stopped waiting for
+			// has its watcher cancelled when the wait ends, before the next message's watcher reads
+			// the same subscriptions. Every other watcher has returned by then (it returns at its
+			// node's completion), so the cancel changes nothing else.
+			wctx, wcancel := context.WithCancel(ctx)
+			defer wcancel()
+			r.watch(wctx, &wg, start, signal)
+			xc.publishRecords(t, m, stats.pub, nw, tracers, v)
 			pubsub.HaveRevoked.Store(0)
 			pubsub.AsksForHeldDropped.Store(0)
 			pubsub.StaleAsksDropped.Store(0)
+			takeRepairWrites() // the last block's writes after its horizon belong to no block
+			takeRepairPops()   // nor its pops
 			if err := r.publish(ctx, t); err != nil {
 				t.Fatal(err)
 			}
 
 			timedOut := false
-			for !timedOut && stats.completed < need(stats.pub) {
+			// The wait ends when every node completed, or, past the horizon, when every honest one
+			// did (the faulty ones are then reported, not waited for).
+			honestOnly := func() bool {
+				return len(faulty) > 0 && stats.horizon.taken && stats.honestDone >= needHonest(stats.pub)
+			}
+			for !timedOut && stats.completed < need(stats.pub) && !honestOnly() {
 				select {
 				case ev := <-done:
 					if spoofers[ev.node] {
 						continue // a spoofer's claim starves itself; it is reported by class, not waited for
+					}
+					if faulty[ev.node] {
+						stats.faultyDone++
+					} else {
+						stats.honestDone++
 					}
 					stats.completed++
 					stats.compTimes = append(stats.compTimes, ev.at)
@@ -375,6 +509,11 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 					stats.rxAtComp[ev.node] = payloadRx(tracers[ev.node])
 				case <-ctx.Done():
 					stats.virt = time.Since(start)
+					// The bubble settled before anything is read, as the completed path does below: a
+					// sampler's watcher woken by the same deadline may still be in its router's status
+					// round trip, and the report read its snapshot before it landed (part 2's gate,
+					// seed 8's unrepaired cell: 792 of 800 samples, once in 300 snapshots).
+					synctest.Wait()
 					if gates != nil {
 						// A censored cell is exactly where the gate's own ledger matters, so record
 						// it on the timeout path too rather than only on the happy one.
@@ -413,6 +552,30 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 					takeHorizon()
 				}
 			}
+			if os.Getenv("SEGMENT_TEST_COMP_TRACE") != "" {
+				// Test only: the latest completions, for the gate's smoke trace.
+				type nc struct {
+					node int
+					at   time.Duration
+				}
+				var cs []nc
+				for i, at := range stats.compAt {
+					if at > 0 {
+						cs = append(cs, nc{i, at})
+					}
+				}
+				sort.Slice(cs, func(a, b int) bool { return cs[a].at > cs[b].at })
+				t.Logf("        completion trace: %d completed; latest %v", len(cs), cs[:min(5, len(cs))])
+			}
+			if cls != nil && (len(faulty) > 0 || timedOut) {
+				stats.completionLine = completionLineOf(cls, faulty, spoofers, stats, need(stats.pub)-needHonest(stats.pub), needHonest(stats.pub))
+			}
+			if !timedOut && stats.completed < need(stats.pub) {
+				// The gate ended the wait on the honest nodes: the faulty ones still incomplete
+				// stop being watched here, before the next message's watchers start.
+				wcancel()
+				synctest.Wait()
+			}
 			if len(plan.pubs) > 1 {
 				// Each message is reported inside the bubble, while the routers it reads are alive;
 				// a single-message cell reports after it, as it always has.
@@ -445,14 +608,45 @@ func runDiffusion(t *testing.T, p diffusionParams, v variant) {
 	}
 	// Fail after reporting, outside the bubble: a t.Errorf inside synctest.Test propagates as
 	// FailNow when the bubble exits, which would skip the censored report entirely.
-	if stats.completed < need(stats.pub) {
+	switch {
+	case len(faulty) == 0 && stats.completed < need(stats.pub):
 		t.Errorf("TIMEOUT: message %d: only %d/%d completed", stats.msg, stats.completed, need(stats.pub))
+	case len(faulty) > 0 && stats.honestDone < needHonest(stats.pub):
+		t.Errorf("TIMEOUT: message %d: only %d/%d honest nodes completed (faulty %d/%d, not gated)", stats.msg, stats.honestDone, needHonest(stats.pub), stats.faultyDone, need(stats.pub)-needHonest(stats.pub))
 	}
+}
+
+// completionLineOf is the completion gate's line by class, at the end of the wait: the honest
+// nodes the gate waited for, the faulty ones reported apart, and every node still incomplete then
+// (the publisher and spoofers aside), by class and what it lacks, the first 20 named.
+func completionLineOf(cls completionClasser, faulty, spoofers map[int]bool, s diffusionStats, faultyNeed, honestNeed int) string {
+	var names []string
+	more := 0
+	for i := range s.n {
+		if i == s.pub || spoofers[i] || s.compAt[i] > 0 {
+			continue
+		}
+		if len(names) == 20 {
+			more++
+			continue
+		}
+		names = append(names, fmt.Sprintf("node %d (%s)", i, cls.incompleteNode(i)))
+	}
+	inc := "none"
+	if len(names) > 0 {
+		inc = strings.Join(names, "; ")
+		if more > 0 {
+			inc += fmt.Sprintf("; and %d more", more)
+		}
+	}
+	return fmt.Sprintf("completion by class: honest %d of %d (the gate); faulty %d of %d (waited for until the horizon, not gated); incomplete at the end of the wait: %s",
+		s.honestDone, honestNeed, s.faultyDone, faultyNeed, inc)
 }
 
 // reportCell emits one message's report: the variant's lines, then the driver's own.
 func reportCell(t *testing.T, v variant, stats diffusionStats) {
 	v.report(t, stats)
+	heapProfile(t, stats.msg)
 	if stats.linkRx > 0 && stats.n > 0 {
 		t.Logf("        link rx/node %dB (each downlink's intake less its drops, publish to completion: UDP payloads, every protocol)", stats.linkRx/stats.n)
 		t.Logf("        socket rx/node %dB (what the downlinks handed the sockets from the publish to completion; link rx counts bytes as a downlink queue takes them in, less its drops)", stats.socketRx/stats.n)
@@ -463,8 +657,24 @@ func reportCell(t *testing.T, v variant, stats diffusionStats) {
 	if stats.gateSummary != "" {
 		t.Logf("        %s", stats.gateSummary)
 	}
-	for _, line := range stats.horizon.lines(stats.compAt, stats.rxAtComp) {
-		t.Logf("        %s", line)
+	if stats.completionLine != "" {
+		t.Logf("        %s", stats.completionLine)
+	}
+	// The horizon reads every node against one group of K frames; a variant whose nodes want
+	// different sets (the column proxy) reports its own and leaves these out.
+	if hl, ok := v.(horizonless); !ok || !hl.horizonless() {
+		for _, line := range stats.horizon.lines(stats.compAt, stats.rxAtComp) {
+			t.Logf("        %s", line)
+		}
+	}
+	if stats.repairLate != nil {
+		t.Logf("        %s", stats.repairLate.line(stats.compAt, stats.pub))
+		t.Logf("        %s", repairPopLine(stats.repairPops))
+	}
+	if hx, ok := v.(horizonExtra); ok {
+		for _, line := range hx.horizonLines() {
+			t.Logf("        %s", line)
+		}
 	}
 }
 

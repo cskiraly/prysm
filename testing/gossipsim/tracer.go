@@ -141,6 +141,11 @@ type RecordingTracer struct {
 	// degree the moment a peer is grafted in any one topic, and a per-topic precondition
 	// ("this topic's mesh has formed") becomes unassertable.
 	graftedInTopic map[string]map[peer.ID]int
+	// graftAt is the time of each peer's latest graft into this node's mesh, either side's
+	// initiative, and joinAt the time this node last joined a topic: what a dump of the mesh needs
+	// to say when, relative to the join, each link formed. nil unless TrackGrafts is called.
+	graftAt map[peer.ID]time.Time
+	joinAt  time.Time
 	// meshInTopic mirrors the router's mesh map operations: a Graft adds the peer, a Prune deletes
 	// it. graftedInTopic's counter goes below zero when the router traces a Prune for a peer that
 	// was not in its mesh (handlePrune traces whenever the topic has a mesh), and a later Graft then
@@ -237,6 +242,31 @@ func (r *RecordingTracer) ResetCounters() {
 
 // TrackAnnounce starts recording the first inbound control mention of each message id. Call it
 // before the run; it costs one map write per id first seen and nothing per id after that.
+// TrackGrafts records when each mesh peer was grafted and when the node joined. Call it before
+// the join.
+func (r *RecordingTracer) TrackGrafts() {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	if r.graftAt == nil {
+		r.graftAt = make(map[peer.ID]time.Time)
+	}
+}
+
+// GraftLog is the node's join time and a copy of each peer's latest graft time; zero and nil
+// unless TrackGrafts was called.
+func (r *RecordingTracer) GraftLog() (time.Time, map[peer.ID]time.Time) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	if r.graftAt == nil {
+		return r.joinAt, nil
+	}
+	out := make(map[peer.ID]time.Time, len(r.graftAt))
+	for p, at := range r.graftAt {
+		out[p] = at
+	}
+	return r.joinAt, out
+}
+
 func (r *RecordingTracer) TrackAnnounce() {
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
@@ -402,6 +432,31 @@ func (r *RecordingTracer) Counts() (duplicates, rejects, recvBytes, sentBytes in
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 	return r.duplicates, r.rejects, r.recvBytes, r.sentBytes
+}
+
+// ExternalRecv counts a message the node read outside gossipsub, on a binding's own streams: a data
+// message as a frame of n data bytes received, and a duplicate when dup, as RecvRPC and
+// DuplicateMessage count rpc.Publish; any other as n bytes of control received. The event logs
+// (Recvs, Dups) are not written.
+func (r *RecordingTracer) ExternalRecv(n int, data, dup bool) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	if !data {
+		r.control.BytesRecv += n
+		return
+	}
+	r.recvBytes += n
+	r.recvFrames++
+	if dup {
+		r.duplicates++
+	}
+}
+
+// ExternalSent counts n data bytes the node wrote outside gossipsub, as SendRPC counts rpc.Publish.
+func (r *RecordingTracer) ExternalSent(n int) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	r.sentBytes += n
 }
 
 // RecvFrames is the data frames received in rpc.Publish, first copies and duplicates alike, and their data bytes.
@@ -711,6 +766,9 @@ func (r *RecordingTracer) Graft(p peer.ID, topic string) {
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 	r.grafted[p]++
+	if r.graftAt != nil {
+		r.graftAt[p] = time.Now()
+	}
 	inTopic, ok := r.graftedInTopic[topic]
 	if !ok {
 		inTopic = make(map[peer.ID]int)
@@ -739,7 +797,13 @@ func (r *RecordingTracer) OnNewOutboundStream(peer.ID, protocol.ID) {}
 
 func (r *RecordingTracer) OnClosedOutboundStream(peer.ID) {}
 
-func (r *RecordingTracer) Join(string) {}
+func (r *RecordingTracer) Join(string) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	if r.graftAt != nil {
+		r.joinAt = time.Now()
+	}
+}
 
 func (r *RecordingTracer) Leave(string) {}
 
