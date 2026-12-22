@@ -209,6 +209,7 @@ type smallConfig struct {
 	q6Payloads                                               bool
 	spread, slot, deadline, verify, release                  time.Duration
 	bg                                                       []smallKindSpec // SMSG_BG
+	verifyKinds                                              map[string]bool // SMSG_VERIFY_KINDS: SMSG_BG kinds validated as the votes are
 	setupOnly                                                bool            // SMSG_SETUP_ONLY
 	subBatches                                               int             // SMSG_SUB_BATCHES
 	subGap                                                   time.Duration   // SMSG_SUB_GAP_MS
@@ -218,12 +219,6 @@ type smallConfig struct {
 	sgKinds                                                  map[string]bool // SMSG_SG_KINDS: background kinds on seacast-go's Waggle binding (smallsg_test.go)
 	sgFanIn, sgSendQ                                         int             // SMSG_SG_FANIN, SMSG_SG_SENDQ: their writer's fan-in (1) and go-waggle's queue (0: the binding's)
 	sgStripe                                                 int             // SMSG_SG_STRIPE_MBPS: the uplink at which a source stripes, in bits per second (-1: none does)
-	sgPace                                                   int             // SMSG_SG_GOSSIP_PACE: their nodes' ticks a heartbeat in place of SEGMENT_GOSSIP_PACE's (0: that one's)
-	sgWoof                                                   bool            // SMSG_SG_WOOF: the aggregates on seacast-go configured as WOOF (smallSGWoof)
-	sgSeacast                                                *smallSGSeacast // SMSG_SG_R: the SEACAST row's push degrees beside the whole arm (smallsgseacast_test.go)
-	sgWoofPush, sgWoofDelay                                  time.Duration   // SMSG_SG_WOOF_PUSH_PHASE_MS, SMSG_SG_WOOF_REQUEST_DELAY_MS: network 2's timings (0: network 3's)
-	sgSukun                                                  bool            // SMSG_WOOF_ENGINE=sukunrt: the WOOF arm's aggregates on sukunrt's go-waggle woof package (smallsgsukun_test.go)
-	sgAggRuleOff                                             bool            // SMSG_SG_AGG_RULE=off: pq-silver's rule on seacast-go's aggregates ranks and claims but holds nothing (smallSGAggRule.noHold)
 	order                                                    map[string]bool // SMSG_ORDER: the background kinds whose arrivals each node records (smallorder_test.go)
 	orderDump                                                string          // SMSG_ORDER_DUMP: the file those arrivals are appended to each slot, "" none
 	hdrKind                                                  string          // SMSG_SEG_HEADER's kind: the seg kind's headers, "" none
@@ -234,6 +229,8 @@ type smallConfig struct {
 	// segIgnore is SMSG_SEG_IGNORE: "decode" applies ignore=subset at a node's decode on a seg kind,
 	// "hold" holds all but one group of a slot and committee until their decode (smallhold_test.go), "" not.
 	segIgnore string
+	// holdFetch is SMSG_SEG_HOLD_FETCH: the hold's fetch stop, "stop" or "park" ("" off).
+	holdFetch string
 	// share is SEGMENT_HOSE_SHARE's rule ("" none) over shareKinds, SMSG_T0_KINDS's kinds (or
 	// SMSG_SEG_KINDS's under the phase arm) by SMSG_BG index (0 the votes) in their order; slotBase is each node's first slot's start in
 	// its own bubble (virtual UnixNano, 0 before it), set by the partition that owns the node.
@@ -252,6 +249,10 @@ type smallKindSpec struct {
 	proposer             bool          // one node of pubTier a slot, shared by every kind that names it
 	members              string        // SMSG_MEMBERS's rules; "" is every node in every topic
 	stagger              smallStagger  // stagger=, skip=, ignore= (smallstagger_test.go); positions 0: none
+	// slots=<n>[,<n>...]: the slots (from 1) whose messages of this kind are sent; nil is every slot. The
+	// others are recorded as skipped, as a covered aggregate is: no pairs, no publisher. Missed slots, for
+	// pq-orbit's recovery block.
+	slots map[int]bool
 }
 
 // smallExpireFromEnv reads SMSG_EXPIRE=<kind>:<ms>[,<kind>:<ms>...], each kind's deadline from its
@@ -345,6 +346,17 @@ func smallBGFromEnv(t *testing.T, slot time.Duration) []smallKindSpec {
 			k.members = m
 		}
 		delete(kv, "members")
+		if v, ok := kv["slots"]; ok {
+			k.slots = map[int]bool{}
+			for _, x := range strings.Split(v, ",") {
+				n, err := strconv.Atoi(x)
+				if err != nil || n < 1 || k.slots[n] {
+					t.Fatalf("SMSG_BG kind %s: bad slots=%q (want slot numbers from 1, comma-separated, each once)", name, v)
+				}
+				k.slots[n] = true
+			}
+			delete(kv, "slots")
+		}
 		k.stagger = smallStaggerFromFields(t, name, kv)
 		for key := range kv {
 			t.Fatalf("SMSG_BG kind %s: unknown field %s", name, key)
@@ -411,6 +423,34 @@ func smallConfigFromEnv(t *testing.T) smallConfig {
 		t.Fatalf("bad SMSG_SETUP_ONLY %q (want 1 or unset)", v)
 	}
 	c.bg = smallBGFromEnv(t, c.slot)
+	for _, k := range c.bg {
+		for sl := range k.slots {
+			if sl > c.slots {
+				// A slot beyond the run would silence the kind with no error.
+				t.Fatalf("SMSG_BG kind %s: slots= names slot %d of a run of SMSG_SLOTS=%d", k.name, sl, c.slots)
+			}
+		}
+	}
+	if v := os.Getenv("SMSG_VERIFY_KINDS"); v != "" {
+		// SMSG_VERIFY_KINDS=<kind>[,<kind>...]: SMSG_BG kinds whose messages go through each node's validation,
+		// SMSG_VERIFY_US on its SMSG_VERIFY_WORKERS as a vote's, before delivery and forwarding (pq-orbit's
+		// payload-timeliness votes, each one XMSS signature).
+		c.verifyKinds = map[string]bool{}
+		for _, name := range strings.Split(v, ",") {
+			ok := !c.verifyKinds[name]
+			found := false
+			for _, b := range c.bg {
+				found = found || b.name == name
+			}
+			if !ok || !found {
+				t.Fatalf("bad SMSG_VERIFY_KINDS %q: %q is not one of SMSG_BG's kinds, or named twice", v, name)
+			}
+			c.verifyKinds[name] = true
+		}
+		if num("SMSG_VERIFY_US", 0, 0) == 0 {
+			t.Fatal("SMSG_VERIFY_KINDS needs SMSG_VERIFY_US")
+		}
+	}
 	c.expire = smallExpireFromEnv(t, c.bg)
 	switch v := os.Getenv("SMSG_PUBLISHERS"); v {
 	case "", "uniform":
@@ -476,10 +516,11 @@ func TestSmallMessages(t *testing.T) {
 	if tiers != nil {
 		t.Logf("%s", tiersLine(tiers))
 	}
+	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
+		t.Logf("control coalescing (SEGMENT_CONTROL_COALESCE): on every node, a control-only RPC is folded into the RPC already queued for its peer")
+	}
 	rate := envMbps("SEGMENT_UP_MBPS", defaultRate)
-	// A shape with parity (SMSG_SEG_SHAPES) is a coded group of the slot test's own, which SEGMENT_RS_CODE codes beside
-	// an arm without SEGMENT_PARITY; smallSegShapesFromEnv checks the shapes below.
-	cell := q6CellFromEnvShaped(t, segShapesCoded(os.Getenv("SMSG_SEG_SHAPES")))
+	cell := q6CellFromEnv(t)
 	if len(cell.arms) != 1 || (cell.arms[0] != "whole" && cell.arms[0] != "phase") {
 		t.Fatalf("SEGMENT_ARMS must be one arm, whole or phase, got %v", cell.arms)
 	}
@@ -648,12 +689,29 @@ func TestSmallMessages(t *testing.T) {
 		}
 		cfg.segIgnore = mode
 	}
+	if mode := os.Getenv("SMSG_SEG_HOLD_FETCH"); mode != "" {
+		if mode != "stop" && mode != "park" {
+			t.Fatalf("bad SMSG_SEG_HOLD_FETCH %q (want stop or park)", mode)
+		}
+		if cfg.segIgnore != "hold" {
+			t.Fatal("SMSG_SEG_HOLD_FETCH needs SMSG_SEG_IGNORE=hold")
+		}
+		cfg.holdFetch = mode
+	}
 	if spec := os.Getenv("SMSG_SEG_HEADER"); spec != "" {
 		cfg.hdrKind, cfg.hdrMode, cfg.hdrSeg = smallHeaderFromEnv(t, cfg, spec)
+		for _, k := range cfg.bg {
+			if k.slots != nil {
+				// A skipped group would leave its header uncounted, and the tally would fail: refused until
+				// both are skipped together.
+				t.Fatalf("SMSG_SEG_HEADER and slots= (kind %s) together: a skipped group's header is not skipped with it", k.name)
+			}
+		}
 	}
 	smallRefuse(t, v)
 	p := diffusionParams{n: n, rate: rate, latency: defaultLatency, deadline: cfg.deadline, seed: meshGraphSeed(t)}
 	w := buildSmallWorkload(t, cfg, v, cell.segment, cell.segmentOne, cell.segmentShaped, tiers, n, p.seed)
+	t.Logf("%s", smallPairLine(t, &w, n, smallPairNet(t, cfg, n, p.latency, meshLinks(t, n, p.rate))))
 	// The hose window counts frames: the cell sized it on its own message 1, a compressible
 	// stand-in of the same length, so it is sized again on this workload's group frames, the
 	// votes', or under SMSG_SEG_KINDS those kinds' (a whole message's frame carries no group index,
@@ -875,7 +933,46 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 		t.Fatal("SEGMENT_HOSE_SHARE needs SMSG_T0_KINDS and the whole-message window (SEGMENT_HOSE_MSG_SLOTS), or SMSG_SEG_KINDS with votes and the frame window (SEGMENT_HOSE_FRAME_SLOTS)")
 	}
 	names := strings.Split(os.Getenv(knob), ",")
+	// SMSG_SHARE_CLASSES=<kind>,.../<kind>,...: the rule shares between these classes instead of
+	// between the knob's kinds one by one, in their order (class 0 first under strict), first come
+	// first served within a class. Every kind of the knob is in exactly one class. Unset: each kind
+	// its own class, in the knob's order. EDF reads each message's own deadline either way.
+	class := make([]int, len(names))
+	var groups [][]string
+	if cs := os.Getenv("SMSG_SHARE_CLASSES"); cs != "" {
+		seen := map[string]int{}
+		for g, part := range strings.Split(cs, "/") {
+			ks := strings.Split(part, ",")
+			for _, kn := range ks {
+				if _, dup := seen[kn]; dup || kn == "" {
+					t.Fatalf("bad SMSG_SHARE_CLASSES %q: kind %q empty or named twice", cs, kn)
+				}
+				seen[kn] = g
+			}
+			groups = append(groups, ks)
+		}
+		for j, kn := range names {
+			g, ok := seen[kn]
+			if !ok {
+				t.Fatalf("SMSG_SHARE_CLASSES %q leaves out %s's kind %s", cs, knob, kn)
+			}
+			class[j] = g
+			delete(seen, kn)
+		}
+		for kn := range seen {
+			t.Fatalf("SMSG_SHARE_CLASSES %q names %s, which is not a kind of %s", cs, kn, knob)
+		}
+	} else {
+		for j, kn := range names {
+			class[j] = j
+			groups = append(groups, []string{kn})
+		}
+	}
 	topicShare := map[string]int{}
+	first := make([]int, len(groups))
+	for g := range first {
+		first[g] = -1
+	}
 	for j, kn := range names {
 		c := slices.IndexFunc(w.kinds, func(kd smallKind) bool { return kd.spec.name == kn })
 		if c < 0 {
@@ -887,11 +984,15 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 			t.Fatalf("SEGMENT_HOSE_SHARE: kind %s's %d B messages are below the IDONTWANT threshold %d B: no acknowledgement frees their credit",
 				kn, w.kinds[c].spec.bytes, pubsub.GossipSubIDontWantMessageThreshold)
 		}
-		cfg.shareKinds = append(cfg.shareKinds, c)
+		if first[class[j]] < 0 {
+			first[class[j]] = c
+		}
 		for s := range w.kinds[c].spec.topics {
-			topicShare[w.kindTopic(c, s)] = j
+			topicShare[w.kindTopic(c, s)] = class[j]
 		}
 	}
+	nclass := len(groups)
+	cfg.shareKinds = first // a class's first kind in the knob stands for it in the report's count
 	quick := map[smallQuickKey]int32{}
 	for k, frames := range w.msgs {
 		for _, f := range frames {
@@ -906,12 +1007,12 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 	cfg.slotBase = make([]atomic.Int64, n)
 	base, perSlot, kindOf, kinds, slot := cfg.slotBase, w.perSlot, w.kind, w.kinds, cfg.slot
 	v.hose.share = func(i int) *pubsub.ShareRule {
-		return &pubsub.ShareRule{Policy: policy, Kinds: len(names),
+		return &pubsub.ShareRule{Policy: policy, Kinds: nclass,
 			Kind: func(topic string) int {
 				if j, ok := topicShare[topic]; ok {
 					return j
 				}
-				return len(names) - 1 // not reached: the window scopes the knob's topics only (under HAVE dispatch, the indexed frames: the votes' and SMSG_SEG_KINDS's)
+				return nclass - 1 // not reached: the window scopes the knob's topics only (under HAVE dispatch, the indexed frames: the votes' and SMSG_SEG_KINDS's)
 			},
 			Deadline: func(m *pubsubpb.Message) (time.Time, bool) {
 				b := base[i].Load()
@@ -923,9 +1024,18 @@ func smallShare(t *testing.T, cfg *smallConfig, v *q6Variant, w *smallWorkload, 
 				return time.Unix(0, b).Add(time.Duration(s)*slot + kinds[kindOf[k]].spec.cutoff), true
 			}}
 	}
-	parts := make([]string, len(names))
-	for j, c := range cfg.shareKinds {
-		parts[j] = fmt.Sprintf("%d %s (cutoff %v)", j, names[j], w.kinds[c].spec.cutoff)
+	parts := make([]string, nclass)
+	for g, ks := range groups {
+		cuts := make([]string, len(ks))
+		for x, kn := range ks {
+			c := slices.IndexFunc(w.kinds, func(kd smallKind) bool { return kd.spec.name == kn })
+			cuts[x] = w.kinds[c].spec.cutoff.String()
+		}
+		if len(ks) == 1 {
+			parts[g] = fmt.Sprintf("%d %s (cutoff %s)", g, ks[0], cuts[0])
+		} else {
+			parts[g] = fmt.Sprintf("%d {%s} (cutoffs %s)", g, strings.Join(ks, ", "), strings.Join(cuts, ", "))
+		}
 	}
 	t.Logf("      hose sharing rule %s between %s; a message's deadline is its slot's start plus its kind's cutoff", cfg.share, strings.Join(parts, ", "))
 }
@@ -1165,7 +1275,6 @@ type smallKind struct {
 	first  int           // its first message's place in a slot
 	seg    bool          // a background kind of SMSG_SEG_KINDS: each message a group, on topics under the vote topics' prefix
 	sg     bool          // a background kind of SMSG_SG_KINDS: each message a group on seacast-go's Waggle binding (smallsg_test.go), cut as a seg kind to its shape
-	sukun  bool          // a kind of SMSG_SG_KINDS carried on sukunrt's woof package instead (SMSG_WOOF_ENGINE, smallsgsukun_test.go)
 	shape  groupShape    // its own group shape under SMSG_SEG_SHAPES; k 0: the arm's cut
 	wire   int           // a background kind sent whole: its messages' wire bytes, summed; a shaped kind's frames' bytes
 	msgs   int           // and their number; a shaped kind's frames' number
@@ -1173,17 +1282,6 @@ type smallKind struct {
 	decodeRule bool
 	// holdRule: a seg kind with ignore=subset under SMSG_SEG_IGNORE=hold, ranked and held by the fork.
 	holdRule bool
-}
-
-// cutPrefix says whether a background kind's cut puts the structured prefix on its frames: a kind of SMSG_SG_KINDS
-// always, since seacast-go reads a chunk's group from it, even beside the whole arm, which keeps Prysm's message ids;
-// the fork's kinds with structured ids only, as before.
-func (k smallKind) cutPrefix() bool { return k.sg || structuredIDsEnabled() }
-
-// bubbleClock is instant tm on a synctest bubble's clock, which starts at midnight UTC on 2000-01-01 in every bubble,
-// so that two cells' instants compare.
-func bubbleClock(tm time.Time) time.Duration {
-	return tm.Sub(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
 }
 
 // grouped says whether kind c's messages are groups that may complete before every frame is in
@@ -1726,7 +1824,7 @@ func smallMembers(t *testing.T, what, spec string, topics int, tiers []linkTier,
 // SMSG_SEG_KINDS it is the other way round: those kinds' messages are the arm's groups, and the
 // votes are whole, or with votes among SMSG_SEG_KINDS each one uncoded chunk (segmentOne).
 func buildSmallWorkload(t *testing.T, cfg smallConfig, v *q6Variant, segment func(*testing.T, []byte, primitives.Slot) (wireArm, int),
-	segmentOne func(*testing.T, []byte, primitives.Slot, bool) wireArm, segmentShaped func(*testing.T, []byte, primitives.Slot, groupShape, bool) wireArm,
+	segmentOne func(*testing.T, []byte, primitives.Slot) wireArm, segmentShaped func(*testing.T, []byte, primitives.Slot, groupShape) wireArm,
 	tiers []linkTier, n int, seed uint64) smallWorkload {
 	t.Helper()
 	votes := cfg.count * cfg.subnets
@@ -1760,8 +1858,7 @@ func buildSmallWorkload(t *testing.T, cfg smallConfig, v *q6Variant, segment fun
 	w.ownTopics = !w.allMember || cfg.subnets > 1
 	first := votes
 	for c, b := range cfg.bg {
-		k := smallKind{spec: b, first: first, seg: cfg.segKinds[b.name], sg: cfg.sgKinds[b.name], sukun: cfg.sgSukun && cfg.sgKinds[b.name],
-			shape:      cfg.segShapes[b.name],
+		k := smallKind{spec: b, first: first, seg: cfg.segKinds[b.name], sg: cfg.sgKinds[b.name], shape: cfg.segShapes[b.name],
 			decodeRule: cfg.segIgnore == "decode" && cfg.segKinds[b.name] && b.stagger.subset,
 			holdRule:   cfg.segIgnore == "hold" && cfg.segKinds[b.name] && b.stagger.subset}
 		k.member, k.all = smallMembers(t, "SMSG_BG kind "+b.name+"'s members", b.members, b.topics, tiers, n, seed, 0x5a11_0200+uint64(c)) // lint:ignore uintcast -- c is a small kind index.
@@ -1870,11 +1967,9 @@ func buildSmallWorkload(t *testing.T, cfg smallConfig, v *q6Variant, segment fun
 					wp = snappy.Encode(nil, wp)
 				}
 				var arm wireArm
-				// smallSGShapes gives every kind of SMSG_SG_KINDS a shape.
-				prefix := w.kinds[c].cutPrefix()
 				if sh := w.kinds[c].shape; sh.k > 0 {
 					// SMSG_SEG_SHAPES: the kind's own shape, whatever the arm's (shapedArm checks it).
-					arm = segmentShaped(t, wp, primitives.Slot(10000+s), sh, prefix) // lint:ignore uintcast -- s is a small slot number.
+					arm = segmentShaped(t, wp, primitives.Slot(10000+s), sh) // lint:ignore uintcast -- s is a small slot number.
 					w.need[k] = sh.k
 					for _, f := range arm.msgs {
 						w.kinds[c].wire += len(f)
@@ -1952,13 +2047,12 @@ func buildSmallWorkload(t *testing.T, cfg smallConfig, v *q6Variant, segment fun
 		switch {
 		case cfg.segVotes || cfg.sgKinds["votes"]:
 			// One uncoded chunk under SEACAST beside the seg kinds' groups, cut as the sc arms cut a
-			// vote, at the vote's slot numbering; on seacast-go too (SMSG_SG_KINDS with votes), whose
-			// frames always carry the structured prefix, as the background kinds' above.
+			// vote, at the vote's slot numbering; on seacast-go too (SMSG_SG_KINDS with votes).
 			wp := payload
 			if compress {
 				wp = snappy.Encode(nil, payload)
 			}
-			arm = segmentOne(t, wp, primitives.Slot(10000+s), cfg.sgKinds["votes"] || structuredIDsEnabled()) // lint:ignore uintcast -- s is a small slot number.
+			arm = segmentOne(t, wp, primitives.Slot(10000+s)) // lint:ignore uintcast -- s is a small slot number.
 			if len(arm.msgs) != 1 || arm.completeAt() != 1 {
 				t.Fatalf("message %d: a vote cut into %d frames completing at %d, want one", k, len(arm.msgs), arm.completeAt())
 			}
@@ -2316,8 +2410,10 @@ type smallRecords struct {
 	meshAt []atomic.Int32
 	// hdr is each node's header sends under SMSG_SEG_HEADER, nil without it.
 	hdr []*pubsub.GroupHeaderStats
-	// hold is each node's hold under SMSG_SEG_IGNORE=hold, nil without it.
-	hold []*pubsub.GroupHoldStats
+	// hold is each node's hold under SMSG_SEG_IGNORE=hold, nil without it; holdFetch its fetch
+	// stop under SMSG_SEG_HOLD_FETCH, nil without it.
+	hold      []*pubsub.GroupHoldStats
+	holdFetch *smallHoldFetch
 	// aggSet is each staggered aggregate's vote set, kept at its release; skipped says the aggregator
 	// sent nothing (skip=covered). subset is each node's subset rule (ignore=subset), nil without it.
 	aggSet  []atomic.Pointer[[]uint64]
@@ -2329,6 +2425,7 @@ type smallRecords struct {
 type smallSlotStart struct {
 	at                                     time.Time
 	link                                   []uint64
+	linkUp                                 []uint64 // each uplink's bytes less its drops (uplinkBytes)
 	v05                                    v05Snap
 	ihaveIgnored, idwIgnored, idwTruncated int64
 	offers                                 [3]int64
@@ -2667,9 +2764,12 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	}
 	rec.hdr = hdrStats
 	// SMSG_SEG_IGNORE=hold: each node's hold, its counters made outside the bubbles too.
-	var holdOpt func(i int) pubsub.Option
+	var holdOpt func(i int) []pubsub.Option
 	if cfg.segIgnore == "hold" {
-		rec.hold, holdOpt = smallHoldOpts(&w, &rec, n)
+		if cfg.holdFetch != "" {
+			rec.holdFetch = newSmallHoldFetch(cfg.holdFetch, n)
+		}
+		rec.hold, holdOpt = smallHoldOpts(&w, &rec, n, rec.holdFetch)
 	}
 	var sg *smallSG // SMSG_SG_KINDS (smallsg_test.go), made once the partitions are known, before any bubble
 	perNodeOpts := func(t *testing.T) func(i int) []pubsub.Option {
@@ -2683,7 +2783,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 				opts = append(opts, hdrOpt(i))
 			}
 			if holdOpt != nil {
-				opts = append(opts, holdOpt(i))
+				opts = append(opts, holdOpt(i)...)
 			}
 			opts = append(opts, v.pubsubOpts(t, i)...)
 			// After pubsubOpts: WithPhaseTopicDegree needs WithPhaseForwarding applied first.
@@ -2730,15 +2830,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	if sg = newSmallSG(t, cfg, &w, &rec, own, tracers, n, parts, p.seed); sg != nil {
 		sg.order = order
 		t.Logf("      %s", sg.kindsLine())
-		if l := sg.woofSetup(); l != "" {
-			t.Logf("      %s", l)
-		}
-		if sg.seacast != nil { // a node's settings at push degree 0, for the row's line
-			t.Logf("      %s", sg.seacastSetup(v.uplinks, sg.cp.nodeConfig(0, 0, 0)))
-		}
-		if l := sg.stripeLine(v.uplinks); l != "" {
-			t.Logf("      %s", l)
-		}
+		t.Logf("      %s", sg.stripeLine(v.uplinks))
 	}
 	var pn *gossipsim.Partitioned
 	var partCfg gossipsim.NetworkConfig
@@ -2751,7 +2843,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 	// subscriptions, and the counts over every partition's goroutines.
 	// SMSG_TIMELINE_MS (smalltimeline_test.go): the slots' traffic and arrivals over time, counted by each node's
 	// tracer; set before any bubble runs.
-	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts, sg.timelineExtra())
+	tl := newSmallTimeline(t, cfg, n, len(w.kinds), parts)
 	for i := range own {
 		own[i].tl = tl
 	}
@@ -2759,6 +2851,7 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		partCfg.LinkTap = tl.link // each node's access link, as it carries the packets
 	}
 	cpus := make([]*smallCPU, n)
+	sg.useCPUs(cpus) // seacast-go's gated kinds (the votes, SMSG_VERIFY_KINDS') validate on the same CPUs (smallsgverify_test.go)
 	views := make([]smallNodeView, n)
 	var foreign atomic.Int64
 	released := make([]atomic.Int64, cfg.slots)
@@ -2814,6 +2907,15 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 				}
 			}
 		}
+		if f := rec.holdFetch; f != nil {
+			// SMSG_SEG_HOLD_FETCH: each node's pubsub and tracer, for its fetch stop.
+			for i, ps := range nw.Pubsubs {
+				if nw.Owns(i) {
+					f.own[i] = own[i]
+					f.ps[i].Store(ps)
+				}
+			}
+		}
 		if cfg.segIgnore == "decode" {
 			// SMSG_SEG_IGNORE=decode: each node's drop of an aggregate its subset rule ignored at its
 			// decode. The tracer judges in the node's event loop, which ExpireMessages waits on, so
@@ -2844,6 +2946,17 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 					// One CPU a node, whatever the subnet: its workers are shared.
 					if err := ps.RegisterTopicValidator(w.topic(s), cpus[i].validate); err != nil {
 						t.Fatal(err)
+					}
+				}
+				for c, kd := range w.kinds {
+					if c == 0 || !cfg.verifyKinds[kd.spec.name] {
+						continue
+					}
+					// SMSG_VERIFY_KINDS: the kind's topics on the same CPU, so a kind's checks queue with the votes'.
+					for j := range kd.spec.topics {
+						if err := ps.RegisterTopicValidator(w.kindTopic(c, j), cpus[i].validate); err != nil {
+							t.Fatal(err)
+						}
 					}
 				}
 			}
@@ -2995,10 +3108,9 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		}
 		if sg != nil {
 			// SMSG_SG_KINDS: the partition's nodes' bindings start on their hosts, with their links up, and stop
-			// before the subscriptions and the hosts do. The stop comes first, so that a setup that fails after
-			// making some (t.Fatalf) still stops them: stop passes over what setup didn't make.
-			defer sg.stop(nw)
+			// before the subscriptions and the hosts do.
 			sg.setup(t, nw)
+			defer sg.stop(nw)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.slots)*cfg.slot+networkOpTimeout)
@@ -3021,9 +3133,6 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 		}
 
 		t0 := time.Now()
-		if nw.Leads() {
-			t.Logf("      slots start at %v on the bubble's virtual clock", bubbleClock(t0))
-		}
 		tl.startOf(part, t0)
 		// The sharing rule's deadlines (SEGMENT_HOSE_SHARE) count from here, in this bubble, for
 		// the nodes this partition runs.
@@ -3059,7 +3168,8 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 				uploadNewWindow(nw)
 				hoseNewWindow(nw)
 				announceStats.Reset()
-				base = smallSlotStart{at: slotStart, link: downlinkBytes(nw), v05: v05Now(),
+				q6Coalesced.Store(0)
+				base = smallSlotStart{at: slotStart, link: downlinkBytes(nw), linkUp: uplinkBytes(nw), v05: v05Now(),
 					ihaveIgnored: pubsub.IHaveFramesIgnored.Load(), idwIgnored: pubsub.IDontWantFramesIgnored.Load(),
 					idwTruncated: pubsub.IDontWantIDsTruncated.Load(),
 					offers:       offerOutcomes.totals(), mesh: meshSizes(tracers), wire: takeWireSnap(nw), hdr: hdrTotals(rec.hdr),
@@ -3100,6 +3210,11 @@ func runSmall(t *testing.T, cfg smallConfig, v *q6Variant, p diffusionParams, w 
 					}
 					if w.hdrFor != nil && w.hdrFor[k] >= 0 {
 						return // a header: published with its group's chunks, just before them
+					}
+					if sl := w.kinds[w.kind[k]].spec.slots; sl != nil && !sl[s+1] {
+						rec.skipped[k].Store(true) // slots=: this kind is not sent in this slot
+						skippedAggs.Add(1)
+						return
 					}
 					if w.kinds[w.kind[k]].spec.stagger.positions > 0 && !smallAggregate(t, &w, &rec, k, slotStart) {
 						skippedAggs.Add(1) // should_broadcast_aggregate: covered, not sent
@@ -3618,6 +3733,7 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 	for c := 1; c < len(w.kinds); c++ {
 		smallKindReport(t, w, rec, s, first, c, base.at, n)
 	}
+	smallNodeReadyReport(t, w, rec, first, base.at, n)
 	// Earlier slots' votes delivered during this slot (the validations' identity, K5, counts votes).
 	carried := 0
 	startNano := base.at.UnixNano()
@@ -3641,10 +3757,10 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 	// control the protobuf size of every control message, link rx what each downlink took in (every
 	// protocol and framing). Sent: what each node's writer wrote (the fork's upload counters, at the
 	// write: a frame cancelled at dispatch is not in it).
-	linkNow := downlinkBytes(nw)
+	linkNow, upNow := downlinkBytes(nw), uplinkBytes(nw)
 	// voteRx is the ratio's numerator: the data received, which with a background is the votes' alone
 	// (the tracer's bytes by kind); every other figure of the line counts every kind.
-	type row struct{ dataRx, voteRx, ctrlRx, link, written, dups, idw, frames []int64 }
+	type row struct{ dataRx, voteRx, ctrlRx, link, linkUp, written, dups, idw, frames []int64 }
 	classes := map[string]*row{}
 	for _, c := range w.classes {
 		classes[c] = &row{}
@@ -3671,6 +3787,9 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 		r.voteRx = append(r.voteRx, voteRx)
 		traced.data[i], traced.ctrl[i], traced.frames[i] = int64(rx), int64(c.BytesRecv), int64(frames)
 		r.link = append(r.link, int64(linkNow[i]-base.link[i])) // lint:ignore uintcast -- a slot's bytes on one downlink.
+		if len(upNow) == n && len(base.linkUp) == n {
+			r.linkUp = append(r.linkUp, int64(upNow[i]-base.linkUp[i])) // lint:ignore uintcast -- a slot's bytes on one uplink.
+		}
 		r.written = append(r.written, up.AllBytes)
 		r.dups, r.idw, r.frames = append(r.dups, int64(dups)), append(r.idw, int64(c.IdontwantSent)), append(r.frames, int64(frames))
 	}
@@ -3698,6 +3817,12 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 		}
 		if l := uploadLine(nw, name, set); l != "" {
 			t.Logf("        %s", l)
+		}
+		if len(r.linkUp) > 0 {
+			// The same for every arm: what each uplink carried in the slot's window, every protocol and
+			// framing included (pq-orbit's D1 compares upload across code bases on this line).
+			u50, u99 := smallMedianP99(r.linkUp)
+			t.Logf("        link tx [%s %d] per node p50/p99: %d/%d B (uplink bytes less drops, over the slot's window)", name, len(r.linkUp), u50, u99)
 		}
 		// Each node's own totals first (data: pushes and answers; control: every control kind and
 		// the rest of the write), then each kind's p99 on its own: the tails of different kinds can
@@ -3759,6 +3884,9 @@ func smallSlotReport(t *testing.T, cfg smallConfig, v *q6Variant, nw *simNetwork
 	t.Logf("        %s", limits)
 	smallShareReport(t, cfg, nw, w, base.share, s)
 	t.Logf("        %s", announceStats.Line())
+	if os.Getenv("SEGMENT_CONTROL_COALESCE") != "" {
+		t.Logf("        control coalescing this slot: %d control RPCs folded into one already queued", q6Coalesced.Load())
+	}
 	if rec.hdr != nil {
 		var d [5]int64
 		now := hdrTotals(rec.hdr)
@@ -3904,11 +4032,7 @@ func smallKindReport(t *testing.T, w smallWorkload, rec *smallRecords, s, first,
 	if sumVP != votePairs || sumVB != voteBy {
 		t.Errorf("slot %d, kind %s: the tiers' vote pairs %d (by the cutoff %d), all members' %d (%d)", s+1, k.spec.name, sumVP, sumVB, votePairs, voteBy)
 	}
-	if k.sukun {
-		smallSukunOwnSends(t, rec, kFirst, kLast, k.spec.name)
-	} else {
-		smallKindOwnSends(t, w, rec, kFirst, kLast, k.spec.name)
-	}
+	smallKindOwnSends(t, w, rec, kFirst, kLast, k.spec.name)
 }
 
 // smallKindBytes prints each tier's data bytes by kind over the slot, from its start to the report
@@ -3921,9 +4045,7 @@ func smallKindReport(t *testing.T, w smallWorkload, rec *smallRecords, s, first,
 // after the release, so after the counters' reset at the slot's start. Duplicates, and an earlier
 // slot's messages delivered in this one, only add. The kinds' received bytes sum to the recording
 // tracer's data received at every node, both reset at the same instant, unless a topic is outside
-// the workload. A kind on sukunrt's woof package (SMSG_WOOF_ENGINE) gets no B4: its bytes are the
-// package's chunk messages, whose size isn't the fork's frame (in the 24-node cell, with few
-// duplicates, 16 of 17 nodes of its largest tier fell below the bound, at p50 0.99 of it).
+// the workload.
 func smallKindBytes(t *testing.T, w smallWorkload, rec *smallRecords, own []*smallTracer, tracers []*recordingTracer, first, last int) {
 	t.Helper()
 	n, nk := len(tracers), len(w.kinds)
@@ -3972,11 +4094,6 @@ func smallKindBytes(t *testing.T, w smallWorkload, rec *smallRecords, own []*sma
 			r50, r99 := smallMedianP99(rx)
 			t50, t99 := smallMedianP99(tx)
 			q50, _ := smallMedianP99(ratio)
-			if k.sukun {
-				parts = append(parts, fmt.Sprintf("%s received %d/%d (sukunrt's woof package's chunk messages, no bound against the fork's frames), queued %d/%d",
-					k.spec.name, r50, r99, t50, t99))
-				continue
-			}
 			parts = append(parts, fmt.Sprintf("%s received %d/%d (nodes with deliveries %d, received over them p50 %.2f, nodes below them %d), queued %d/%d",
 				k.spec.name, r50, r99, len(ratio), float64(q50)/1000, short, t50, t99))
 		}

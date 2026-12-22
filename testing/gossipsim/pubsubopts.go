@@ -39,8 +39,9 @@ const (
 	// Virtual time is nearly free, so both modes use the same generous value.
 	MeshFormation = 2500 * time.Millisecond
 	// SubscriptionBuffer must exceed the largest number of messages any experiment publishes in
-	// one batch, with room for a whole-message arm alongside it.
-	SubscriptionBuffer = 1024
+	// one batch, with room for a whole-message arm alongside it. A 10 MiB payload cut into
+	// 16 KiB segments with as much parity is 1,280 frames, each one delivery.
+	SubscriptionBuffer = 4096
 	// NetworkOpTimeout bounds any wait for a network event. A test must never block forever on
 	// a message that is not coming: the failure has to name itself.
 	NetworkOpTimeout = 60 * time.Second

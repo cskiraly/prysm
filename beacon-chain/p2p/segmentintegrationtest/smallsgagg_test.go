@@ -64,12 +64,10 @@ func (g *smallSGAggRec) primary() bool { return !g.held && !g.settled }
 func (g *smallSGAggRec) passed() bool { return g.settled && !g.held }
 
 // smallSGAggRule is one node's records of its aggregate groups and Silver's rule over them. committeeOf gives a
-// message's committee key (its slot's and committee's first message). noHold (SMSG_SG_AGG_RULE=off) keeps the records
-// and the claim but holds no group: each is counted as ranked and settled, and forwarded as any other type's.
+// message's committee key (its slot's and committee's first message).
 type smallSGAggRule struct {
 	committeeOf func(k int) int
 	stats       *smallSGAggStats
-	noHold      bool
 	mu          sync.Mutex
 	groups      map[seacast.GroupID]*smallSGAggRec
 }
@@ -133,9 +131,7 @@ func (r *smallSGAggRule) open(g seacast.GroupID, k int, set []uint64) {
 	}
 	rec := &smallSGAggRec{k: k, committee: r.committeeOf(k), set: set, votes: setCount(set)}
 	r.groups[g] = rec
-	if !r.noHold {
-		r.rank(rec)
-	}
+	r.rank(rec)
 	r.stats.ranked.Add(1)
 	if rec.held {
 		r.stats.heldAtRank.Add(1)
@@ -156,10 +152,6 @@ func (r *smallSGAggRule) settle(g seacast.GroupID) {
 	defer r.mu.Unlock()
 	rec, ok := r.groups[g]
 	if !ok || rec.settled {
-		return
-	}
-	if r.noHold {
-		rec.settled = true
 		return
 	}
 	r.settleRule(rec)
@@ -192,8 +184,7 @@ func (r *smallSGAggRule) covered(c int, set []uint64) bool {
 }
 
 // smallSGAggregate is one node's aggregates type on its binding: payload-like chunks with the claim attached, and the
-// node's rule. aggSet gives a message's vote set (nil for an aggregate never sent), groupOf a group's message. linked
-// counts the binding's link notices (Linked) of each peer.
+// node's rule. aggSet gives a message's vote set (nil for an aggregate never sent), groupOf a group's message.
 type smallSGAggregate struct {
 	smallSGPayloadLike
 	rule    *smallSGAggRule
@@ -201,7 +192,6 @@ type smallSGAggregate struct {
 	aggSet  func(k int) *[]uint64
 	mu      sync.Mutex
 	told    map[peer.ID]map[seacast.GroupID]bool
-	linked  map[peer.ID]int
 }
 
 var (
@@ -211,7 +201,7 @@ var (
 
 func newSmallSGAggregate(rule *smallSGAggRule, groupOf map[seacast.GroupID]int, aggSet func(int) *[]uint64) *smallSGAggregate {
 	return &smallSGAggregate{smallSGPayloadLike: smallSGPayloadLike{smallSGTypeAggregate}, rule: rule, groupOf: groupOf,
-		aggSet: aggSet, told: map[peer.ID]map[seacast.GroupID]bool{}, linked: map[peer.ID]int{}}
+		aggSet: aggSet, told: map[peer.ID]map[seacast.GroupID]bool{}}
 }
 
 // Write is c as the payload's chunk, with the claim when p has not been told of c's group by this node; a held
@@ -282,25 +272,11 @@ func (a *smallSGAggregate) Told(g seacast.GroupID, p peer.ID) {
 	a.tell(p, g)
 }
 
-// Linked forgets what p was told: the claim goes with the next chunk of each group written to it. It counts the notice.
+// Linked forgets what p was told: the claim goes with the next chunk of each group written to it.
 func (a *smallSGAggregate) Linked(p peer.ID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.told, p)
-	a.linked[p]++
-}
-
-// relinks is the link notices past each peer's first: an upper bound on the node's relinks (a LinkDown followed by a
-// LinkUp to the same peer), and exact at 0. The binding gives a notice at each new link to a peer, before its LinkUp,
-// and one when a message to the peer was not handed to Waggle, after which the link fails and comes up again.
-func (a *smallSGAggregate) relinks() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	n := 0
-	for _, c := range a.linked {
-		n += max(c-1, 0)
-	}
-	return n
 }
 
 // smallSGAggCommittee is message k's committee key under the aggregates' stagger: its slot's and committee's first
@@ -407,25 +383,6 @@ func TestSmallSGAggregateRule(t *testing.T) {
 		}
 		if a, b := st.settledHeld.Load(), st.letGo.Load(); a != 2 || b != 0 {
 			t.Errorf("settled held %d, let go %d; want 2 and 0", a, b)
-		}
-	})
-	t.Run("no hold", func(t *testing.T) { // SMSG_SG_AGG_RULE=off: the groups that "covered never forwarded" holds go out
-		st := &smallSGAggStats{}
-		r := newSmallSGAggRule(one, st)
-		r.noHold = true
-		for i, set := range [][]uint64{*voteSet(0, 1), *voteSet(0), *voteSet(0, 1), *voteSet(0, 2)} {
-			g := aggGroup(i)
-			r.open(g, i, set)
-			if r.held(g) {
-				t.Fatalf("group %d held at its rank", i)
-			}
-			r.settle(g)
-			if r.held(g) {
-				t.Fatalf("group %d held after its level 2", i)
-			}
-		}
-		if n, h, s, l := st.ranked.Load(), st.heldAtRank.Load(), st.settledHeld.Load(), st.letGo.Load(); n != 4 || h != 0 || s != 0 || l != 0 {
-			t.Errorf("ranked %d, held at rank %d, settled held %d, let go %d; want 4, 0, 0, 0", n, h, s, l)
 		}
 	})
 }

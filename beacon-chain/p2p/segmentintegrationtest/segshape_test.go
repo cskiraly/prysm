@@ -39,7 +39,7 @@ func TestGroupShapePerKind(t *testing.T) {
 		wp := snappy.Encode(nil, gossipsim.HighEntropyPayload(c.bytes, 7))
 		require.Equal(t, true, len(wp) > c.bytes, c.name+": compression grows high-entropy bytes")
 		require.Equal(t, c.fixedK, (len(wp)+unit-1)/unit, c.name+": a fixed unit's count")
-		arm := shapedArm(t, wp, primitives.Slot(10000), groupShape{k: k, parity: k}, sk, structuredIDsEnabled())
+		arm := shapedArm(t, wp, primitives.Slot(10000), groupShape{k: k, parity: k}, sk)
 		require.Equal(t, c.nN, len(arm.msgs), c.name)
 		require.Equal(t, c.k, arm.completeAt(), c.name)
 		require.Equal(t, c.nN, len(arm.known), c.name+": every frame its own digest")
@@ -76,22 +76,5 @@ func TestGroupShapePerKind(t *testing.T) {
 		noVotes := cfg
 		noVotes.segVotes = false
 		require.Equal(t, c.noVotes, smallProjectionNeed(noVotes)(c.topic), c.topic+" (votes whole)")
-	}
-}
-
-// TestSegShapesCoded checks which SMSG_SEG_SHAPES values give a kind parity, the coded group that lets SEGMENT_RS_CODE
-// run beside an arm without SEGMENT_PARITY (the SEACAST row's 17+17 beside the whole arm).
-func TestSegShapesCoded(t *testing.T) {
-	for spec, want := range map[string]bool{
-		"":                              false,
-		"aggregates:17+17":              true,
-		"aggregates:64+0":               false,
-		"payload:64+64,aggregates:17+0": true,
-		"payload:64+0,aggregates:17+1":  true,
-		"aggregates:17":                 false,
-		"aggregates17+17":               false,
-		"aggregates:17+x":               false,
-	} {
-		require.Equal(t, want, segShapesCoded(spec), spec)
 	}
 }

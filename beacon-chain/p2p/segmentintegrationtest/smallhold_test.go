@@ -2,6 +2,7 @@ package segmentintegrationtest
 
 import (
 	"fmt"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -19,13 +20,70 @@ import (
 // adds a kind "claims" of 2,800 B beside the aggregates under SEGIGN=hold).
 
 // smallHoldOpts gives each node the fork's WithGroupHold over the hold kinds' frames, by the message
-// ids the nodes give them (structuredIDOpts), and the nodes' counters. Made outside the bubbles.
-func smallHoldOpts(w *smallWorkload, rec *smallRecords, n int) ([]*pubsub.GroupHoldStats, func(int) pubsub.Option) {
+// ids the nodes give them (structuredIDOpts), and the nodes' counters; with fetch, the fetch stop
+// too (SMSG_SEG_HOLD_FETCH). Made outside the bubbles.
+func smallHoldOpts(w *smallWorkload, rec *smallRecords, n int, fetch *smallHoldFetch) ([]*pubsub.GroupHoldStats, func(int) []pubsub.Option) {
 	claimOf := smallHoldClaims(w, rec)
 	stats := make([]*pubsub.GroupHoldStats, n)
-	return stats, func(i int) pubsub.Option {
+	return stats, func(i int) []pubsub.Option {
 		stats[i] = new(pubsub.GroupHoldStats)
-		return pubsub.WithGroupHold(claimOf, stats[i])
+		opts := []pubsub.Option{pubsub.WithGroupHold(claimOf, stats[i])}
+		if fetch != nil {
+			opts = append(opts, pubsub.WithGroupHoldFetchStop(fetch.stopAt(w, i), fetch.park))
+		}
+		return opts
+	}
+}
+
+// smallHoldFetch is SMSG_SEG_HOLD_FETCH, the hold's fetch stop (hold.go): "stop" stops fetching a
+// held aggregate once a passed one has its votes, before its decode; "park" also stops the pushes
+// of a held aggregate whose votes the forwarded one claims, at its opening, so a node fetches one
+// aggregate of a slot and committee at a time. A stop tells the node's mesh peers on the topic not
+// to push the group (pubsub's HaveSuppress, the full IDONTWANT bitmap) and, for a covered group,
+// puts its frames past their deadline at the node (ExpireMessages: no longer accepted, asked for,
+// answered or forwarded), as the decode rule's drop does.
+type smallHoldFetch struct {
+	park bool
+	ps   []atomic.Pointer[pubsub.PubSub] // each node's, stored once the network is up
+	own  []*smallTracer
+	// Over the nodes: groups told to the peers (suppressed), put past their deadline (expired),
+	// and stops that found no node or no group root (missed).
+	suppressed, expired, missed atomic.Int64
+}
+
+func newSmallHoldFetch(mode string, n int) *smallHoldFetch {
+	return &smallHoldFetch{park: mode == "park", ps: make([]atomic.Pointer[pubsub.PubSub], n), own: make([]*smallTracer, n)}
+}
+
+// stopAt is node i's stop function. The hold calls it in the node's event loop, which
+// HaveSuppress and ExpireMessages post to and wait on, so the work runs beside it.
+func (f *smallHoldFetch) stopAt(w *smallWorkload, i int) func(pubsub.HoldStop) {
+	return func(s pubsub.HoldStop) {
+		ps := f.ps[i].Load()
+		k, err := strconv.Atoi(s.Claim.Group)
+		if ps == nil || err != nil {
+			f.missed.Add(1)
+			return
+		}
+		go func() {
+			ids := smallMsgIDs(w, k, ps.MessageID)
+			root, _, ok := "", uint32(0), false
+			if len(ids) > 0 {
+				root, _, ok = haveIndexOf(ids[0])
+			}
+			if !ok {
+				f.missed.Add(1)
+				return
+			}
+			ps.HaveSuppress(w.kindTopic(w.kind[k], w.subnet[k]), root, uint32(len(ids))) // lint:ignore uintcast -- a group's frame count, at most 256.
+			f.suppressed.Add(1)
+			if s.Covered && ps.ExpireMessages(ids) == nil {
+				if r := f.own[i]; r != nil {
+					r.markExpired([]int32{int32(k)}) // lint:ignore uintcast -- a message index, far below 2^31.
+				}
+				f.expired.Add(1)
+			}
+		}()
 	}
 }
 
@@ -67,15 +125,15 @@ func smallHoldClaims(w *smallWorkload, rec *smallRecords) func(mid string) (*pub
 
 // smallHoldLine is the hold's counts over the nodes since the last report, the stagger report's
 // rule clause under SMSG_SEG_IGNORE=hold.
-func smallHoldLine(stats []*pubsub.GroupHoldStats) string {
-	var s [16]int64
+func smallHoldLine(stats []*pubsub.GroupHoldStats, fetch *smallHoldFetch) string {
+	var s [19]int64
 	for _, x := range stats {
 		if x == nil {
 			continue
 		}
 		for j, a := range []*atomic.Int64{&x.Opened, &x.Ours, &x.Unranked, &x.CutThrough, &x.HeldAtOpen, &x.Demoted,
 			&x.Passed, &x.LetGo, &x.Covered, &x.Deferred, &x.WriterDeferred, &x.Made, &x.DroppedDeferred,
-			&x.OverBound, &x.DroppedCovered, &x.OffersDropped} {
+			&x.OverBound, &x.DroppedCovered, &x.OffersDropped, &x.Parked, &x.FetchStopped, &x.StoppedParked} {
 			s[j] += a.Swap(0)
 		}
 	}
@@ -83,7 +141,22 @@ func smallHoldLine(stats []*pubsub.GroupHoldStats) string {
 		"groups opened %d (ours %d, unranked %d), cut through %d, held at their opening %d, demoted %d; "+
 		"at their level 2 passed %d (let go %d), covered %d (never forwarded); writes put off %d (at the writer %d), "+
 		"made %d, dropped %d at a cover and %d after it, over the bound of 1,024 a group %d; offers taken out %d",
-		s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[14], s[13], s[15])
+		s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[14], s[13], s[15]) +
+		smallHoldFetchClause(s[16], s[17], s[18], fetch)
+}
+
+// smallHoldFetchClause is the fetch stop's part of the hold's line, empty without it.
+func smallHoldFetchClause(parked, stopped, stoppedParked int64, f *smallHoldFetch) string {
+	if f == nil {
+		return ""
+	}
+	mode := "stop"
+	if f.park {
+		mode = "park"
+	}
+	return fmt.Sprintf("; fetch stop (SMSG_SEG_HOLD_FETCH=%s): parked %d, covered before their decode %d (%d of them parked); "+
+		"told to the mesh %d, expired %d, missed %d", mode, parked, stopped, stoppedParked,
+		f.suppressed.Swap(0), f.expired.Swap(0), f.missed.Swap(0))
 }
 
 // TestSmallHoldClaims is smallHoldClaims' known answer on a constructed slot: two committees of two

@@ -297,7 +297,7 @@ func smallStaggerReport(t *testing.T, w *smallWorkload, rec *smallRecords, rules
 		ign = "not applied (a SEACAST kind, without SMSG_SEG_IGNORE)"
 	}
 	if k.holdRule {
-		ign = smallHoldLine(rec.hold)
+		ign = smallHoldLine(rec.hold, rec.holdFetch)
 	}
 	if rules != nil && (!k.seg || k.decodeRule) {
 		var sum, drops int64
