@@ -80,11 +80,11 @@ func (a wireArm) completeAt() int {
 // rawBlob is an opaque SSZ byte-list with no length cap, wire-identical to a one-variable-field
 // container: a 4-byte offset then the bytes.
 //
-// Only the whole-message baseline uses it, and only so the payload-size sweep can run above 1 MiB.
+// Only the whole-message baseline uses it, and only so the payload-size sweep can run above 2 MiB.
 // ExecutionPayloadSegment caps `segment` at segments.MaxSegmentMessageSize, which is dominated by
-// MaxSegmentSize = 1 MiB, so a 1 MiB payload fits only by the per-message overhead. Raising that
-// bound would relax a deserialization limit on the production segments/p2p/encoder paths for the
-// sake of a measurement. Nothing in the mesh driver decodes these bytes; only their length and
+// MaxSegmentSize = 2 MiB, so a 2 MiB payload fits only by the per-message overhead. Raising that
+// bound again would relax a deserialization limit on the production segments/p2p/encoder paths for
+// the sake of a measurement. Nothing in the mesh driver decodes these bytes; only their length and
 // snappy framing matter. encoder.MaxPayloadSize still applies, which is the real ceiling.
 type rawBlob []byte
 

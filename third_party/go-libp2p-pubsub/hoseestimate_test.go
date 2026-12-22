@@ -34,7 +34,7 @@ func TestHoseEstimate(t *testing.T) {
 			t.Fatalf("w %.2f, want the prior's %.2f", h.w, want)
 		}
 		for range 2 { // a backlog waits at the window each tick; growing it wakes the waiter
-			h.waiters, h.waitCls = []chan struct{}{make(chan struct{})}, []int{0}
+			h.waiters = []*hoseWaiter{{ch: make(chan struct{}), key: shareKey{kind: -1}}}
 			h.applyEstimate(now, nil)
 		}
 		if want := 1e5 * 1.25 * 1.25 * 0.1 / 1000; math.Abs(h.w-want) > 1e-9 {
@@ -74,7 +74,7 @@ func TestHoseEstimate(t *testing.T) {
 		if want := 4e4 * 0.1 / 1000; math.Abs(h.w-want) > 1e-9 {
 			t.Fatalf("w %.2f after a queued tick, want the measured %.2f", h.w, want)
 		}
-		h.waiters, h.waitCls = []chan struct{}{make(chan struct{})}, []int{0}
+		h.waiters = []*hoseWaiter{{ch: make(chan struct{}), key: shareKey{kind: -1}}}
 		tick(4, 5*time.Millisecond) // binding with room: probe
 		if want := 4e4 * 1.25 * 0.1 / 1000; math.Abs(h.w-want) > 1e-9 {
 			t.Fatalf("w %.3f after a binding unqueued tick, want the probe's %.3f", h.w, want)
@@ -86,7 +86,7 @@ func TestHoseEstimate(t *testing.T) {
 		round := func(acks int, limited bool) {
 			for range 3 {
 				if limited {
-					h.waiters, h.waitCls = []chan struct{}{make(chan struct{})}, []int{0}
+					h.waiters = []*hoseWaiter{{ch: make(chan struct{}), key: shareKey{kind: -1}}}
 				}
 				h.est.recent[h.est.n%3] = acks
 				h.est.n++
@@ -105,7 +105,7 @@ func TestHoseEstimate(t *testing.T) {
 		if want := 1.2e5 * 0.1 / 1000; math.Abs(h.w-want) > 1e-9 {
 			t.Fatalf("w %.3f at the plateau, want the measured %.3f", h.w, want)
 		}
-		h.waiters, h.waitCls = nil, nil
+		h.waiters = nil
 		round(6, false) // not limited, lower: a lower bound does not lower it
 		if want := 1.2e5 * 0.1 / 1000; math.Abs(h.w-want) > 1e-9 {
 			t.Fatalf("w %.3f after an unlimited low round, want the kept %.3f", h.w, want)

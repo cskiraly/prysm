@@ -30,6 +30,12 @@ type Simnet struct {
 	// Optional, if unset will use the default slog logger.
 	Logger *slog.Logger
 
+	// Exchange and Part make this Simnet one partition of a partitioned network (partition.go,
+	// local change): it routes its own nodes' packets and passes the rest through the exchange.
+	// Start it inside its own synctest bubble, in the bubble's first window.
+	Exchange *Exchange
+	Part     int
+
 	started     bool
 	closeSignal chan struct{}
 	closeOnce   sync.Once
@@ -60,7 +66,11 @@ func (n *Simnet) Start() {
 	n.router.OnDrop = LogOnDrop(n.Logger)
 	n.router.LatencyFunc = n.LatencyFunc
 	n.router.CloseSignal = n.closeSignal
+	n.router.exchange, n.router.part = n.Exchange, n.Part
 	n.router.Start(&n.wg)
+	if n.Exchange != nil {
+		wgGo(&n.wg, func() { n.Exchange.gate(n.Part, &n.router, n.closeSignal) })
+	}
 	for _, link := range n.links {
 		link.Start(&n.wg)
 	}

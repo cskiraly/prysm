@@ -605,6 +605,8 @@ type GossipSubRouter struct {
 	have           *haveState                                   // optional HAVE bitmaps in place of IDONTWANT for structured-id groups (havebitmap.go)
 	phaseForward   *phaseForwarding                             // optional push-pull phase transition on the eager-push path
 	groupPush      *groupPush                                   // optional group-aware push suppression over phase forwarding
+	groupHeaders   *groupHeaders                                // optional: each group's header a message of its own (groupheader.go)
+	hold           *groupHold                                   // optional: all but one group of a slot and committee held until their level 2 (hold.go)
 	linkFilter     func(local, remote peer.ID, mid string) bool // optional per-(message, link) activation predicate
 	linkEnforce    bool                                         // bilateral link filter: verify inbound traffic against the predicate
 	hoseAck        bool                                         // acknowledge a received frame to its sender with our HAVE (hose.go)
@@ -615,6 +617,9 @@ type GossipSubRouter struct {
 	linkViolations *atomic.Int64                                // optional violation counter, application-supplied
 	iwantWindow    time.Duration                                // optional one-outstanding-IWANT-per-id window
 	iwantAsked     map[string]time.Time                         // message ids with an IWANT in flight, by request time
+	iwantTopicWin  func(topic string) (time.Duration, bool)     // optional per-topic ask wait (WithIWantTopicWindow)
+	iwantWin       map[string]time.Duration                     // the ask wait of an id whose topic has its own (iwantWindowOf)
+	stockAsked     map[string]time.Time                         // ids asked under stock rules, off the phase topics (scopedpull.go)
 	iwantPromised  map[string]map[peer.ID]time.Time             // commitment enforcement: open promises per id — every peer asked, and when
 	parkK          int                                          // broken promises before a peer is parked (0 = enforcement off)
 	parkTTL        time.Duration                                // how long a parked peer's announcements are ineligible
@@ -1052,6 +1057,13 @@ func (gs *GossipSubRouter) Preprocess(from peer.ID, msgs []*Message) {
 // idontwantMesh sends IDONTWANT for mids to every mesh peer of topic but from, in the urgent
 // lane: Preprocess's announcement on receipt, one HAVE per group with bitmaps on.
 func (gs *GossipSubRouter) idontwantMesh(topic string, mids []string, from peer.ID) {
+	if h := gs.p.hose; h != nil && h.cfg.MessageSlots && h.cfg.msgScoped(topic) && from != "" && from != gs.p.host.ID() &&
+		gs.feature(GossipSubFeatureIdontwant, gs.peers[from]) {
+		// The whole-message window's acknowledgement: the sender hears IDONTWANT too, mesh
+		// peer or not (an answer's sender usually is not), so its slot for this message
+		// returns on arrival instead of at the timeout (hose.go, MessageSlots).
+		gs.sendRPC(from, rpcWithControl(nil, nil, nil, nil, nil, []*pb.ControlIDontWant{{MessageIDs: mids}}), true)
+	}
 	for p := range gs.mesh[topic] {
 		if p == from {
 			// We don't send IDONTWANT to the peer that sent us the messages
@@ -1149,7 +1161,9 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	// Commitment enforcement: a parked peer's announcements are ineligible for pull
 	// selection until its park expires. Scoped to a group, the check is per id instead
 	// (considerAnnounced), and the announce is still recorded.
-	if gs.parkGroups == nil && gs.peerParked(p) {
+	// With the pull rules scoped to the phase topics, the check is per id too, since the
+	// park covers those topics only.
+	if gs.parkGroups == nil && !gs.pullScopeOn() && gs.peerParked(p) {
 		return nil
 	}
 
@@ -1162,10 +1176,16 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 	}
 	if gs.peerhave[p] > gs.params.MaxIHaveMessages {
 		gs.logger.Debug("IHAVE: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerhave[p])
+		if len(ctl.GetIhave()) > 0 {
+			IHaveFramesIgnored.Add(1)
+		}
 		return nil
 	}
 	if gs.iasked[p] >= gs.params.MaxIHaveLength {
 		gs.logger.Debug("IHAVE: peer has already advertised too many messages; ignoring", "peer", p, "messageCount", gs.iasked[p])
+		if len(ctl.GetIhave()) > 0 {
+			IHaveFramesIgnored.Add(1)
+		}
 		return nil
 	}
 
@@ -1214,6 +1234,18 @@ func (gs *GossipSubRouter) handleIHave(p peer.ID, ctl *pb.ControlMessage) []*pb.
 
 // considerAnnounced records one announced id from p and makes it a candidate to ask for.
 func (gs *GossipSubRouter) considerAnnounced(p peer.ID, topic, mid string, iwant map[string]string, candidates *[]string) {
+	if !gs.pullScoped(topic) {
+		// Off the phase topics (WithPhaseScopedPull): stock gossipsub's ask of an id not seen,
+		// with no offer, holder evidence or park.
+		if gs.p.seenMessage(mid) {
+			return
+		}
+		if _, dup := iwant[mid]; !dup {
+			iwant[mid] = topic
+			*candidates = append(*candidates, mid)
+		}
+		return
+	}
 	if gs.haveSeen(mid) || gs.expiredID(mid) {
 		return // held, or of a group past its lifetime (v0.5's D′): no offer, no ask
 	}
@@ -1231,7 +1263,7 @@ func (gs *GossipSubRouter) considerAnnounced(p peer.ID, topic, mid string, iwant
 	if gs.v05LastResort() {
 		gs.noteOffered(p, topic, mid)
 	}
-	if gs.parkGroups != nil && gs.peerParkedFor(p, mid) {
+	if (gs.parkGroups != nil || gs.pullScopeOn()) && gs.peerParkedFor(p, mid) {
 		// B′: a parked announcer is not asked now, but when every announcer is parked each is
 		// asked once more, later.
 		gs.lastResort(mid)
@@ -1348,6 +1380,13 @@ func (gs *GossipSubRouter) selectIWants(candidates []string, topicOf map[string]
 			gs.noteDeclined(p, topicOf[mid], mid)
 			continue
 		}
+		if !gs.pullScoped(topicOf[mid]) {
+			// Off the phase topics (WithPhaseScopedPull): asked as stock gossipsub asks, with
+			// no window, offer, promise or per-id budget.
+			gs.noteStockAsk(mid)
+			out = append(out, mid)
+			continue
+		}
 		if gs.nqg != nil {
 			// (N,q,g) kernel owns the request decision when enabled.
 			if !gs.nqgAllowed(mid, p) {
@@ -1356,6 +1395,7 @@ func (gs *GossipSubRouter) selectIWants(candidates []string, topicOf map[string]
 			out = append(out, mid)
 			continue
 		}
+		gs.noteIWantTopic(mid, topicOf[mid])
 		if !gs.iwantAllowed(mid, p) {
 			continue
 		}
@@ -1603,6 +1643,25 @@ func (gs *GossipSubRouter) handlePrune(p peer.ID, ctl *pb.ControlMessage) {
 	}
 }
 
+// IHaveFramesIgnored counts the IHAVE-bearing frames whose IHAVEs were ignored at a per-heartbeat
+// limit (MaxIHaveMessages, which counts every control-bearing frame, or MaxIHaveLength), and
+// IDontWantFramesIgnored the IDONTWANT-bearing frames ignored whole at MaxIDontWantMessages (with
+// the HAVE bitmaps and hose acknowledgements they carry). Process-wide: every router of the process
+// adds to them. An instrument; nothing reads them.
+var IHaveFramesIgnored, IDontWantFramesIgnored atomic.Int64
+
+// IDontWantIDsTruncated counts the ids of IDONTWANT frames left unread past MaxIDontWantLength
+// ids a frame. Process-wide, an instrument like the two above.
+var IDontWantIDsTruncated atomic.Int64
+
+func idontwantIDs(idontwants []*pb.ControlIDontWant) int {
+	n := 0
+	for _, idw := range idontwants {
+		n += len(idw.GetMessageIDs())
+	}
+	return n
+}
+
 func (gs *GossipSubRouter) handleIDontWant(p peer.ID, ctl *pb.ControlMessage) {
 	idontwants := ctl.GetIdontwant()
 	if len(idontwants) == 0 {
@@ -1612,6 +1671,7 @@ func (gs *GossipSubRouter) handleIDontWant(p peer.ID, ctl *pb.ControlMessage) {
 	// IDONTWANT flood protection
 	if gs.peerdontwant[p] >= gs.params.MaxIDontWantMessages {
 		gs.logger.Debug("IDONWANT: peer has advertised too many times within this heartbeat interval; ignoring", "peer", p, "count", gs.peerdontwant[p])
+		IDontWantFramesIgnored.Add(1)
 		return
 	}
 	gs.peerdontwant[p]++
@@ -1632,6 +1692,7 @@ mainIDWLoop:
 			// IDONTWANT flood protection
 			if totalUnwantedIds >= gs.params.MaxIDontWantLength {
 				gs.logger.Debug("IDONWANT: peer has advertised too many ids within this message; ignoring", "peer", p, "idCount", totalUnwantedIds)
+				IDontWantIDsTruncated.Add(int64(idontwantIDs(idontwants) - totalUnwantedIds))
 				break mainIDWLoop
 			}
 
@@ -1643,6 +1704,12 @@ mainIDWLoop:
 			// the unwanted set by index rather than stored under its own checksum.
 			if gs.haveAbsorb(p, mid) {
 				continue
+			}
+			if h := gs.p.hose; h != nil && h.cfg.MessageSlots {
+				// The whole-message window's acknowledgement (hose.go, MessageSlots).
+				if q, ok := gs.p.peers[p]; ok {
+					q.hoseMsgAcked(mid)
+				}
 			}
 			if unwanted == nil {
 				unwanted = gs.unwanted[p]
@@ -1883,6 +1950,17 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 			// D′). The application has it delivered regardless; what it does with it is its own.
 			return
 		}
+		if gs.groupHeaders != nil && gs.groupHeaders.arrive(gs, msg) {
+			// A header under GroupHeaderLink travels only ahead of its chunks (sendRPC).
+			return
+		}
+		if gs.hold != nil {
+			// Opens, ranks or settles the frame's group; the writes a group let go had waiting
+			// leave now, ahead of this frame's own forward.
+			if d := gs.hold.arrive(gs, msg); len(d) > 0 {
+				gs.hold.release(gs, d)
+			}
+		}
 		gs.mcache.Put(msg)
 		gs.pacedBorn(gs.p.idGen.ID(msg))
 		// A message we forward is validated and in mcache: servable. Our own messages never
@@ -2022,7 +2100,7 @@ func (gs *GossipSubRouter) rpcs(msg *Message) iter.Seq2[peer.ID, *RPC] {
 						gs.groupPush.vetoes.Add(int64(len(groupVetoed)))
 					}
 				}
-				announce = gs.phaseForward.trim(gs, mid, csum, cand, tosend, fromSelf)
+				announce = gs.phaseForward.trimTopic(gs, topic, mid, csum, cand, tosend, fromSelf)
 				if wideSrc {
 					// Pushes range over every connection; the announce stays with the mesh,
 					// so non-mesh peers are not invited to pull from the source.
@@ -2274,6 +2352,18 @@ func (gs *GossipSubRouter) sendRPC(p peer.ID, out *RPC, urgent bool) bool {
 		gs.doDropRPC(out, p, "No send queue for peer. Can't send RPC")
 		return false
 	}
+	if gs.hold != nil {
+		// Every send path reaches here: a held group's frames wait, before a claim goes ahead of them.
+		if out = gs.hold.gate(gs, p, out); out == nil {
+			return true
+		}
+	}
+	if gs.groupHeaders != nil {
+		// Every send path reaches here: a chunk's header goes ahead of it, on the urgent lane.
+		if out = gs.groupHeaders.lead(gs, p, q, out); out == nil {
+			return true
+		}
+	}
 	if gs.have != nil && gs.have.ledger != nil {
 		// Every send path, IWANT answers to gossip peers included, must reach the ledger.
 		gs.haveQueue(p)
@@ -2494,6 +2584,7 @@ func (gs *GossipSubRouter) heartbeat() {
 
 	// expire outstanding-IWANT records and announce-fed holder entries
 	gs.clearIWantAsked()
+	gs.sweepStockAsks()
 	gs.resetIWantBudget()
 	gs.updateAdaptiveHedge()
 	gs.clearNqgAsked()

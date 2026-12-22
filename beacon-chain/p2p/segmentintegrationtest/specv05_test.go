@@ -54,20 +54,20 @@ func specV05FromEnv(t *testing.T) (rules pubsub.SpecV05, on bool) {
 
 // v05Snap is a reading of v05Ctr.
 type v05Snap struct {
-	atWrite, lost, unpushed, owed, owedSent, answers, armed, lrAsks, parked, beyond, closed, ledger, expired, discards int64
+	atWrite, lost, unpushed, owed, owedSent, answers, armed, lrAsks, parked, beyond, closed, ledger, expired, discards, rootsFull int64
 }
 
 func v05Now() v05Snap {
 	c := &v05Ctr
 	return v05Snap{c.PromisesAtWrite.Load(), c.AsksLost.Load(), c.Unpushed.Load(), c.OffersOwed.Load(), c.OwedSent.Load(),
 		c.AnswersOwed.Load(), c.LastResortsArmed.Load(), c.LastResortAsks.Load(), c.ParkedAsked.Load(), c.BeyondList.Load(),
-		c.ClosedPromises.Load(), c.LedgerAsks.Load(), c.Expired.Load(), c.ExpiredDiscards.Load()}
+		c.ClosedPromises.Load(), c.LedgerAsks.Load(), c.Expired.Load(), c.ExpiredDiscards.Load(), c.OfferedRootsFull.Load()}
 }
 
 func v05Reset() {
 	c := &v05Ctr
 	for _, a := range []interface{ Store(int64) }{&c.PromisesAtWrite, &c.AsksLost, &c.Unpushed, &c.OffersOwed, &c.OwedSent,
-		&c.AnswersOwed, &c.LastResortsArmed, &c.LastResortAsks, &c.ParkedAsked, &c.BeyondList, &c.ClosedPromises, &c.LedgerAsks, &c.Expired, &c.ExpiredDiscards} {
+		&c.AnswersOwed, &c.LastResortsArmed, &c.LastResortAsks, &c.ParkedAsked, &c.BeyondList, &c.ClosedPromises, &c.LedgerAsks, &c.Expired, &c.ExpiredDiscards, &c.OfferedRootsFull} {
 		a.Store(0)
 	}
 }

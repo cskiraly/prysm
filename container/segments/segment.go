@@ -16,8 +16,9 @@ const Version uint8 = 1
 const (
 	// MaxSegments caps the segment count.
 	MaxSegments = 16384
-	// MaxSegmentSize caps a single segment's length in bytes.
-	MaxSegmentSize = 1 << 20
+	// MaxSegmentSize caps a single segment's length in bytes. At 2 MiB, a 1 MiB payload and
+	// its envelope fit one segment, which an unsegmented, uncoded comparison needs.
+	MaxSegmentSize = 1 << 21
 	// MaxTotalLength caps the reassembled message length in bytes.
 	MaxTotalLength = 256 << 20
 )

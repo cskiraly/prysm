@@ -119,6 +119,21 @@ type q6Variant struct {
 	warm   wireArm
 	whole  wireArm
 	phaseR int
+	// wholePhaseR >= 0 puts the whole arm on phase forwarding at that push degree
+	// (SEGMENT_WHOLE_PHASE_R); -1 keeps stock eager push.
+	wholePhaseR int
+	// wholeScoped confines the whole arm's phase forwarding to phaseMatch's topics, with
+	// WithPhaseScopedPull (the small-messages driver's SMSG_T0_KINDS).
+	wholeScoped bool
+	// t0Degree and t0Wait, when set, give the scoped kinds' topics their own push degree and ask
+	// wait (SMSG_T0_R and SMSG_T0_ASK: WithPhaseTopicDegree and WithIWantTopicWindow); a topic of
+	// no named kind keeps SEGMENT_WHOLE_PHASE_R and SEGMENT_IWANT_DISCIPLINE_MS. On the phase arm,
+	// SMSG_SEG_R sets t0Degree over SMSG_SEG_KINDS's kinds, and a topic of no named kind keeps the
+	// node's SEGMENT_A_PHASE_R (or SEGMENT_A_PHASE_R_FAST); SMSG_SEG_ASK sets t0Wait the same way,
+	// a topic of no named kind keeping SEGMENT_IWANT_DISCIPLINE_MS, and segAsk counts its lookups.
+	t0Degree func(topic string) (int, bool)
+	t0Wait   func(topic string) (time.Duration, bool)
+	segAsk   *smallSegAskCount
 	// regime, when active, picks each node's push degree and whether it runs the request
 	// discipline and the tail hedge from R on its own uplink (the oracle rule, E4/E5).
 	regime regimeRule
@@ -174,6 +189,9 @@ type q6Variant struct {
 	linkViolations atomic.Int64
 	gateMu         sync.Mutex
 
+	// fastNode0 makes node 0 a fast relay like any other node of its uplink: in a cell whose
+	// publishers are spread (TestSmallMessages) node 0 is not the source.
+	fastNode0                 bool
 	stopPull                  bool
 	haveComplete              bool
 	tailBounded, tailSchedule bool
@@ -182,6 +200,10 @@ type q6Variant struct {
 	linkEnforce               bool
 	// phaseSrcConns ranks the publisher's pushes over every connection.
 	phaseSrcConns bool
+	// phaseMatch, when set, is the phase arm's topic matcher, and the per-message pull rules go with
+	// it (WithPhaseScopedPull): another topic's ids are pushed and asked as stock gossipsub's. Nil
+	// forwards every topic by its phase, as every driver but TestSmallMessages does.
+	phaseMatch func(topic string) bool
 	// phaseSelFewest pushes to the mesh peers known to hold the fewest frames of the group.
 	phaseSelFewest bool
 	// phaseSelBacklog, when positive, is sel=fewest's straggler guard in bytes queued.
@@ -199,6 +221,10 @@ type q6Variant struct {
 	hose    *hoseKnobs
 	rebuilt *rebuiltKnobs
 	nw      *simNetwork
+	// partNw, in a partitioned cell (SMSG_PARTS), is each node's network as its partition sees it,
+	// stored by the partition's run (partRun) in place of nw, which no partition writes; nil in one
+	// bubble. Node i's hose reads only its own connections through it, from node i's own bubble.
+	partNw []atomic.Pointer[simNetwork]
 	// uplinks is each node's uplink in bits per second as meshLinks built it; geo the cell's
 	// latency model, recorded at setup (topodump_test.go).
 	uplinks []int
@@ -434,7 +460,7 @@ func (v *q6Variant) pushDegree(i int) int {
 	if v.regime.active {
 		r = v.regime.degree(i)
 	}
-	if v.fast != nil && i != 0 && v.fast[i] {
+	if v.fast != nil && (i != 0 || v.fastNode0) && v.fast[i] {
 		r = v.fastR
 	}
 	return r
@@ -447,10 +473,24 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 		if v.regime.active {
 			r = v.regime.degree(i)
 		}
-		if v.fast != nil && i != 0 && v.fast[i] {
+		if v.fast != nil && (i != 0 || v.fastNode0) && v.fast[i] {
 			r = v.fastR
 		}
-		opts = phasePubsubOpts(t, r)
+		if v.phaseMatch != nil {
+			opts = append(phasePubsubOptsMatch(t, r, v.phaseMatch), pubsub.WithPhaseScopedPull())
+		} else {
+			opts = phasePubsubOpts(t, r)
+		}
+	}
+	if v.armName == "whole" && v.wholePhaseR >= 0 {
+		if i == 0 {
+			t.Logf("whole arm on phase forwarding: push to r = %d less the IDONTWANT holders, immediate IHAVE to the rest", v.wholePhaseR)
+		}
+		if v.wholeScoped {
+			opts = append(phasePubsubOptsMatch(t, v.wholePhaseR, v.phaseMatch), pubsub.WithPhaseScopedPull())
+		} else {
+			opts = phasePubsubOpts(t, v.wholePhaseR)
+		}
 	}
 	if v.stopPull {
 		// Reactive gate: nil deferral on purpose, a decline after completion is permanent by
@@ -535,7 +575,7 @@ func (v *q6Variant) pubsubOpts(t *testing.T, i int) []pubsub.Option {
 	if v.stagger != nil {
 		opts = append(opts, v.stagger.opt(i))
 	}
-	opts = append(opts, v.hose.opts(i, func() *simNetwork { return v.nw })...)
+	opts = append(opts, v.hose.opts(i, func() *simNetwork { return v.nwOf(i) })...)
 	if os.Getenv("SEGMENT_ASK_TRACE") != "" {
 		a := newAskTracer()
 		v.gateMu.Lock()
@@ -1021,7 +1061,8 @@ func (r *q6Run) settle(t *testing.T, tracers []*recordingTracer) string {
 	if r.subsB != nil {
 		return summariseMesh(awaitMeshMany(t, tracers, 2, false))
 	}
-	sum := summariseMesh(awaitMesh(t, tracers, false))
+	// On the run's network, so that a partitioned cell's partitions check the mesh together.
+	sum := summariseMesh(awaitMeshOn(t, r.nw, tracers, false))
 	r.v.tracers = tracers
 	if out := topoDumpOut(); out != "" {
 		line, err := writeTopoDump(out, r.nw, r.v.uplinks, r.v.geo)

@@ -145,6 +145,22 @@ type VariableLatencyRouter struct {
 	packets     chan *Packet
 	packetCount int
 	h           packetHeap
+
+	// A partition's router (partition.go): packets for other partitions go to the outbox with their
+	// delivery times, and the gate passes in the other partitions' packets for this one.
+	exchange *Exchange
+	part     int
+	outMu    sync.Mutex
+	outbox   []arrival
+	arrivals chan []arrival
+}
+
+func (r *VariableLatencyRouter) takeOutbox() []arrival {
+	r.outMu.Lock()
+	defer r.outMu.Unlock()
+	out := r.outbox
+	r.outbox = nil
+	return out
 }
 
 func (r *VariableLatencyRouter) RecvPacket(p *Packet) {
@@ -165,34 +181,56 @@ func wgGo(wg *sync.WaitGroup, f func()) {
 
 func (r *VariableLatencyRouter) Start(wg *sync.WaitGroup) {
 	r.packets = make(chan *Packet, 128)
+	r.arrivals = make(chan []arrival, 1)
 
 	wgGo(wg, func() {
 		var nextDelivery time.Time
 		deliveryTimer := time.NewTimer(0)
 		deliveryTimer.Stop()
+		file := func(p *Packet, deliveryTime time.Time) {
+			r.packetCount++
+			r.h.push(packetWithDeliveryTimeAndOrder{
+				Packet:       p,
+				order:        r.packetCount,
+				deliveryTime: deliveryTime,
+			})
+			if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
+				nextDelivery = deliveryTime
+				deliveryTimer.Reset(time.Until(deliveryTime))
+			}
+		}
 
 		for {
 			select {
 			case <-r.CloseSignal:
 				return
 			case p := <-r.packets:
-				r.packetCount++
 				latency := r.LatencyFunc(p)
 				deliveryTime := time.Now().Add(latency)
-				r.h.push(packetWithDeliveryTimeAndOrder{
-					Packet:       p,
-					order:        r.packetCount,
-					deliveryTime: deliveryTime,
-				})
-				if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
-					nextDelivery = deliveryTime
-					deliveryTimer.Reset(latency)
+				if x := r.exchange; x != nil {
+					if d := x.partOf(p.To); d != r.part {
+						if latency <= x.window {
+							x.early.Add(1)
+						}
+						r.outMu.Lock()
+						r.outbox = append(r.outbox, arrival{p: p, at: deliveryTime})
+						r.outMu.Unlock()
+						continue
+					}
+				}
+				file(p, deliveryTime)
+			case in := <-r.arrivals:
+				for _, a := range in {
+					file(a.p, a.at)
 				}
 			case <-deliveryTimer.C:
 				now := time.Now()
 				for len(r.h) > 0 && !r.h[0].deliveryTime.After(now) {
-					p := r.h.pop().Packet
-					r.PerfectRouter.RecvPacket(p)
+					pk := r.h.pop()
+					if r.exchange != nil && now.After(pk.deliveryTime) {
+						r.exchange.late.Add(1) // filed after it was due: a window too wide
+					}
+					r.PerfectRouter.RecvPacket(pk.Packet)
 				}
 				if len(r.h) > 0 {
 					nextDelivery = r.h[0].deliveryTime

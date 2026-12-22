@@ -35,6 +35,7 @@ import (
 	"github.com/OffchainLabs/prysm/v7/testing/gossipsim"
 	"github.com/OffchainLabs/prysm/v7/testing/require"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	simlibp2p "github.com/libp2p/go-libp2p/x/simlibp2p"
 	"github.com/marcopolo/simnet"
@@ -97,6 +98,11 @@ func settle(wallClock bool) { gossipsim.Settle(wallClock) }
 
 func awaitMesh(t *testing.T, tracers []*recordingTracer, wallClock bool) []int {
 	return gossipsim.AwaitMesh(t, tracers, wallClock, meshParams())
+}
+
+// awaitMeshOn is awaitMesh on nw, which may be a partition's view (gossipsim.AwaitMeshOn).
+func awaitMeshOn(t *testing.T, nw *simNetwork, tracers []*recordingTracer, wallClock bool) []int {
+	return gossipsim.AwaitMeshOn(t, nw, tracers, wallClock, meshParams())
 }
 
 func summariseMesh(sizes []int) string { return gossipsim.SummariseMesh(sizes) }
@@ -215,6 +221,8 @@ type networkConfig struct {
 	latency         simlibp2p.LatencyFunc
 	pubsubOpts      []pubsub.Option
 	perNodeOpts     func(idx int) []pubsub.Option
+	onHost          func(idx int, h host.Host)
+	pubsubHost      func(idx int, h host.Host) host.Host
 	libraryDefaults bool
 	wallClock       bool
 }
@@ -223,6 +231,14 @@ type networkConfig struct {
 // up. Every knob below used to be read inside the builder; the behaviour is identical, but the
 // decisions are now visible in one place.
 func newSimNetwork(t *testing.T, cfg networkConfig) (*simNetwork, func()) {
+	t.Helper()
+	return gossipsim.New(t, simNetworkConfig(t, cfg))
+}
+
+// simNetworkConfig is newSimNetwork's translation of the environment, without bringing the network
+// up: a partitioned cell (SMSG_PARTS) makes it once, outside the bubbles, and each partition builds
+// its own nodes from it.
+func simNetworkConfig(t *testing.T, cfg networkConfig) gossipsim.NetworkConfig {
 	t.Helper()
 	n := 0
 	for _, l := range cfg.links {
@@ -249,16 +265,18 @@ func newSimNetwork(t *testing.T, cfg networkConfig) (*simNetwork, func()) {
 		t.Fatal("SEGMENT_NO_SIGN needs Prysm's message id: the library's default is From and Seqno, which an authorless message lacks")
 	}
 
-	return gossipsim.New(t, gossipsim.NetworkConfig{
+	return gossipsim.NetworkConfig{
 		Links:           cfg.links,
 		Edges:           cfg.edges,
 		Latency:         latency,
 		PubsubOpts:      opts,
 		PerNodeOpts:     perNode,
+		OnHost:          cfg.onHost,
+		PubsubHost:      cfg.pubsubHost,
 		Overrides:       meshOverrides(),
 		LibraryDefaults: cfg.libraryDefaults,
 		WallClock:       cfg.wallClock,
-	})
+	}
 }
 
 // substrateOpts translates this study's environment into the network-wide pubsub options and the
@@ -651,6 +669,21 @@ func substrateOpts(t *testing.T, n int, links []simlibp2p.NodeLinkSettingsAndCou
 		}
 		t.Logf("spec v0.5 rules: %+v", v05Rules)
 	}
+	// SEGMENT_OFFERED_ROOTS=<n>: the most groups whose offers a node keeps per connection (B′'s
+	// offered bitmaps; the fork's OfferedRootsPerPeer, 64, unless set). Many groups at once pass the
+	// default (TestSmallMessages: a group a message); v0.5's line counts the offers it drops.
+	offeredRoots := 0
+	if v := os.Getenv("SEGMENT_OFFERED_ROOTS"); v != "" {
+		k, err := strconv.Atoi(v)
+		if err != nil || k < 1 {
+			t.Fatalf("bad SEGMENT_OFFERED_ROOTS %q (want a number of groups, at least 1)", v)
+		}
+		if !v05Rules.LastResort {
+			t.Fatal("SEGMENT_OFFERED_ROOTS needs the last resort (SEGMENT_V05 with b, or all): it bounds B′'s offered bitmaps")
+		}
+		offeredRoots = k
+		t.Logf("offered groups kept per connection: %d (SEGMENT_OFFERED_ROOTS; the fork's default %d)", k, pubsub.OfferedRootsPerPeer)
+	}
 
 	perNode := func(i int) []pubsub.Option {
 		out := []pubsub.Option{pubsub.WithIHaveRPCObservation(announceStats)}
@@ -709,6 +742,9 @@ func substrateOpts(t *testing.T, n int, links []simlibp2p.NodeLinkSettingsAndCou
 		}
 		if v05On {
 			out = append(out, pubsub.WithSpecV05(v05Rules, &v05Ctr))
+			if offeredRoots > 0 {
+				out = append(out, pubsub.WithOfferedRootsPerPeer(offeredRoots))
+			}
 		}
 		return out
 	}
@@ -791,6 +827,10 @@ func envMbps(name string, def int) int {
 // segments a receiver may have to wait for, or route around.
 func meshLinks(t *testing.T, n, defaultRate int) []simlibp2p.NodeLinkSettingsAndCount {
 	t.Helper()
+	// SEGMENT_TIERS sets every node's link (tiers_test.go) and refuses the knobs below.
+	if tiers := tiersFromEnv(t, n); tiers != nil {
+		return gossipsim.WithFlowBuckets(tierLinks(tiers))
+	}
 	sym := func(bps int) simnet.NodeBiDiLinkSettings {
 		return simnet.NodeBiDiLinkSettings{
 			Downlink: simnet.LinkSettings{BitsPerSecond: bps},
@@ -931,6 +971,9 @@ func (rr regimeRule) large(i int) bool { return rr.active && rr.R(i) >= 1.5 }
 // classes back through the same function.
 func meshLinkCounts(t *testing.T, n int) (dcCount, slowCount int) {
 	t.Helper()
+	if os.Getenv("SEGMENT_TIERS") != "" {
+		t.Fatal("SEGMENT_TIERS: the links are the tiers', and this caller reads the datacenter and slow classes")
+	}
 	rest := n - 1
 	if v := os.Getenv("SEGMENT_DATACENTER_PCT"); v != "" {
 		pct, err := strconv.Atoi(v)
@@ -1012,6 +1055,17 @@ func phasePubsubOptsMatch(t *testing.T, r int, match func(string) bool) []pubsub
 			t.Fatalf("bad SEGMENT_MAX_IHAVE_MESSAGES %q", v)
 		}
 		pp.MaxIHaveMessages = k
+	}
+	// SEGMENT_MAX_IDONTWANT_MESSAGES moves the IDONTWANT frames a peer may send in a heartbeat (stock
+	// 1,000). A frame past it is ignored whole, with the HAVE bitmaps and hose acknowledgements it
+	// carries; at one chunk a message every group costs about two such frames a mesh link, so many
+	// small messages pass the stock figure where one payload's chunks never did (TestSmallMessages).
+	if v := os.Getenv("SEGMENT_MAX_IDONTWANT_MESSAGES"); v != "" {
+		k, err := strconv.Atoi(v)
+		if err != nil || k < 1 {
+			t.Fatalf("bad SEGMENT_MAX_IDONTWANT_MESSAGES %q", v)
+		}
+		pp.MaxIDontWantMessages = k
 	}
 	opts := []pubsub.Option{
 		pubsub.WithGossipSubParams(pp),
@@ -1525,6 +1579,19 @@ type offerOutcomeCounts struct {
 	other   [3]int64             // ids that name no group
 }
 
+// totals is every outcome counted so far, over every group and the ids outside any.
+func (c *offerOutcomeCounts) totals() [3]int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.other
+	for _, n := range c.byGroup {
+		for i := range t {
+			t[i] += n[i]
+		}
+	}
+	return t
+}
+
 func (c *offerOutcomeCounts) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1588,6 +1655,10 @@ func offerPeerBoundFromEnv(t *testing.T) (pubsub.Option, string) {
 	return pubsub.WithOfferPeerBound(n), fmt.Sprintf("offer table: per-peer bound %d ids (SEGMENT_OFFER_PER_PEER=%d)", n, n)
 }
 
+// offerOutcomeGroupLines is the most groups the report gives a line each; above it, one line
+// sums them. Every cell before TestSmallMessages had at most a dozen groups.
+const offerOutcomeGroupLines = 64
+
 // lines is the cell's report: the totals, then a line a group. A pair is recorded again when it
 // is announced after the table dropped it (its age, its peer or its group gone), so the first
 // figure counts recordings; a refused pair is refused at each announcement of it.
@@ -1605,6 +1676,23 @@ func (c *offerOutcomeCounts) lines() []string {
 			n[pubsub.OfferRecorded], n[pubsub.OfferRefusedPeerBound], n[pubsub.OfferRefusedIDBound])
 	}
 	out := []string{fmt.Sprintf("offer outcomes, every node of this process, %d groups: %s", len(c.order), row(total))}
+	if len(c.order) > offerOutcomeGroupLines {
+		// A cell of many groups (TestSmallMessages: a group a message) gets one line for them all:
+		// how many groups saw a refusal of either kind, and the most refused in one group.
+		refused, most := 0, int64(0)
+		for _, root := range c.order {
+			n := c.byGroup[root]
+			if r := n[pubsub.OfferRefusedPeerBound] + n[pubsub.OfferRefusedIDBound]; r > 0 {
+				refused++
+				most = max(most, r)
+			}
+		}
+		out = append(out, fmt.Sprintf("        offer outcomes by group: %d of %d groups had an announcement refused, at most %d in one group", refused, len(c.order), most))
+		if c.other != [3]int64{} {
+			out = append(out, fmt.Sprintf("        offer outcomes, ids outside any group: %s", row(c.other)))
+		}
+		return out
+	}
 	for i, root := range c.order {
 		out = append(out, fmt.Sprintf("        offer outcomes, group %d (root %x): %s", i+1, root[:min(4, len(root))], row(*c.byGroup[root])))
 	}
@@ -1858,3 +1946,6 @@ func sigmaLinkLine(up []int) string {
 		mbps(rest[0]), mbps(rest[len(rest)/10]), mbps(rest[len(rest)/2]),
 		mbps(rest[9*len(rest)/10]), mbps(rest[len(rest)-1]), len(slow), len(dc), pinned)
 }
+
+// gossipsimDialsBy is the instant a partitioned cell's dials are done by (gossipsim.DialsBy).
+const gossipsimDialsBy = gossipsim.DialsBy

@@ -36,6 +36,9 @@ type pacedGossip struct {
 	started      bool
 	// hose: release only while the node's hose window has a free data slot (WithPacedGossipHose).
 	hose bool
+	// scope, when set, paces only the topics it accepts; another topic's gossip leaves at the
+	// heartbeat as stock gossipsub's does (WithPacedGossipTopics).
+	scope func(topic string) bool
 
 	released, dropped, deferred, emptied, held atomic.Int64
 }
@@ -72,6 +75,22 @@ func WithPacedGossipHose() Option {
 	}
 }
 
+// WithPacedGossipTopics confines paced gossip to the topics match accepts; the heartbeat gossip of
+// any other topic is flushed at the heartbeat, as stock gossipsub's. Requires WithPacedGossip first.
+func WithPacedGossipTopics(match func(topic string) bool) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.paced == nil {
+			return fmt.Errorf("paced gossip topics require WithPacedGossip first")
+		}
+		if match == nil {
+			return fmt.Errorf("paced gossip topics need a matcher")
+		}
+		gs.paced.scope = match
+		return nil
+	}
+}
+
 // WithHeartbeatInitialDelay sets when the first heartbeat fires, which fixes the node's heartbeat
 // phase: a harness starting every node at one instant otherwise runs every heartbeat in lockstep.
 func WithHeartbeatInitialDelay(d time.Duration) Option {
@@ -91,7 +110,7 @@ func WithHeartbeatInitialDelay(d time.Duration) Option {
 // gossipTo hands one peer's heartbeat IHAVE to the pacer, or queues it for the heartbeat's
 // flush as before.
 func (gs *GossipSubRouter) gossipTo(p peer.ID, topic string, mids []string) {
-	if gs.paced == nil {
+	if gs.paced == nil || (gs.paced.scope != nil && !gs.paced.scope(topic)) {
 		gs.enqueueGossip(p, &pb.ControlIHave{TopicID: &topic, MessageIDs: gs.haveIHaveIDs(p, mids)})
 		return
 	}

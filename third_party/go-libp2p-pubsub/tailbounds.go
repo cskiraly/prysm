@@ -153,7 +153,7 @@ func (gs *GossipSubRouter) tailTopUp(ctr *atomic.Int64) {
 	}
 	ids := make([]live, 0, len(gs.iwantAsked))
 	for mid, at := range gs.iwantAsked {
-		if time.Since(at) >= gs.iwantWindow || gs.p.seenMessage(mid) {
+		if time.Since(at) >= gs.iwantWindowOf(mid) || gs.p.seenMessage(mid) {
 			continue
 		}
 		ids = append(ids, live{mid, at})

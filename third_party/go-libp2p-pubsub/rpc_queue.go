@@ -26,6 +26,7 @@ var (
 type rankedRPC struct {
 	rpc  *RPC
 	rank int
+	key  shareKey // what a sharing rule and a byte window read of it (share.go); kind -1 when unread
 }
 
 type priorityQueue struct {
@@ -42,7 +43,7 @@ func (q *priorityQueue) NormalPush(rpc *RPC) {
 }
 
 func (q *priorityQueue) RankedPush(rpc *RPC, rank int) {
-	q.normal = append(q.normal, rankedRPC{rpc: rpc, rank: rank})
+	q.normal = append(q.normal, rankedRPC{rpc: rpc, rank: rank, key: shareKey{kind: -1}})
 }
 
 func (q *priorityQueue) PriorityPush(rpc *RPC) {
@@ -127,6 +128,12 @@ type rpcQueue struct {
 	hoseHolding bool
 	hoseSent    *hoseSent
 	peer        peer.ID
+	// hoseReserved is the credit the writer's grant took (HoseConfig.Bytes: the bytes of the RPC it
+	// waited for); hoseWaiter is the writer's place in the window's line while it waits, so that a
+	// better RPC queued meanwhile re-keys it; fair is ShareFair's service at this writer's pop.
+	hoseReserved int
+	hoseWaiter   *hoseWaiter
+	fair         fairState
 	// hoseToPeer is this peer's frames in flight, and peerFree wakes a writer waiting on
 	// HoseConfig.PeerCap when one of them is acknowledged or expires.
 	hoseToPeer int
@@ -366,6 +373,15 @@ func (q *rpcQueue) push(rpc *RPC, urgent bool, block bool, rank int) error {
 		}
 	} else {
 		q.queue.RankedPush(rpc, rank)
+		if key, ok := q.shareKeyLocked(rpc); ok {
+			q.queue.normal[len(q.queue.normal)-1].key = key
+			if q.hoseWaiter != nil && key.scoped() && q.hose.cfg.Share != nil {
+				// The writer waits for credit: the rule at the grant reads its best RPC now.
+				if best, ok := q.shareBestKeyLocked(); ok {
+					q.hose.rekey(q.hoseWaiter, best)
+				}
+			}
+		}
 	}
 	q.queuedBytes += int64(rpc.size)
 	if q.queuedBytes > q.peakQueued {
@@ -457,7 +473,7 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 			}
 			continue
 		}
-		if q.hose != nil && q.have != nil && !q.hoseHolding && q.hose.cfg.PeerCap > 0 &&
+		if q.hose != nil && q.hoseGates() && !q.hoseHolding && q.hose.cfg.PeerCap > 0 &&
 			q.hoseToPeer >= q.hose.cfg.PeerCap && q.hasDataLocked() {
 			// This peer already has its cap of frames in flight: wait for one to be acknowledged
 			// or expire, so the backlog for a peer whose link is full stays here, where cancel and
@@ -481,17 +497,22 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 			}
 			continue
 		}
-		if q.hose != nil && q.have != nil && !q.hoseHolding && q.hasDataLocked() {
-			// A data pop needs a slot in the node's hose window; same wait as for a credit.
+		if q.hose != nil && q.hoseGates() && !q.hoseHolding && q.hasDataLocked() {
+			// A data pop needs a slot in the node's hose window; same wait as for a credit. The
+			// waiter's class and key are read here, under the queue's lock.
 			select {
 			case <-q.urgentCh:
 			default:
 			}
+			w := q.hoseWaiterLocked()
+			q.hoseWaiter = w
 			q.queueMu.Unlock()
-			granted, err := q.hose.acquireClass(ctx, q.urgentCh, q.grantClassLocked())
+			granted, err := q.hose.acquireWaiter(ctx, q.urgentCh, w)
 			q.queueMu.Lock()
+			q.hoseWaiter = nil
 			if granted {
 				q.hoseHolding = true
+				q.hoseReserved = w.res
 			}
 			if err != nil {
 				q.hoseCloseLocked()
@@ -504,11 +525,30 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 			continue
 		}
 		var rpc *RPC
-		if q.have != nil {
+		var haveShare *shareHavePop
+		if q.have != nil && q.hose != nil && q.hose.cfg.Share != nil {
+			// Dispatch-time selection under a sharing rule: rarest-first among the frames the rule
+			// ranks first (share.go). Counted after the dispatch, with what it still sends.
+			if idx, key, base, contested, ok := q.shareHavePickLocked(); ok {
+				rpc = q.queue.PopAt(idx)
+				if idx > 0 {
+					q.reordered.Add(1)
+				}
+				haveShare = &shareHavePop{key: key, idx: idx, base: base, contested: contested}
+			}
+		} else if q.have != nil {
 			// Dispatch-time selection: the rarest queued frame ahead of the next control RPC.
 			if i := q.have.rarestIndex(q.queue.normal); i > 0 {
 				rpc = q.queue.PopAt(i)
 				q.reordered.Add(1)
+			}
+		}
+		if rpc == nil && q.hose != nil && q.hose.cfg.Share != nil && q.have == nil {
+			// The sharing rule picks among the scoped RPCs when the head is one (share.go).
+			if idx, key, ok := q.sharePickLocked(); ok {
+				contested, head := q.shareContestedLocked()
+				rpc = q.queue.PopAt(idx)
+				q.noteSharePopLocked(key, idx, head, contested)
 			}
 		}
 		if rpc == nil {
@@ -519,6 +559,9 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 		// Dispatch-time decisions, under the lock the router writes the peer's state under:
 		// drop what the peer has since announced, attach what it has not been told.
 		out := q.dispatch(rpc)
+		if haveShare != nil {
+			q.noteShareHavePopLocked(haveShare, out)
+		}
 		if q.hose != nil {
 			q.hoseAfterPopLocked(out)
 		}
@@ -536,8 +579,47 @@ func (q *rpcQueue) Pop(ctx context.Context) (*RPC, error) {
 func (q *rpcQueue) releaseHoseGrantLocked() {
 	if q.hoseHolding {
 		q.hoseHolding = false
-		q.hose.unused()
+		q.hose.unusedN(q.hoseReservedLocked())
+		q.hoseReserved = 0
 	}
+}
+
+// hoseWaiterLocked describes this writer to the window before it waits: its best frame's class
+// (WithFrameClassGrants), and under a sharing rule or a byte window the key of the RPC it would
+// send. Under queueMu.
+func (q *rpcQueue) hoseWaiterLocked() *hoseWaiter {
+	w := &hoseWaiter{cls: q.grantClassLocked(), key: shareKey{kind: -1}}
+	if q.hose.cfg.Share != nil || q.hose.cfg.Bytes {
+		if key, ok := q.shareBestKeyLocked(); ok {
+			w.key = key
+		}
+	}
+	return w
+}
+
+// shareBestKeyLocked is the key of the RPC this writer's next data pop would send under the rule:
+// under HAVE dispatch with a rule, shareHavePickLocked's pick; otherwise sharePickLocked's. Under
+// queueMu.
+func (q *rpcQueue) shareBestKeyLocked() (shareKey, bool) {
+	if q.have != nil && q.hose.cfg.Share != nil {
+		_, key, _, _, ok := q.shareHavePickLocked()
+		return key, ok
+	}
+	_, key, ok := q.sharePickLocked()
+	return key, ok
+}
+
+// shareKeyOf's caller: the key of an RPC this queue takes in, when a sharing rule or a byte window
+// reads it; ok false otherwise. Under queueMu.
+func (q *rpcQueue) shareKeyLocked(rpc *RPC) (shareKey, bool) {
+	if q.hose == nil || (q.hose.cfg.Share == nil && !q.hose.cfg.Bytes) || len(rpc.Publish) == 0 {
+		return shareKey{kind: -1}, false
+	}
+	if q.have != nil {
+		// Under HAVE dispatch the window counts frames: the scoped messages are the indexed ones.
+		return q.hose.shareKeyOf(rpc, func(m *pb.Message) bool { _, _, ok := q.have.index(m); return ok }), true
+	}
+	return q.hose.shareKeyOf(rpc, func(m *pb.Message) bool { return q.hose.cfg.msgScoped(m.GetTopic()) }), true
 }
 
 // finishPopLocked is the last step before an RPC leaves the queue: what is owed rides on it (A′),
@@ -677,6 +759,64 @@ func (q *rpcQueue) requeueOwedAnswersLocked() {
 	}
 }
 
+// filterRPC returns rpc less the frames ofMsg tells and the IHAVE and IWANT ids ofID tells, with
+// how many frames and ids it took out: rpc itself when none, else a copy (a queued RPC is shared
+// across peers), and nil when nothing is left to send.
+func filterRPC(rpc *RPC, ofMsg func(*pb.Message) bool, ofID func(string) bool) (*RPC, int, int) {
+	frames, nids := 0, 0
+	var publish []*pb.Message
+	for _, m := range rpc.Publish {
+		if ofMsg(m) {
+			frames++
+			continue
+		}
+		publish = append(publish, m)
+	}
+	ctl := rpc.GetControl()
+	var ihave []*pb.ControlIHave
+	var iwant []*pb.ControlIWant
+	for _, ih := range ctl.GetIhave() {
+		var ids []string
+		for _, id := range ih.GetMessageIDs() {
+			if ofID(id) {
+				nids++
+				continue
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) > 0 {
+			ihave = append(ihave, &pb.ControlIHave{TopicID: ih.TopicID, MessageIDs: ids})
+		}
+	}
+	for _, iw := range ctl.GetIwant() {
+		var ids []string
+		for _, id := range iw.GetMessageIDs() {
+			if ofID(id) {
+				nids++
+				continue
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) > 0 {
+			iwant = append(iwant, &pb.ControlIWant{MessageIDs: ids})
+		}
+	}
+	if frames+nids == 0 {
+		return rpc, 0, 0
+	}
+	out := shallowRPCCopy(rpc)
+	out.urgent = rpc.urgent
+	out.Publish = publish
+	if ctl != nil {
+		out.Control = &pb.ControlMessage{Ihave: ihave, Iwant: iwant, Graft: ctl.Graft, Prune: ctl.Prune, Idontwant: ctl.Idontwant, Extensions: ctl.Extensions}
+	}
+	if len(out.Publish) == 0 && rpcOtherwiseEmpty(out) {
+		return nil, frames, nids
+	}
+	out.size = proto.Size(&out.RPC)
+	return out, frames, nids
+}
+
 // discardGroup drops a group past its lifetime from the queue (v0.5's D′): what is owed of it, and
 // its frames, offers and asks in every queued RPC; its HAVEs stay. ofMsg and ofID tell a frame and
 // an id of the group. Returns how many frames and ids it dropped. Queued RPCs are shared across
@@ -696,58 +836,8 @@ func (q *rpcQueue) discardGroup(root string, ofMsg func(*pb.Message) bool, ofID 
 	}
 	q.owedAnswers = answers
 	filter := func(rpc *RPC) *RPC {
-		n := 0
-		var publish []*pb.Message
-		for _, m := range rpc.Publish {
-			if ofMsg(m) {
-				n++
-				continue
-			}
-			publish = append(publish, m)
-		}
-		ctl := rpc.GetControl()
-		var ihave []*pb.ControlIHave
-		var iwant []*pb.ControlIWant
-		for _, ih := range ctl.GetIhave() {
-			var ids []string
-			for _, id := range ih.GetMessageIDs() {
-				if ofID(id) {
-					n++
-					continue
-				}
-				ids = append(ids, id)
-			}
-			if len(ids) > 0 {
-				ihave = append(ihave, &pb.ControlIHave{TopicID: ih.TopicID, MessageIDs: ids})
-			}
-		}
-		for _, iw := range ctl.GetIwant() {
-			var ids []string
-			for _, id := range iw.GetMessageIDs() {
-				if ofID(id) {
-					n++
-					continue
-				}
-				ids = append(ids, id)
-			}
-			if len(ids) > 0 {
-				iwant = append(iwant, &pb.ControlIWant{MessageIDs: ids})
-			}
-		}
-		if n == 0 {
-			return rpc
-		}
-		dropped += n
-		out := shallowRPCCopy(rpc)
-		out.urgent = rpc.urgent
-		out.Publish = publish
-		if ctl != nil {
-			out.Control = &pb.ControlMessage{Ihave: ihave, Iwant: iwant, Graft: ctl.Graft, Prune: ctl.Prune, Idontwant: ctl.Idontwant, Extensions: ctl.Extensions}
-		}
-		if len(out.Publish) == 0 && rpcOtherwiseEmpty(out) {
-			return nil
-		}
-		out.size = proto.Size(&out.RPC)
+		out, frames, ids := filterRPC(rpc, ofMsg, ofID)
+		dropped += frames + ids
 		return out
 	}
 	priority := q.queue.priority[:0]
@@ -766,7 +856,8 @@ func (q *rpcQueue) discardGroup(root string, ofMsg func(*pb.Message) bool, ofID 
 		q.queuedBytes -= int64(e.rpc.size)
 		if out != nil {
 			q.queuedBytes += int64(out.size)
-			normal = append(normal, rankedRPC{rpc: out, rank: e.rank})
+			key, _ := q.shareKeyLocked(out)
+			normal = append(normal, rankedRPC{rpc: out, rank: e.rank, key: key})
 		}
 	}
 	q.queue.normal = normal

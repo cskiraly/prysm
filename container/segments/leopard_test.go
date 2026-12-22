@@ -379,17 +379,19 @@ func TestLeopardDescriptorValidate(t *testing.T) {
 		require.Equal(t, uint64(1<<30), leopardWorkBytes(512, 1<<20))
 		require.Equal(t, uint64(2*8192*64), leopardWorkBytes(4097, 1))
 		require.Equal(t, uint64(512<<20), leopardWorkBytes(8192, 32<<10))
+		// The arithmetic below is for segments of 1 MiB, which MaxSegmentSize allows.
+		const mib = 1 << 20
 		w := d
-		w.SegmentSize, w.TotalLength = MaxSegmentSize, 256*MaxSegmentSize // K = 256
-		w.Count = 512                                                     // 256 parity: 2 * 256 MiB of work
+		w.SegmentSize, w.TotalLength = mib, 256*mib // K = 256
+		w.Count = 512                               // 256 parity: 2 * 256 MiB of work
 		require.NoError(t, w.Validate(h))
 		w.Count = 256 + 512 // 512 parity: 2 * 512 MiB, the bound itself
 		require.NoError(t, w.Validate(h))
 		w.Count = 256 + 513 // 513 parity: 1024 is the next power of two, 2 * 1024 MiB
 		require.NotNil(t, w.Validate(h))
-		_, err := BuildCodedSegmentMessagesVersion(VersionCodedLeopard, make([]byte, 2*MaxSegmentSize), MaxSegmentSize, 6, h)
+		_, err := BuildCodedSegmentMessagesVersion(VersionCodedLeopard, make([]byte, 2*mib), mib, 6, h)
 		require.NoError(t, err) // 6 parity of 1 MiB: 16 MiB of work
-		_, err = BuildCodedSegmentMessagesVersion(VersionCodedLeopard, make([]byte, 171*MaxSegmentSize), MaxSegmentSize, 513, h)
+		_, err = BuildCodedSegmentMessagesVersion(VersionCodedLeopard, make([]byte, 171*mib), mib, 513, h)
 		require.ErrorIs(t, err, ErrCodedShape)
 		w.Count = 1024 // 768 parity, the shape that overflowed a 32-bit allocation
 		require.NotNil(t, w.Validate(h))

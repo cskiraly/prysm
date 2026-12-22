@@ -120,7 +120,12 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 		return
 	}
 
-	r := msgio.NewVarintReaderSize(s, p.maxMessageSize)
+	cr := &countingReader{r: s, c: &p.reads}
+	if streamedRead.Load() {
+		p.readStreamed(s, cr, peer) // rpcread.go
+		return
+	}
+	r := msgio.NewVarintReaderSize(cr, p.maxMessageSize)
 	for {
 		if p.readDelay > 0 {
 			select {
@@ -136,6 +141,7 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 		start := time.Now()
 		msgbytes, err := r.ReadMsg()
 		if err != nil {
+			cr.cutShort()
 			r.ReleaseMsg(msgbytes)
 			if err != io.EOF {
 				s.Reset()
@@ -148,6 +154,7 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 
 			return
 		}
+		cr.whole()
 		if len(msgbytes) == 0 {
 			continue
 		}
@@ -169,6 +176,11 @@ func (p *PubSub) handleNewStream(s network.Stream) {
 
 			p.rpcLogger.Warn("bogus rpc from", "peer", s.Conn().RemotePeer(), "err", err)
 			return
+		}
+		if internOn.Load() {
+			for _, m := range rpc.Publish {
+				m.Data = internAdopt(m.Data) // proto.Unmarshal's own copy (intern.go)
+			}
 		}
 
 		timeToReceive := time.Since(start)
@@ -259,15 +271,31 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 		if rpc.lostOnly {
 			return nil // its asks were lost on the wire: nothing to write
 		}
+		if p.expiry.on.Load() {
+			if rpc = p.expireWrite(rpc); rpc == nil {
+				return nil // only frames and ids past their deadline (deadline.go)
+			}
+		}
+		if gs, ok := p.rt.(*GossipSubRouter); ok && gs.hold != nil && gs.hold.on.Load() {
+			if rpc = gs.hold.write(gs, s.Conn().RemotePeer(), rpc); rpc == nil {
+				return nil // only frames and offers of held groups (hold.go)
+			}
+		}
 		size := uint64(proto.Size(&rpc.RPC))
+		total := varint.UvarintSize(size) + int(size)
 
-		buf := pool.Get(varint.UvarintSize(size) + int(size))
-		defer pool.Put(buf)
+		var out []byte // the whole RPC, unless it is written in chunks (chunkwrite.go)
+		if !chunkedWrite.Load() {
+			buf := pool.Get(total)
+			defer pool.Put(buf)
 
-		n := binary.PutUvarint(buf, size)
-		out, err := proto.MarshalOptions{}.MarshalAppend(buf[:n], &rpc.RPC)
-		if err != nil {
-			return err
+			n := binary.PutUvarint(buf, size)
+			var err error
+			out, err = proto.MarshalOptions{}.MarshalAppend(buf[:n], &rpc.RPC)
+			if err != nil {
+				return err
+			}
+			total = len(out)
 		}
 
 		if err := s.SetWriteDeadline(time.Now().Add(time.Second * 30)); err != nil {
@@ -276,18 +304,23 @@ func (p *PubSub) handleSendingMessages(ctx context.Context, s network.Stream, ou
 		}
 
 		if p.hose != nil {
-			p.hose.written.Add(int64(len(out))) // the forward source's byte clock (hosefwd.go)
+			p.hose.written.Add(int64(total)) // the forward source's byte clock (hosefwd.go)
 		}
 		wt := time.Now()
 		p.writersBlocked.Add(1)
-		_, err = s.Write(out)
+		var err error
+		if out != nil {
+			_, err = s.Write(out)
+		} else {
+			_, err = writeRPCChunked(s, &rpc.RPC, size)
+		}
 		p.writersBlocked.Add(-1)
 		outgoing.noteWrite(time.Since(wt))
 		if err != nil {
 			p.rpcLogger.Debug("failed to send message", "peer", s.Conn().RemotePeer(), "rpc", rpc, "err", err)
 			return err
 		}
-		p.upload.noteWithID(rpc, len(out), s.Conn().RemotePeer(), p.idGen.RawID)
+		p.upload.noteWithID(rpc, total, s.Conn().RemotePeer(), p.idGen.RawID)
 		p.rpcLogger.Debug("sent", "peer", s.Conn().RemotePeer(), "rpc", rpc)
 		return nil
 	}

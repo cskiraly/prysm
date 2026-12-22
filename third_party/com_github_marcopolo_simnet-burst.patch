@@ -1,6 +1,17 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -9,6 +9,7 @@
+         "codel.go",
+         "fq_codel.go",
+         "packetheap.go",
++        "partition.go",
+         "ratelink.go",
+         "ringbuffer.go",
+         "router.go",
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/codel.go fork_simnet/codel.go
---- base_simnet/codel.go	2026-10-22 12:53:31.970508834 +0200
-+++ fork_simnet/codel.go	2026-10-22 12:53:31.974002799 +0200
+--- base_simnet/codel.go	2026-11-27 15:49:59.160028203 +0100
++++ fork_simnet/codel.go	2026-11-27 15:49:59.163466440 +0100
 @@ -2,6 +2,7 @@
  
  import (
@@ -83,8 +94,8 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/codel.go fork_simnet
  
  func (q *coDelQueue) doDequeue(now time.Time) (p packetWithTimestamp, okToDrop bool) {
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/codel_test.go fork_simnet/codel_test.go
---- base_simnet/codel_test.go	2026-10-22 12:53:31.970508834 +0200
-+++ fork_simnet/codel_test.go	2026-10-22 12:53:31.974002799 +0200
+--- base_simnet/codel_test.go	2026-11-27 15:49:59.160028203 +0100
++++ fork_simnet/codel_test.go	2026-11-27 15:49:59.163466440 +0100
 @@ -14,7 +14,7 @@
  			target   = 5 * time.Millisecond
  			interval = 100 * time.Millisecond
@@ -113,8 +124,8 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/codel_test.go fork_s
  		q.Enqueue(p)
  	}
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/fq_codel.go fork_simnet/fq_codel.go
---- base_simnet/fq_codel.go	2026-10-22 12:53:31.970508834 +0200
-+++ fork_simnet/fq_codel.go	2026-10-22 12:53:31.974002799 +0200
+--- base_simnet/fq_codel.go	2026-11-27 15:49:59.160028203 +0100
++++ fork_simnet/fq_codel.go	2026-11-27 15:49:59.163466440 +0100
 @@ -25,6 +25,10 @@
  
  	hash maphash.Hash
@@ -156,9 +167,510 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/fq_codel.go fork_sim
  		q.flows[bucket] = fq
  		q.newFlows.append(&listNode[*coDelQueueWithCredits]{v: fq})
  	}
+diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/partition.go fork_simnet/partition.go
+--- base_simnet/partition.go	1970-01-01 01:00:00.000000000 +0100
++++ fork_simnet/partition.go	2026-11-27 15:49:59.163761029 +0100
+@@ -0,0 +1,247 @@
++package simnet
++
++import (
++	"fmt"
++	"net"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"time"
++)
++
++// Partitioned simulation (local change; upstream has none). A network's nodes can be split into
++// partitions, each run by its own Simnet inside its own synctest bubble, so each has its own
++// virtual clock and the partitions run on separate cores. A packet's only way from one node to
++// another is through the latency router, and every packet between two partitions takes longer
++// than the exchange's window W. So in any window [kW, (k+1)W) the partitions cannot affect one
++// another, and each runs its window on its own.
++//
++// Each partition's Simnet runs a gate goroutine. At the end of each window (kW - 1ns on the
++// bubble's clock) the gate hands the exchange the packets its router sent to other partitions,
++// each with its exact delivery time, and waits on a channel made outside every bubble. A
++// goroutine waiting on such a channel is not durably blocked, so the bubble's clock stops there.
++// When every partition's gate has arrived, the exchange passes each its arrivals and lets them
++// all go on. Each gate files its arrivals in its router's heap, and they are delivered at their
++// exact times.
++//
++// Why W < the smallest latency between partitions is enough: a packet leaves its sender's uplink
++// at some s and is due at s + latency > s + W. If its router filed it before the gate's barrier
++// at the window's end e, then s <= e and it reaches its partition at e, before it is due (s >= e
++// - W + 1ns, as it was not filed by the barrier before). If it was filed after (s = e, a goroutine
++// still running at e), it goes at the next barrier, e + W < e + latency. Only the order of events
++// at one instant can differ from a single bubble's run, and that order is already free there.
++
++// Exchange connects a partitioned network's Simnets. Make it outside every bubble, before any
++// partition starts.
++type Exchange struct {
++	window time.Duration
++	partOf func(net.Addr) int
++
++	mu      sync.Mutex
++	running int         // partitions not yet left
++	arrived int         // gates at the current barrier
++	staged  [][]arrival // packets for each partition, for the barrier being collected
++	ready   [][]arrival // each partition's arrivals from the last barrier, until its gate takes them
++	left    []bool
++	release []chan struct{} // made here, outside every bubble
++
++	meeting int         // partitions at the current meeting (Meet)
++	meetGo  []chan bool // made here: true leads the meeting, false goes on
++
++	windows, crossed, dropped, early, late atomic.Int64
++	waited                                 []atomic.Int64 // each gate's real time at barriers, ns
++}
++
++type arrival struct {
++	p  *Packet
++	at time.Time
++}
++
++// ExchangeStats counts an exchange's work.
++type ExchangeStats struct {
++	Windows int64           // barriers completed
++	Crossed int64           // packets passed from one partition to another
++	Dropped int64           // packets for a partition that had left
++	Early   int64           // packets between partitions due within one window: must be 0
++	Late    int64           // packets delivered after their due time, in any partition: must be 0
++	Waited  []time.Duration // each partition's real time waiting at barriers
++}
++
++// NewExchange makes an exchange for parts partitions advancing in windows of w. partOf gives the
++// partition of an address (-1 for none); it is called from every partition at once, so it must
++// not change once any partition has started. w must be below every latency between nodes of
++// different partitions.
++func NewExchange(parts int, w time.Duration, partOf func(net.Addr) int) *Exchange {
++	if parts < 1 || w <= time.Nanosecond {
++		panic(fmt.Sprintf("simnet: NewExchange(%d, %v)", parts, w))
++	}
++	x := &Exchange{
++		window:  w,
++		partOf:  partOf,
++		running: parts,
++		staged:  make([][]arrival, parts),
++		ready:   make([][]arrival, parts),
++		left:    make([]bool, parts),
++		release: make([]chan struct{}, parts),
++		waited:  make([]atomic.Int64, parts),
++	}
++	x.meetGo = make([]chan bool, parts)
++	for i := range x.release {
++		x.release[i] = make(chan struct{}, 1)
++		x.meetGo[i] = make(chan bool, 1)
++	}
++	return x
++}
++
++// Stats returns the exchange's counters.
++func (x *Exchange) Stats() ExchangeStats {
++	st := ExchangeStats{Windows: x.windows.Load(), Crossed: x.crossed.Load(), Dropped: x.dropped.Load(), Early: x.early.Load(), Late: x.late.Load()}
++	for i := range x.waited {
++		st.Waited = append(st.Waited, time.Duration(x.waited[i].Load()))
++	}
++	return st
++}
++
++// complete ends the barrier being collected: every running gate has arrived. Call it with x.mu
++// held; it releases every running gate but self.
++func (x *Exchange) complete(self int) {
++	x.arrived = 0
++	x.ready, x.staged = x.staged, make([][]arrival, len(x.staged))
++	x.windows.Add(1)
++	for p := range x.release {
++		if p != self && !x.left[p] {
++			x.release[p] <- struct{}{}
++		}
++	}
++}
++
++// barrier hands over part's packets for other partitions and returns its arrivals once every
++// running partition has reached the same barrier.
++func (x *Exchange) barrier(part int, out []arrival) []arrival {
++	x.mu.Lock()
++	for _, a := range out {
++		d := x.partOf(a.p.To)
++		if d < 0 || d >= len(x.left) || x.left[d] {
++			x.dropped.Add(1)
++			continue
++		}
++		x.staged[d] = append(x.staged[d], a)
++	}
++	x.crossed.Add(int64(len(out)))
++	x.arrived++
++	if x.arrived == x.running {
++		x.complete(part)
++	} else {
++		x.mu.Unlock()
++		<-x.release[part] // not durably blocking: the bubble's clock waits here
++		x.mu.Lock()
++	}
++	in := x.ready[part]
++	x.ready[part] = nil
++	x.mu.Unlock()
++	return in
++}
++
++// leave takes part out of the exchange: its gate stops, and the others no longer wait for it.
++func (x *Exchange) leave(part int) {
++	x.mu.Lock()
++	defer x.mu.Unlock()
++	if x.left[part] {
++		return
++	}
++	x.left[part] = true
++	x.running--
++	x.staged[part], x.ready[part] = nil, nil
++	if x.running > 0 && x.arrived == x.running {
++		x.complete(-1)
++	}
++	if x.running > 0 && x.meeting > 0 && x.meeting == x.running {
++		x.startMeeting()
++	}
++}
++
++// Meet is a step every partition takes at the same virtual instant: once all running partitions
++// have called it, the lowest of them runs its fn, and then every call returns. Each partition calls
++// it at that instant after synctest.Wait, so every bubble is quiet: no goroutine runs and no clock
++// moves (each caller waits on a channel made outside the bubbles) while fn reads or resets the
++// state of every partition's nodes. fn may take mutexes and read atomics, but must not use another
++// bubble's channels or timers. A meeting needs no window barrier: every barrier before the instant
++// has completed, since no partition can pass one alone.
++func (x *Exchange) Meet(part int, fn func()) {
++	x.mu.Lock()
++	if x.left[part] {
++		x.mu.Unlock()
++		panic(fmt.Sprintf("simnet: partition %d meets after leaving", part)) // lint:nopanic -- A harness bug.
++	}
++	x.meeting++
++	if x.meeting == x.running {
++		x.startMeeting()
++	}
++	x.mu.Unlock()
++	if lead := <-x.meetGo[part]; !lead {
++		return
++	}
++	fn()
++	x.mu.Lock()
++	x.meeting = 0
++	for p := range x.meetGo {
++		if p != part && !x.left[p] {
++			x.meetGo[p] <- false
++		}
++	}
++	x.mu.Unlock()
++}
++
++// startMeeting hands the lead of a full meeting to the lowest running partition. Call it with x.mu
++// held.
++func (x *Exchange) startMeeting() {
++	for p := range x.meetGo {
++		if !x.left[p] {
++			x.meetGo[p] <- true
++			return
++		}
++	}
++}
++
++// gridBase is a synctest bubble's starting time, the origin of every partition's windows.
++var gridBase = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
++
++// gate runs part's barriers until the Simnet closes.
++func (x *Exchange) gate(part int, r *VariableLatencyRouter, closed <-chan struct{}) {
++	defer x.leave(part)
++	now := time.Now()
++	if now.Before(gridBase) || now.Sub(gridBase) >= x.window {
++		panic(fmt.Sprintf("simnet: partition %d started at %v, not in the first window of a synctest bubble", part, now))
++	}
++	timer := time.NewTimer(0)
++	<-timer.C
++	for k := int64(1); ; k++ {
++		end := gridBase.Add(time.Duration(k)*x.window - time.Nanosecond)
++		timer.Reset(time.Until(end))
++		select {
++		case <-closed:
++			timer.Stop()
++			return
++		case <-timer.C:
++		}
++		wall := realNow()
++		in := x.barrier(part, r.takeOutbox())
++		x.waited[part].Add(realNow() - wall)
++		if len(in) > 0 {
++			select {
++			case r.arrivals <- in:
++			case <-closed:
++				return
++			}
++		}
++	}
++}
++
++// realNow is the real clock in nanoseconds, which a bubble's time.Now does not show.
++func realNow() int64 {
++	var tv syscall.Timeval
++	if err := syscall.Gettimeofday(&tv); err != nil {
++		return 0
++	}
++	return tv.Nano()
++}
+diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/partition_test.go fork_simnet/partition_test.go
+--- base_simnet/partition_test.go	1970-01-01 01:00:00.000000000 +0100
++++ fork_simnet/partition_test.go	2026-11-27 15:49:59.163761029 +0100
+@@ -0,0 +1,246 @@
++//go:build go1.25
++
++package simnet
++
++import (
++	"fmt"
++	"net"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++// partitionRun runs a fixed schedule of packets among n nodes, in one bubble (parts 0: one Simnet,
++// no exchange) or in parts partitions (node i in partition i%parts) with windows of w, and returns
++// each packet's receive time since the bubbles' start, with the exchange's stats. Each node sends
++// 40 rounds, 100-1,400 B a packet: heavy, a packet to every other node in each round, which queues
++// in the links; light, one packet to one other node in each round, which never waits in its uplink.
++func partitionRun(t *testing.T, n, parts int, w time.Duration, heavy bool) (map[string]time.Duration, ExchangeStats) {
++	t.Helper()
++	addr := func(i int) *net.UDPAddr { return &net.UDPAddr{IP: IntToPublicIPv4(i), Port: 8000} }
++	idx := func(a net.Addr) int {
++		ip := a.(*net.UDPAddr).IP.To4()
++		return (int(ip[1])<<16 | int(ip[2])<<8 | int(ip[3])) - 1
++	}
++	// Latencies from 10 ms to about 13.5 ms, different for each ordered pair down to the microsecond,
++	// so that no two packets reach a link at the same instant.
++	lat := func(p *Packet) time.Duration {
++		i, j := idx(p.From), idx(p.To)
++		return 10*time.Millisecond + time.Duration((i*7919+j*104729)%3500)*time.Microsecond + time.Duration(i*31+j*17)*time.Nanosecond
++	}
++	ls := NodeBiDiLinkSettings{
++		Downlink: LinkSettings{BitsPerSecond: 20 * oneMbps},
++		Uplink:   LinkSettings{BitsPerSecond: 20 * oneMbps},
++	}
++	var mu sync.Mutex
++	got := map[string]time.Duration{}
++	body := func(t *testing.T, nw *Simnet, mine []int) {
++		start := time.Now()
++		conns := map[int]*SimConn{}
++		for _, i := range mine {
++			conns[i] = nw.NewEndpoint(addr(i), ls)
++		}
++		nw.Start()
++		var wg sync.WaitGroup
++		for _, i := range mine {
++			c := conns[i]
++			wg.Add(2)
++			go func() { // the receiver
++				defer wg.Done()
++				buf := make([]byte, 2048)
++				for {
++					m, _, err := c.ReadFrom(buf)
++					if err != nil {
++						return
++					}
++					var key string
++					for k, b := range buf[:m] {
++						if b == ' ' {
++							key = string(buf[:k])
++							break
++						}
++					}
++					mu.Lock()
++					got[key] = time.Since(start)
++					mu.Unlock()
++				}
++			}()
++			// The sender, each packet at an instant of its own. Where a packet reaches a link at the
++			// instant the link's timer fires, the link's select picks one at random, so a bubble does
++			// not always repeat its own times under the heavy schedule; that race is simnet's.
++			go func() {
++				defer wg.Done()
++				for k := range 40 {
++					for j := range n {
++						if j == i || (!heavy && j != (i+1+k%(n-1))%n) {
++							continue
++						}
++						time.Sleep(time.Until(start.Add(time.Duration(k)*2300*time.Microsecond + time.Duration(i)*370*time.Microsecond + time.Duration(j)*41*time.Microsecond)))
++						key := fmt.Sprintf("%d>%d#%d", i, j, k)
++						msg := make([]byte, 100+(i*131+j*71+k*29)%1300)
++						copy(msg, key+" ")
++						if _, err := c.WriteTo(msg, addr(j)); err != nil {
++							t.Errorf("write %s: %v", key, err)
++						}
++					}
++				}
++			}()
++		}
++		time.Sleep(time.Until(start.Add(400 * time.Millisecond)))
++		for _, c := range conns {
++			_ = c.Close()
++		}
++		nw.Close()
++		wg.Wait()
++	}
++	if parts == 0 {
++		synctest.Test(t, func(t *testing.T) {
++			all := make([]int, n)
++			for i := range all {
++				all[i] = i
++			}
++			body(t, &Simnet{LatencyFunc: lat}, all)
++		})
++		return got, ExchangeStats{}
++	}
++	x := NewExchange(parts, w, func(a net.Addr) int {
++		ua, ok := a.(*net.UDPAddr)
++		if !ok {
++			return -1
++		}
++		return idx(ua) % parts
++	})
++	var pw sync.WaitGroup
++	for p := range parts {
++		pw.Add(1)
++		go func() {
++			defer pw.Done()
++			synctest.Test(t, func(t *testing.T) {
++				var mine []int
++				for i := p; i < n; i += parts {
++					mine = append(mine, i)
++				}
++				body(t, &Simnet{LatencyFunc: lat, Exchange: x, Part: p}, mine)
++			})
++		}()
++	}
++	pw.Wait()
++	return got, x.Stats()
++}
++
++// TestPartitionExactTimes: under the light schedule, a network split into partitions, each in its own
++// bubble, receives every packet at the time one bubble does, when the window is below every latency
++// between partitions.
++func TestPartitionExactTimes(t *testing.T) {
++	const n = 6
++	ref, _ := partitionRun(t, n, 0, 0, false)
++	if want := n * 40; len(ref) != want {
++		t.Fatalf("reference: %d packets received, want %d", len(ref), want)
++	}
++	for _, parts := range []int{1, 2, 3} {
++		got, st := partitionRun(t, n, parts, 9*time.Millisecond, false)
++		if st.Early != 0 || st.Late != 0 || st.Dropped != 0 || st.Windows < 40 {
++			t.Fatalf("%d partitions: stats %+v", parts, st)
++		}
++		for k, at := range ref {
++			if got[k] != at {
++				t.Fatalf("%d partitions: packet %s received at %v, one bubble at %v", parts, k, got[k], at)
++			}
++		}
++		if len(got) != len(ref) || st.Crossed != int64(crossing(ref, parts)) {
++			t.Fatalf("%d partitions: %d packets received (one bubble %d), crossed %d (want %d)", parts, len(got), len(ref), st.Crossed, crossing(ref, parts))
++		}
++		t.Logf("%d partitions: %d packets at one bubble's times, %d crossed, %d windows, waited %v", parts, len(got), st.Crossed, st.Windows, st.Waited)
++	}
++}
++
++// TestPartitionNoLateDelivery: under the heavy schedule, every packet arrives, none is delivered
++// after its due time and none crosses within a window; with a window above the smallest latency
++// between partitions, the exchange counts packets due within a window and delivered late.
++func TestPartitionNoLateDelivery(t *testing.T) {
++	const n = 6
++	for _, parts := range []int{2, 3} {
++		got, st := partitionRun(t, n, parts, 9*time.Millisecond, true)
++		if want := n * (n - 1) * 40; len(got) != want || st.Early != 0 || st.Late != 0 || st.Dropped != 0 || st.Crossed != int64(crossing(got, parts)) {
++			t.Fatalf("%d partitions: %d packets received of %d, stats %+v, want crossed %d", parts, len(got), want, st, crossing(got, parts))
++		}
++		t.Logf("%d partitions: %d packets, %d crossed, %d windows, none early or late", parts, len(got), st.Crossed, st.Windows)
++	}
++	// The control: a window above the smallest latency between partitions.
++	if _, st := partitionRun(t, n, 2, 12*time.Millisecond, true); st.Early == 0 || st.Late == 0 {
++		t.Fatalf("window 12 ms over latencies from 10 ms: early %d, late %d (want both above 0)", st.Early, st.Late)
++	} else {
++		t.Logf("control, window 12 ms: %d packets due within a window, %d delivered late", st.Early, st.Late)
++	}
++}
++
++// crossing counts the packets in got that go from one partition to another.
++func crossing(got map[string]time.Duration, parts int) int {
++	c := 0
++	for k := range got {
++		var i, j, r int
++		_, _ = fmt.Sscanf(k, "%d>%d#%d", &i, &j, &r)
++		if i%parts != j%parts {
++			c++
++		}
++	}
++	return c
++}
++
++// TestPartitionMeet: partitions meet at shared instants, on the barrier grid (kW - 1ns) and off it;
++// only the lowest running partition runs its fn, while every partition is at the same instant; and a
++// partition that has left does not hold a later meeting up.
++func TestPartitionMeet(t *testing.T) {
++	const parts = 3
++	w := 9 * time.Millisecond
++	x := NewExchange(parts, w, func(net.Addr) int { return 0 })
++	at := []time.Duration{5 * time.Millisecond, 2*w - time.Nanosecond, 50 * time.Millisecond}
++	var mu sync.Mutex
++	led := map[int][]int{}    // meeting -> partitions whose fn ran
++	when := map[int][]int64{} // meeting -> each partition's clock on arrival
++	var pw sync.WaitGroup
++	for p := range parts {
++		pw.Add(1)
++		go func() {
++			defer pw.Done()
++			synctest.Test(t, func(t *testing.T) {
++				start := time.Now()
++				nw := &Simnet{LatencyFunc: StaticLatency(10 * time.Millisecond), Exchange: x, Part: p}
++				nw.Start()
++				for m, d := range at {
++					if p == 2 && m == 2 {
++						break // partition 2 leaves before the third meeting
++					}
++					time.Sleep(time.Until(start.Add(d)))
++					synctest.Wait()
++					mu.Lock()
++					when[m] = append(when[m], int64(time.Since(start)))
++					mu.Unlock()
++					x.Meet(p, func() {
++						mu.Lock()
++						led[m] = append(led[m], p)
++						mu.Unlock()
++					})
++				}
++				nw.Close()
++			})
++		}()
++	}
++	pw.Wait()
++	for m, d := range at {
++		want := parts
++		if m == 2 {
++			want = parts - 1
++		}
++		if len(led[m]) != 1 || led[m][0] != 0 || len(when[m]) != want {
++			t.Fatalf("meeting %d: led by %v, arrivals %v (want led by [0], %d arrivals)", m, led[m], when[m], want)
++		}
++		for _, c := range when[m] {
++			if time.Duration(c) != d {
++				t.Fatalf("meeting %d at %v: a partition arrived at %v", m, d, time.Duration(c))
++			}
++		}
++	}
++	t.Logf("meetings at %v: each led by partition 0 with every running partition at the same instant; stats %+v", at, x.Stats())
++}
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/ratelink.go fork_simnet/ratelink.go
---- base_simnet/ratelink.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/ratelink.go	2026-10-22 12:53:31.974552683 +0200
+--- base_simnet/ratelink.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/ratelink.go	2026-11-27 15:49:59.163761029 +0100
 @@ -14,16 +14,30 @@
  
  // Creates a new RateLimiter with the following parameters:
@@ -195,8 +707,8 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/ratelink.go fork_sim
  	}
  }
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/ratelink_test.go fork_simnet/ratelink_test.go
---- base_simnet/ratelink_test.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/ratelink_test.go	2026-10-22 12:53:31.974552683 +0200
+--- base_simnet/ratelink_test.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/ratelink_test.go	2026-11-27 15:49:59.163761029 +0100
 @@ -26,7 +26,7 @@
  		)
  
@@ -206,9 +718,103 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/ratelink_test.go for
  
  		chunk := make([]byte, mtu)
  
+diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/router.go fork_simnet/router.go
+--- base_simnet/router.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/router.go	2026-11-27 15:49:59.163761029 +0100
+@@ -145,6 +145,22 @@
+ 	packets     chan *Packet
+ 	packetCount int
+ 	h           packetHeap
++
++	// A partition's router (partition.go): packets for other partitions go to the outbox with their
++	// delivery times, and the gate passes in the other partitions' packets for this one.
++	exchange *Exchange
++	part     int
++	outMu    sync.Mutex
++	outbox   []arrival
++	arrivals chan []arrival
++}
++
++func (r *VariableLatencyRouter) takeOutbox() []arrival {
++	r.outMu.Lock()
++	defer r.outMu.Unlock()
++	out := r.outbox
++	r.outbox = nil
++	return out
+ }
+ 
+ func (r *VariableLatencyRouter) RecvPacket(p *Packet) {
+@@ -165,34 +181,56 @@
+ 
+ func (r *VariableLatencyRouter) Start(wg *sync.WaitGroup) {
+ 	r.packets = make(chan *Packet, 128)
++	r.arrivals = make(chan []arrival, 1)
+ 
+ 	wgGo(wg, func() {
+ 		var nextDelivery time.Time
+ 		deliveryTimer := time.NewTimer(0)
+ 		deliveryTimer.Stop()
++		file := func(p *Packet, deliveryTime time.Time) {
++			r.packetCount++
++			r.h.push(packetWithDeliveryTimeAndOrder{
++				Packet:       p,
++				order:        r.packetCount,
++				deliveryTime: deliveryTime,
++			})
++			if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
++				nextDelivery = deliveryTime
++				deliveryTimer.Reset(time.Until(deliveryTime))
++			}
++		}
+ 
+ 		for {
+ 			select {
+ 			case <-r.CloseSignal:
+ 				return
+ 			case p := <-r.packets:
+-				r.packetCount++
+ 				latency := r.LatencyFunc(p)
+ 				deliveryTime := time.Now().Add(latency)
+-				r.h.push(packetWithDeliveryTimeAndOrder{
+-					Packet:       p,
+-					order:        r.packetCount,
+-					deliveryTime: deliveryTime,
+-				})
+-				if nextDelivery.IsZero() || deliveryTime.Before(nextDelivery) {
+-					nextDelivery = deliveryTime
+-					deliveryTimer.Reset(latency)
++				if x := r.exchange; x != nil {
++					if d := x.partOf(p.To); d != r.part {
++						if latency <= x.window {
++							x.early.Add(1)
++						}
++						r.outMu.Lock()
++						r.outbox = append(r.outbox, arrival{p: p, at: deliveryTime})
++						r.outMu.Unlock()
++						continue
++					}
++				}
++				file(p, deliveryTime)
++			case in := <-r.arrivals:
++				for _, a := range in {
++					file(a.p, a.at)
+ 				}
+ 			case <-deliveryTimer.C:
+ 				now := time.Now()
+ 				for len(r.h) > 0 && !r.h[0].deliveryTime.After(now) {
+-					p := r.h.pop().Packet
+-					r.PerfectRouter.RecvPacket(p)
++					pk := r.h.pop()
++					if r.exchange != nil && now.After(pk.deliveryTime) {
++						r.exchange.late.Add(1) // filed after it was due: a window too wide
++					}
++					r.PerfectRouter.RecvPacket(pk.Packet)
+ 				}
+ 				if len(r.h) > 0 {
+ 					nextDelivery = r.h[0].deliveryTime
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simconn_test.go fork_simnet/simconn_test.go
---- base_simnet/simconn_test.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/simconn_test.go	2026-10-22 12:53:31.974552683 +0200
+--- base_simnet/simconn_test.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/simconn_test.go	2026-11-27 15:49:59.163761029 +0100
 @@ -214,6 +214,7 @@
  		DefaultFlowBucketCount,
  		1500,
@@ -218,8 +824,8 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simconn_test.go fork
  		closeSignal,
  	)
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simlink.go fork_simnet/simlink.go
---- base_simnet/simlink.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/simlink.go	2026-10-22 12:53:31.974552683 +0200
+--- base_simnet/simlink.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/simlink.go	2026-11-27 15:49:59.163761029 +0100
 @@ -1,6 +1,8 @@
  package simnet
  
@@ -329,8 +935,8 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simlink.go fork_simn
 +	return time.Duration(v * float64(time.Millisecond))
 +}
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simlink_test.go fork_simnet/simlink_test.go
---- base_simnet/simlink_test.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/simlink_test.go	2026-10-22 12:53:31.974552683 +0200
+--- base_simnet/simlink_test.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/simlink_test.go	2026-11-27 15:49:59.163761029 +0100
 @@ -46,6 +46,7 @@
  			128,
  			mtu,
@@ -340,9 +946,21 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simlink_test.go fork
  			closeSignal,
  		)
 diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simnet.go fork_simnet/simnet.go
---- base_simnet/simnet.go	2026-10-22 12:53:31.970802771 +0200
-+++ fork_simnet/simnet.go	2026-10-22 12:53:31.974552683 +0200
-@@ -36,6 +36,7 @@
+--- base_simnet/simnet.go	2026-11-27 15:49:59.160363538 +0100
++++ fork_simnet/simnet.go	2026-11-27 15:49:59.163761029 +0100
+@@ -30,12 +30,19 @@
+ 	// Optional, if unset will use the default slog logger.
+ 	Logger *slog.Logger
+ 
++	// Exchange and Part make this Simnet one partition of a partitioned network (partition.go,
++	// local change): it routes its own nodes' packets and passes the rest through the exchange.
++	// Start it inside its own synctest bubble, in the bubble's first window.
++	Exchange *Exchange
++	Part     int
++
+ 	started     bool
+ 	closeSignal chan struct{}
+ 	closeOnce   sync.Once
  	wg          sync.WaitGroup
  	router      VariableLatencyRouter
  	links       []*Simlink
@@ -350,7 +968,19 @@ diff -ruN -x '*.orig' -x BUILD.bazel -x .github base_simnet/simnet.go fork_simne
  }
  
  // NodeBiDiLinkSettings defines the bidirectional link settings for a network node.
-@@ -79,9 +80,33 @@
+@@ -59,7 +66,11 @@
+ 	n.router.OnDrop = LogOnDrop(n.Logger)
+ 	n.router.LatencyFunc = n.LatencyFunc
+ 	n.router.CloseSignal = n.closeSignal
++	n.router.exchange, n.router.part = n.Exchange, n.Part
+ 	n.router.Start(&n.wg)
++	if n.Exchange != nil {
++		wgGo(&n.wg, func() { n.Exchange.gate(n.Part, &n.router, n.closeSignal) })
++	}
+ 	for _, link := range n.links {
+ 		link.Start(&n.wg)
+ 	}
+@@ -79,9 +90,33 @@
  	}
  }
  

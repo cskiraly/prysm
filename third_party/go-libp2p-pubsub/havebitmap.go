@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/bits"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -222,6 +224,9 @@ type haveState struct {
 	// Step 4b: the projection at dispatch, installed on every peer's queue by haveQueue.
 	projectNeed  uint32
 	projectFanIn int
+	// projectNeedOf, when set, is the need of a group on a topic it names (non-zero); every other
+	// group's is projectNeed (WithHaveDispatchProjectionNeed).
+	projectNeedOf func(topic string) uint32
 	// ledger, when kept, records per (peer, root, index) when we popped the frame to the peer
 	// and when the peer's HAVE covering it reached us (WithHaveLedger; measurement only).
 	ledger *haveLedger
@@ -557,9 +562,10 @@ type queueHave struct {
 	// Projection at dispatch (WithHaveDispatchProjection): popped is what
 	// the writer has sent the peer per root; a frame is dropped at pop when what the peer said it
 	// holds plus projectFanIn times what we sent it since would already complete it.
-	projectNeed  uint32
-	projectFanIn int
-	popped       map[string]*haveBits
+	projectNeed   uint32
+	projectFanIn  int
+	projectNeedOf func(topic string) uint32
+	popped        map[string]*haveBits
 	// holders, when set, ranks queued data at Pop: fewest announced holders first.
 	holders func(m *pb.Message) (int, bool)
 	// pairKey, when set, orders queued data at Pop by a hash of (frame, self, peer), so two
@@ -606,9 +612,68 @@ func WithHaveDispatch(cancel, attach bool) Option {
 		}
 		h := gs.have
 		h.cancel, h.attach = cancel, attach
-		h.msgIndex = func(m *pb.Message) (string, uint32, bool) { return h.index(ps.idGen.RawID(m)) }
+		h.msgIndex = h.memoMsgIndex(ps)
 		return nil
 	}
+}
+
+// memoMsgIndex is msgIndex for this router: index over the message's id, remembered per message.
+func (h *haveState) memoMsgIndex(ps *PubSub) func(*pb.Message) (string, uint32, bool) {
+	return newMsgIndexMemo(func(m *pb.Message) (string, uint32, bool) { return h.index(ps.idGen.RawID(m)) }).lookup
+}
+
+// msgIndexMemo remembers index(id) per message. The writers ask it of every queued message on
+// every pop (rarest-first, the class, the pair order), and the id itself can be costly (Prysm's
+// decompresses the data and hashes it), so recomputing it made a pop O(queue) id derivations.
+// The id is a function of the message's topic and data alone, which do not change once the
+// message exists, so the remembered answer is the one a fresh call would give. This assumes the
+// id function of a message's topic stays the same while the message is queued: it is set when the
+// topic is joined (WithTopicMessageIdFn) or with the router (WithMessageIdFn). Entries are keyed
+// by weak pointer, so one never keeps its message alive, and a cleanup drops it once the message
+// is collected: the memo holds no more messages than are alive anyway.
+type msgIndexMemo struct {
+	compute func(*pb.Message) (string, uint32, bool)
+	// m is allocated on its own, and a cleanup reaches m only. A cleanup is a root while its message
+	// lives: one that reached the memo would reach compute, and through it the router, which holds
+	// the message (its cache), so a router dropped with messages in it would never be collected.
+	m *sync.Map // weak.Pointer[pb.Message] -> msgIndexEntry
+}
+
+type msgIndexEntry struct {
+	root  string
+	index uint32
+	ok    bool
+}
+
+func newMsgIndexMemo(compute func(*pb.Message) (string, uint32, bool)) *msgIndexMemo {
+	return &msgIndexMemo{compute: compute, m: new(sync.Map)}
+}
+
+func (c *msgIndexMemo) lookup(msg *pb.Message) (string, uint32, bool) {
+	if msg == nil {
+		return c.compute(msg)
+	}
+	k := weak.Make(msg)
+	if v, ok := c.m.Load(k); ok {
+		e := v.(msgIndexEntry)
+		return e.root, e.index, e.ok
+	}
+	root, index, ok := c.compute(msg)
+	if _, loaded := c.m.LoadOrStore(k, msgIndexEntry{root: root, index: index, ok: ok}); !loaded {
+		runtime.AddCleanup(msg, forgetMsgIndex, msgIndexKey{m: c.m, k: k})
+	}
+	return root, index, ok
+}
+
+// msgIndexKey is a cleanup's argument: the entry's key and the map it is in, not the memo.
+type msgIndexKey struct {
+	m *sync.Map
+	k weak.Pointer[pb.Message]
+}
+
+// forgetMsgIndex drops a collected message's entry; the cleanup goroutine runs it.
+func forgetMsgIndex(a msgIndexKey) {
+	a.m.Delete(a.k)
 }
 
 // haveQueue returns p's queue with HAVE dispatch enabled on it, or nil when p has no queue or
@@ -639,7 +704,7 @@ func (gs *GossipSubRouter) haveQueue(p peer.ID) *rpcQueue {
 		q.enablePairOrder(h.havePairKey(gs.p.host.ID(), p), h.pairOrder == havePairFirst || h.pairOrder == haveNodeFirst)
 	}
 	if h.projectNeed > 0 {
-		q.enableProjection(h.projectNeed, h.projectFanIn)
+		q.enableProjection(h.projectNeed, h.projectFanIn, h.projectNeedOf)
 	}
 	if h.ledger != nil {
 		led, index := h.ledger, h.msgIndex
@@ -722,11 +787,11 @@ func (q *rpcQueue) enableStaleAsks(held func(mid string) bool) {
 	}
 }
 
-func (q *rpcQueue) enableProjection(need uint32, fanIn int) {
+func (q *rpcQueue) enableProjection(need uint32, fanIn int, needOf func(topic string) uint32) {
 	q.queueMu.Lock()
 	defer q.queueMu.Unlock()
 	if q.have != nil && q.have.projectNeed == 0 {
-		q.have.projectNeed, q.have.projectFanIn = need, fanIn
+		q.have.projectNeed, q.have.projectFanIn, q.have.projectNeedOf = need, fanIn, needOf
 	}
 }
 
@@ -748,8 +813,26 @@ func WithHaveDispatchProjection(need uint32, fanIn int) Option {
 		h := gs.have
 		h.projectNeed, h.projectFanIn = need, fanIn
 		if h.msgIndex == nil {
-			h.msgIndex = func(m *pb.Message) (string, uint32, bool) { return h.index(ps.idGen.RawID(m)) }
+			h.msgIndex = h.memoMsgIndex(ps)
 		}
+		return nil
+	}
+}
+
+// WithHaveDispatchProjectionNeed gives the projection a need per topic, for groups of more than
+// one shape on one node (one-chunk votes beside coded aggregates, say): a group on a topic for
+// which needOf returns more than 0 is projected complete at that need, every other at
+// WithHaveDispatchProjection's. Requires WithHaveDispatchProjection first.
+func WithHaveDispatchProjectionNeed(needOf func(topic string) uint32) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.have == nil || gs.have.projectNeed == 0 {
+			return fmt.Errorf("a projection need per topic requires WithHaveDispatchProjection first")
+		}
+		if needOf == nil {
+			return fmt.Errorf("a projection need per topic needs a function")
+		}
+		gs.have.projectNeedOf = needOf
 		return nil
 	}
 }
@@ -926,6 +1009,17 @@ func (gs *GossipSubRouter) haveOriginSentAck(p peer.ID, mid string) []string {
 // the one whose messages the fewest peers have announced; -1 when the choice is the head (FIFO,
 // or nothing to choose among). Under queueMu.
 func (h *queueHave) rarestIndex(normal []rankedRPC) int {
+	if best := h.rarestAmong(normal, nil); best > 0 {
+		return best
+	}
+	return -1
+}
+
+// rarestAmong is rarestIndex's choice among the candidates keep accepts (nil: every one): the
+// index of the frame the fewest peers have announced, FIFO within a tie; -1 when no candidate's
+// holders are known (or there is nothing to choose among). A sharing rule under HAVE dispatch
+// narrows the candidates with keep (share.go). Under queueMu.
+func (h *queueHave) rarestAmong(normal []rankedRPC, keep func(i int) bool) int {
 	if h.holders == nil || len(normal) < 2 || len(normal[0].rpc.Publish) == 0 {
 		return -1
 	}
@@ -934,6 +1028,9 @@ func (h *queueHave) rarestIndex(normal []rankedRPC) int {
 		rpc := normal[i].rpc
 		if len(rpc.Publish) == 0 {
 			break // control keeps its place: nothing behind it may overtake it
+		}
+		if keep != nil && !keep(i) {
+			continue
 		}
 		holders, known := 0, false
 		for _, m := range rpc.Publish {
@@ -968,9 +1065,6 @@ func (h *queueHave) rarestIndex(normal []rankedRPC) int {
 		if best < 0 || h.popsBefore(holders, key, keyed, bestHolders, bestKey) {
 			best, bestHolders, bestKey, bestClass = i, holders, key, cls
 		}
-	}
-	if best <= 0 {
-		return -1
 	}
 	return best
 }
@@ -1267,7 +1361,18 @@ func (h *queueHave) projectedComplete(m *pb.Message) bool {
 		return false
 	}
 	n, ok := h.projectedCount(m)
-	return ok && uint32(n) >= h.projectNeed // lint:ignore uintcast -- a popcount over at most haveMaxBytes*8 bits.
+	return ok && uint32(n) >= h.needOf(m) // lint:ignore uintcast -- a popcount over at most haveMaxBytes*8 bits.
+}
+
+// needOf is the projection's need for m's group: its topic's under projectNeedOf, else
+// projectNeed.
+func (h *queueHave) needOf(m *pb.Message) uint32 {
+	if h.projectNeedOf != nil {
+		if n := h.projectNeedOf(m.GetTopic()); n > 0 {
+			return n
+		}
+	}
+	return h.projectNeed
 }
 
 // projectedCount is what the projection takes the peer to hold of m's group: what it announced,
@@ -1302,7 +1407,7 @@ func (h *queueHave) frameClass(rpc *RPC) int {
 	m := rpc.Publish[0]
 	c := h.class(m)
 	if h.releaseMargin > 0 && c < h.releaseClass {
-		if n, ok := h.projectedCount(m); ok && uint32(n+h.releaseMargin) >= h.projectNeed { // lint:ignore uintcast -- a popcount plus a small margin.
+		if n, ok := h.projectedCount(m); ok && uint32(n+h.releaseMargin) >= h.needOf(m) { // lint:ignore uintcast -- a popcount plus a small margin.
 			return h.releaseClass
 		}
 	}
@@ -1482,7 +1587,7 @@ func WithOriginHaveMode(mode OriginHaveMode) Option {
 		}
 		h.originPaced = &originPaced{mode: mode, roots: make(map[string]*originPacedRoot)}
 		if h.msgIndex == nil {
-			h.msgIndex = func(m *pb.Message) (string, uint32, bool) { return h.index(ps.idGen.RawID(m)) }
+			h.msgIndex = h.memoMsgIndex(ps)
 		}
 		return nil
 	}
@@ -2221,6 +2326,9 @@ func WithFrameClass(class func(topic, root string, index uint32) int) Option {
 		}
 		if gs.have == nil || !gs.have.rarest || gs.have.msgIndex == nil {
 			return fmt.Errorf("frame class requires WithHaveRarestDispatch first")
+		}
+		if ps.hose != nil && ps.hose.cfg.Share != nil {
+			return fmt.Errorf("frame classes and a sharing rule would rank the same frames: one or the other")
 		}
 		h := gs.have
 		h.class = func(m *pb.Message) int {

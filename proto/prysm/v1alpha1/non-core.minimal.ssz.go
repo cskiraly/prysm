@@ -627,7 +627,7 @@ func (c *ExecutionPayloadSegment) MarshalSSZTo(dst []byte) ([]byte, error) {
 	offset += len(c.Segment)
 
 	// Field 0: Segment
-	if len(c.Segment) > 1049083 {
+	if len(c.Segment) > 2097659 {
 		return nil, ssz.ErrListTooBig
 	}
 	dst = append(dst, c.Segment...)
@@ -671,13 +671,13 @@ func (c *ExecutionPayloadSegment) HashTreeRootWith(hh *ssz.Hasher) (err error) {
 	// Field 0: Segment
 
 	{
-		if len(c.Segment) > 1049083 {
+		if len(c.Segment) > 2097659 {
 			return ssz.ErrBytesLength
 		}
 		subIndx := hh.Index()
 		hh.AppendBytes32(c.Segment)
 		numItems := uint64(len(c.Segment))
-		hh.MerkleizeWithMixin(subIndx, numItems, (1049083*1+31)/32)
+		hh.MerkleizeWithMixin(subIndx, numItems, (2097659*1+31)/32)
 	}
 
 	hh.Merkleize(indx)

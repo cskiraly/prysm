@@ -141,6 +141,11 @@ type RecordingTracer struct {
 	// degree the moment a peer is grafted in any one topic, and a per-topic precondition
 	// ("this topic's mesh has formed") becomes unassertable.
 	graftedInTopic map[string]map[peer.ID]int
+	// meshInTopic mirrors the router's mesh map operations: a Graft adds the peer, a Prune deletes
+	// it. graftedInTopic's counter goes below zero when the router traces a Prune for a peer that
+	// was not in its mesh (handlePrune traces whenever the topic has a mesh), and a later Graft then
+	// leaves the peer uncounted; a set has no such state. A disconnect leaves the mesh untraced.
+	meshInTopic map[string]map[peer.ID]struct{}
 	// firstAnnounce is the first time each message id was named by an inbound control message:
 	// an IHAVE, an IWANT or an IDONTWANT. Hearing that a message exists is a different event
 	// from receiving it, and on a topic whose ids carry the segment index in the clear it is
@@ -157,6 +162,16 @@ type RecordingTracer struct {
 	// firstPartialGot is first delivery for segments that arrive inside rpc.Partial. They
 	// never reach DeliverMessage, so FirstDelivery cannot see them at all.
 	firstPartialGot map[string]time.Time
+	// countersOnly drops the event logs (Sends, Recvs, Dups) and keeps every counter: a cell of
+	// many messages that never reads the logs need not hold an event (and a digest) per frame.
+	countersOnly bool
+}
+
+// CountersOnly stops the event logs, keeping the counters. Call it before the run.
+func (r *RecordingTracer) CountersOnly() {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	r.countersOnly = true
 }
 
 // PartialObserveFn decodes one inbound partial-message extension into the segments it names:
@@ -179,6 +194,7 @@ func NewRecordingTracer() *RecordingTracer {
 	return &RecordingTracer{
 		grafted:        make(map[peer.ID]int),
 		graftedInTopic: make(map[string]map[peer.ID]int),
+		meshInTopic:    make(map[string]map[peer.ID]struct{}),
 		partialByTopic: make(map[string]partialTopicCounts),
 	}
 }
@@ -480,6 +496,19 @@ func (r *RecordingTracer) MeshPeersInTopic(topic string) int {
 	return n
 }
 
+// MeshPeerIDsInTopic is the router's mesh for one topic, as its Graft and Prune traces built it
+// (meshInTopic).
+func (r *RecordingTracer) MeshPeerIDsInTopic(topic string) []peer.ID {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	out := make([]peer.ID, 0, len(r.meshInTopic[topic]))
+	for p := range r.meshInTopic[topic] {
+		out = append(out, p)
+	}
+
+	return out
+}
+
 func (r *RecordingTracer) SendRPC(rpc *pubsub.RPC, p peer.ID) {
 	if rpc == nil {
 		return
@@ -489,7 +518,9 @@ func (r *RecordingTracer) SendRPC(rpc *pubsub.RPC, p peer.ID) {
 	defer r.Mu.Unlock()
 	r.countControl(rpc, true)
 	for _, m := range rpc.Publish {
-		r.Sends = append(r.Sends, SendEvent{At: now, To: p, What: DigestOf(m.Data)})
+		if !r.countersOnly {
+			r.Sends = append(r.Sends, SendEvent{At: now, To: p, What: DigestOf(m.Data)})
+		}
 		r.sentBytes += len(m.Data)
 	}
 	if rpc.Partial != nil {
@@ -571,6 +602,9 @@ func (r *RecordingTracer) DeliverMessage(msg *pubsub.Message) {
 	now := time.Now()
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
+	if r.countersOnly {
+		return
+	}
 	r.Recvs = append(r.Recvs, RecvEvent{At: now, From: msg.ReceivedFrom, What: DigestOf(msg.Data)})
 }
 
@@ -661,6 +695,9 @@ func (r *RecordingTracer) DuplicateMessage(msg *pubsub.Message) {
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 	r.duplicates++
+	if r.countersOnly {
+		return
+	}
 	r.Dups = append(r.Dups, RecvEvent{At: now, From: msg.ReceivedFrom, What: DigestOf(msg.Data)})
 }
 
@@ -680,6 +717,12 @@ func (r *RecordingTracer) Graft(p peer.ID, topic string) {
 		r.graftedInTopic[topic] = inTopic
 	}
 	inTopic[p]++
+	mesh, ok := r.meshInTopic[topic]
+	if !ok {
+		mesh = make(map[peer.ID]struct{})
+		r.meshInTopic[topic] = mesh
+	}
+	mesh[p] = struct{}{}
 }
 
 func (r *RecordingTracer) Prune(p peer.ID, topic string) {
@@ -689,6 +732,7 @@ func (r *RecordingTracer) Prune(p peer.ID, topic string) {
 	if inTopic, ok := r.graftedInTopic[topic]; ok {
 		inTopic[p]--
 	}
+	delete(r.meshInTopic[topic], p)
 }
 
 func (r *RecordingTracer) OnNewOutboundStream(peer.ID, protocol.ID) {}

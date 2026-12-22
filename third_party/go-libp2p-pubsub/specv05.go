@@ -76,11 +76,18 @@ type SpecV05Counters struct {
 	// Expired is the groups that passed their lifetime under D′; ExpiredDiscards the queued
 	// frames, offers and asks of such groups dropped from the queues.
 	Expired, ExpiredDiscards atomic.Int64
+	// OfferedRootsFull is the offers not kept because their announcer already had the most groups
+	// a connection keeps offers for (WithOfferedRootsPerPeer): each is an offer of a new group
+	// that B′ and C′ will not know of.
+	OfferedRootsFull atomic.Int64
 }
 
 type specV05 struct {
 	SpecV05
 	ctr *SpecV05Counters
+	// offeredRoots is the most groups whose offers are kept per connection
+	// (OfferedRootsPerPeer unless WithOfferedRootsPerPeer).
+	offeredRoots int
 	// offered is every offer, per connection and group (B′): the bitmap of indices offered, the
 	// topic, and when the announcer last offered the group. Router goroutine.
 	offered map[peer.ID]map[string]*offeredGroup
@@ -98,9 +105,26 @@ type offeredGroup struct {
 	last  time.Time
 }
 
-// offeredRootsPerPeer bounds the groups whose offers are kept per connection: the live groups and
-// those not yet tied to a block (the spec's MAX_PENDING_GROUPS) fit with room to spare.
-const offeredRootsPerPeer = 64
+// OfferedRootsPerPeer bounds the groups whose offers are kept per connection: the live groups and
+// those not yet tied to a block (the spec's MAX_PENDING_GROUPS) fit with room to spare. A workload
+// of many groups at once (a group a small message) passes it; WithOfferedRootsPerPeer moves it.
+const OfferedRootsPerPeer = 64
+
+// WithOfferedRootsPerPeer sets the most groups whose offers are kept per connection (B′'s offered
+// bitmaps). Must follow WithSpecV05 with LastResort.
+func WithOfferedRootsPerPeer(n int) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok || gs.v05 == nil || !gs.v05.LastResort {
+			return fmt.Errorf("WithOfferedRootsPerPeer requires WithSpecV05 with LastResort first")
+		}
+		if n < 1 {
+			return fmt.Errorf("WithOfferedRootsPerPeer: %d groups, want at least 1", n)
+		}
+		gs.v05.offeredRoots = n
+		return nil
+	}
+}
 
 // WithSpecV05 turns on the chosen v0.5 rules. Each needs what it changes: PromiseAtWrite and
 // LastResort the commitment park (and LastResort the offer table and the park per group);
@@ -129,7 +153,7 @@ func WithSpecV05(rules SpecV05, ctr *SpecV05Counters) Option {
 		if ctr == nil {
 			ctr = &SpecV05Counters{}
 		}
-		v := &specV05{SpecV05: rules, ctr: ctr}
+		v := &specV05{SpecV05: rules, ctr: ctr, offeredRoots: OfferedRootsPerPeer}
 		if rules.LastResort {
 			v.offered = make(map[peer.ID]map[string]*offeredGroup)
 			v.offerOrder = make(map[string][]peer.ID)
@@ -248,6 +272,9 @@ func (gs *GossipSubRouter) promisesFromWrite(p peer.ID, mids []string, at time.T
 	for _, mid := range mids {
 		if gs.haveSeen(mid) || gs.expiredID(mid) {
 			continue // arrived, or its group died, between the write and this event: nothing is owed
+		}
+		if gs.stockAsk(mid) {
+			continue // asked under stock rules, off the phase topics (WithPhaseScopedPull): no promise
 		}
 		peers := gs.iwantPromised[mid]
 		if peers == nil {
@@ -383,7 +410,12 @@ func (gs *GossipSubRouter) noteOffered(p peer.ID, topic, mid string) {
 	}
 	g := byRoot[root]
 	if g == nil {
-		if len(byRoot) >= offeredRootsPerPeer {
+		bound := gs.v05.offeredRoots
+		if bound < 1 {
+			bound = OfferedRootsPerPeer // a specV05 built as a literal, not by WithSpecV05
+		}
+		if len(byRoot) >= bound {
+			gs.v05.ctr.OfferedRootsFull.Add(1)
 			return // the peer's further groups are ignored until one ages out
 		}
 		g = &offeredGroup{topic: topic}
@@ -570,7 +602,7 @@ func (gs *GossipSubRouter) askParked(mid string) {
 	if gs.haveSeen(mid) || gs.expiredID(mid) {
 		return
 	}
-	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
 		return // someone was asked meanwhile
 	}
 	anns, listed := gs.announcers(mid)
@@ -749,7 +781,7 @@ func (gs *GossipSubRouter) replayLedger() {
 	sort.Strings(mids)
 	gs.shuffleStrings(mids)
 	for _, mid := range mids {
-		if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+		if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
 			continue // asked meanwhile
 		}
 		gs.v05.ctr.LedgerAsks.Add(1)

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,16 @@ import (
 //	                                   uplink × (SEGMENT_HOSE_STATIC_RTT_MS (112) + D0) / the mean frame
 //	SEGMENT_HOSE_FRAME_SLOTS=1         a batched answer takes a slot per frame, not one for the batch
 //	SEGMENT_HOSE_PEER_CAP=<frames>     at most this many frames in flight to any one peer
+//	SEGMENT_HOSE_MSG_SLOTS=<n>|uplink  the window over whole messages: n on every node, or each
+//	                                   node's from its uplink as the static window's, with the
+//	                                   message as the frame, plus one
+//	SEGMENT_HOSE_BYTES=1               with SEGMENT_HOSE_MSG_SLOTS: the window counts bytes, not
+//	                                   messages (fork HoseConfig.Bytes): n bytes on every node, or
+//	                                   under uplink each node's uplink × (round trip + D0), card 14's
+//	                                   window in bytes with no margin (a pop goes while credit is
+//	                                   open, so the window overshoots by at most one pop); with
+//	                                   SEGMENT_HOSE_STATIC (frames under HAVE dispatch) the static
+//	                                   window in bytes the same way, each frame charged its bytes
 //	SEGMENT_HOSE_ESTIMATE=acks|local|transport the window from a capacity estimate (fork
 //	                                   hoseestimate.go), a maximum over 30 s of delivery rates:
 //	                                   acknowledged frames measured when their queueing shows (acks,
@@ -51,6 +62,7 @@ type hoseKnobs struct {
 	local      bool // the estimate measured at a local plateau
 	forward    bool // the estimate from stamped forward delay; every node stamps its acknowledgements
 	sourceOnly bool
+	msgUplink  bool // SEGMENT_HOSE_MSG_SLOTS=uplink: the whole-message window sized from each node's uplink
 	frameBytes int
 	prior      float64       // the estimate's start, a multiple of the node's uplink
 	staticRTT  time.Duration // SEGMENT_HOSE_STATIC; zero for the controller
@@ -58,7 +70,11 @@ type hoseKnobs struct {
 	uplink     []int        // each node's configured uplink, bits per second, set by sized
 	static     []float64    // each node's fixed window (or the estimate's first), set by sized
 	noAck      map[int]bool // SEGMENT_FAIL_NO_ACK: the withholders send no hose acks, set by sized
-	cfg        pubsub.HoseConfig
+	// share, when set, is node i's sharing rule (HoseConfig.Share), built per node because a
+	// rule's deadlines read the node's own slot clock (the small-messages driver's
+	// SEGMENT_HOSE_SHARE).
+	share func(i int) *pubsub.ShareRule
+	cfg   pubsub.HoseConfig
 }
 
 func hoseFromEnv(t *testing.T) *hoseKnobs {
@@ -116,31 +132,78 @@ func hoseFromEnv(t *testing.T) *hoseKnobs {
 			t.Fatal("SEGMENT_HOSE_ESTIMATE and SEGMENT_HOSE_STATIC are two ways to set one window")
 		}
 	}
+	// SEGMENT_HOSE_MSG_SLOTS=<n>: the window over whole messages (Q153), a fixed n slots on every
+	// node, IDONTWANT as the acknowledgement; needs no bitmaps and no sizing from the uplink.
+	// SEGMENT_HOSE_MSG_SLOTS=uplink: each node's window from its own uplink, card 14's static
+	// window with the whole message as the frame, plus one slot of margin (t0cap's next step):
+	// ceil(uplink × (SEGMENT_HOSE_STATIC_RTT_MS (112) + D0) / message bytes) + 1, fixed for the
+	// cell. sized takes the message bytes.
+	if v := os.Getenv("SEGMENT_HOSE_MSG_SLOTS"); v != "" {
+		if k.staticRTT != 0 || k.estimate {
+			t.Fatal("SEGMENT_HOSE_MSG_SLOTS sets the window itself; no SEGMENT_HOSE_STATIC or _ESTIMATE")
+		}
+		k.cfg.MessageSlots = true
+		switch b := os.Getenv("SEGMENT_HOSE_BYTES"); b {
+		case "":
+		case "1":
+			k.cfg.Bytes = true
+		default:
+			t.Fatalf("bad SEGMENT_HOSE_BYTES %q (want 1 or unset)", b)
+		}
+		if v == "uplink" {
+			k.msgUplink = true
+			k.staticRTT = ms("SEGMENT_HOSE_STATIC_RTT_MS", 112)
+			return k
+		}
+		n := f("SEGMENT_HOSE_MSG_SLOTS", 0)
+		k.cfg.Init, k.cfg.Min, k.cfg.Max = n, n, n
+		return k
+	}
+	// SEGMENT_HOSE_BYTES=1 on the frame window: the static window (SEGMENT_HOSE_STATIC) in bytes,
+	// uplink × (round trip + target), each frame charged its wire bytes (frames of more than one
+	// size share it: one-chunk votes beside coded aggregates, the sb arms).
+	switch b := os.Getenv("SEGMENT_HOSE_BYTES"); b {
+	case "":
+	case "1":
+		if os.Getenv("SEGMENT_HOSE_STATIC") == "" || os.Getenv("SEGMENT_HOSE_STATIC_CAP") != "" {
+			t.Fatal("SEGMENT_HOSE_BYTES on the frame window needs SEGMENT_HOSE_STATIC, without a cap in frames")
+		}
+		k.cfg.Bytes = true
+	default:
+		t.Fatalf("bad SEGMENT_HOSE_BYTES %q (want 1 or unset)", b)
+	}
 	if os.Getenv("SEGMENT_HAVE_BITMAP") == "" || os.Getenv("SEGMENT_HAVE_DISPATCH") == "" {
 		t.Fatal("SEGMENT_HOSE needs SEGMENT_HAVE_BITMAP and SEGMENT_HAVE_DISPATCH")
 	}
 	return k
 }
 
-// sized is the knobs for a cell on links whose frames average frameBytes: under
-// SEGMENT_HOSE_STATIC each node's window from its uplink, else k unchanged.
+// sized is the knobs for a cell on links whose frames average frameBytes: the no-ack set for
+// every kind of window, then under SEGMENT_HOSE_STATIC each node's window from its uplink, else
+// k as it is.
 func (k *hoseKnobs) sized(t *testing.T, links []simlibp2p.NodeLinkSettingsAndCount, frameBytes int) *hoseKnobs {
 	t.Helper()
-	if k == nil || k.staticRTT == 0 || frameBytes <= 0 {
+	if k == nil {
 		return k
 	}
 	c := *k
-	c.static, c.uplink, c.frameBytes = nil, nil, frameBytes
 	n := 0
 	for _, l := range links {
 		n += l.Count
 	}
+	// Parsed before any early return: the whole-message window (MessageSlots) configures no static
+	// round trip, and a no-ack set parsed only on the static path left that window's no-ack cells
+	// measuring plain withholding (Q153's first two no-ack lanes).
 	if os.Getenv("SEGMENT_FAIL_NO_ACK") != "" {
 		if c.noAck = failWithholdSet(t, n); len(c.noAck) == 0 {
 			t.Fatal("SEGMENT_FAIL_NO_ACK requires SEGMENT_FAIL_WITHHOLD_PCT")
 		}
 		t.Logf("failure exposure: %d withholders send no hose acks", len(c.noAck))
 	}
+	if k.staticRTT == 0 || frameBytes <= 0 {
+		return &c
+	}
+	c.static, c.uplink, c.frameBytes = nil, nil, frameBytes
 	// SEGMENT_HOSE_CONFIGURED_SCALE=<x>: each window sized for x times the node's actual uplink, a
 	// capacity measured idle and since taken in part by other traffic (x > 1: too generous).
 	scale := 1.0
@@ -168,7 +231,15 @@ func (k *hoseKnobs) sized(t *testing.T, links []simlibp2p.NodeLinkSettingsAndCou
 		if c.estimate {
 			bytesPerSec *= c.prior // the estimate starts from the prior's window
 		}
-		w := math.Min(capFrames, math.Ceil(bytesPerSec*(c.staticRTT+c.cfg.Target).Seconds()/float64(frameBytes)))
+		w := math.Ceil(bytesPerSec * (c.staticRTT + c.cfg.Target).Seconds() / float64(frameBytes))
+		switch {
+		case c.cfg.Bytes:
+			// Bytes: the link's bytes in flight; a pop goes while credit is open, so no margin.
+			w = math.Ceil(bytesPerSec * (c.staticRTT + c.cfg.Target).Seconds())
+		case c.msgUplink:
+			w++ // the margin: a message in flight rarely ends as the next one could start
+		}
+		w = math.Min(capFrames, w)
 		for range l.Count {
 			c.static = append(c.static, w)
 			c.uplink = append(c.uplink, l.LinkSettings.Uplink.BitsPerSecond)
@@ -176,6 +247,25 @@ func (k *hoseKnobs) sized(t *testing.T, links []simlibp2p.NodeLinkSettingsAndCou
 	}
 	if c.estimate {
 		t.Logf("      hose estimate (transport %v): prior %.2f × uplink, first window node 0 %.0f", c.transport, c.prior, c.static[0])
+		return &c
+	}
+	if c.msgUplink || c.cfg.Bytes {
+		// One entry per uplink, in node order (the tiers' order): the known answer reads it.
+		var parts []string
+		seen := map[int]bool{}
+		for i, u := range c.uplink {
+			if !seen[u] {
+				seen[u] = true
+				parts = append(parts, fmt.Sprintf("%g Mbps up %.0f", float64(u)/1e6, c.static[i]))
+			}
+		}
+		if c.cfg.Bytes {
+			t.Logf("      hose byte window from the uplink: round trip %v + target %v, in bytes: %s",
+				c.staticRTT, c.cfg.Target, strings.Join(parts, ", "))
+			return &c
+		}
+		t.Logf("      hose message window from the uplink: round trip %v + target %v over %d-byte messages, plus one: %s",
+			c.staticRTT, c.cfg.Target, frameBytes, strings.Join(parts, ", "))
 		return &c
 	}
 	t.Logf("      hose static: round trip %v + target %v over %d-byte frames: node 0 window %.0f, relays %.0f..%.0f",
@@ -194,6 +284,12 @@ func (k *hoseKnobs) opts(i int, nw func() *simNetwork) []pubsub.Option {
 	}
 	if k.noAck[i] {
 		opts = nil // a sender's slot for a frame pushed here waits out its timeout
+		if k.cfg.MessageSlots {
+			// The whole-message acknowledgement is the IDONTWANT the window itself sends to the
+			// sender (gossipsub.go, idontwantMesh), so a node that is to send none has no window:
+			// the peer that has not adopted it.
+			return nil
+		}
 	}
 	if k.sourceOnly && i != 0 {
 		return opts
@@ -220,6 +316,9 @@ func (k *hoseKnobs) opts(i int, nw func() *simNetwork) []pubsub.Option {
 		}
 	case k.static != nil:
 		cfg.Init, cfg.Min, cfg.Max = k.static[i], k.static[i], k.static[i]
+	}
+	if k.share != nil {
+		cfg.Share = k.share(i)
 	}
 	cfg.BaseRTT = func(p peer.ID) time.Duration { return quicMinRTT(nw(), i, p) }
 	opts = append(opts, pubsub.WithHoseWindow(cfg))

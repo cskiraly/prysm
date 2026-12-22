@@ -39,6 +39,15 @@ type NetworkConfig struct {
 	// PerNodeOpts adds options for one node only, which is how a per-node tracer is attached
 	// and how per-node failure injection is expressed.
 	PerNodeOpts func(idx int) []pubsub.Option
+	// OnHost, when set, is called with each node's host once it exists, before gossipsub starts on
+	// it and before any dial: how a per-node network notifiee is attached. A partitioned network
+	// calls it in the host's own bubble.
+	OnHost func(idx int, h host.Host)
+	// PubsubHost, when set, gives the host node idx's gossipsub is made on, from the node's host;
+	// nil, or a nil result, gives the host itself. How a test puts a fault between gossipsub and the
+	// host (the K1 control's failed first stream open). A partitioned network calls it in the host's
+	// own bubble.
+	PubsubHost func(idx int, h host.Host) host.Host
 	// Overrides replaces the production values an experiment sweeps. Build it with
 	// NewOverrides; a zero value is normalised to production by New.
 	Overrides Overrides
@@ -64,14 +73,45 @@ type NetworkConfig struct {
 type Network struct {
 	Hosts   []host.Host
 	Pubsubs []*pubsub.PubSub
-	// Sim is the simulated network itself, kept for its link counters: Sim.LinkStats()[i] is
-	// node i's uplink and downlink queue statistics, including CoDel drops. Drops were
-	// invisible until 2026-09-20, which matters most on thin links -- precisely where a
-	// heterogeneity sweep spends its time.
-	Sim *simnet.Simnet
+	// Sim is the simulated network's counters: Sim.LinkStats()[i] is node i's uplink and downlink
+	// queue statistics, including CoDel drops. Drops were invisible until 2026-09-20, which
+	// matters most on thin links -- precisely where a heterogeneity sweep spends its time. It is
+	// the one Simnet, or for a partitioned network every partition's in node order.
+	Sim LinkCounters
+	// Part is set on a partition's view of a partitioned network (partition.go): Hosts and
+	// Pubsubs hold every node, and the partition acts on its own nodes only (Owns), and on the
+	// whole network only in Global. Nil for a network in one bubble.
+	Part *PartView
+}
+
+// LinkCounters gives every node's link and socket counters, in node order.
+type LinkCounters interface {
+	LinkStats() []simnet.LinkStats
+	ConnStats() []simnet.ConnStats
 }
 
 func (s *Network) Len() int { return len(s.Hosts) }
+
+// Owns says whether this view acts on node i: always in one bubble, only for its own nodes in a
+// partition.
+func (s *Network) Owns(i int) bool { return s.Part == nil || s.Part.owns(i) }
+
+// Global runs fn, a step over the whole network, once: in one bubble at once; in a partitioned
+// network at a meeting of every partition (simnet.Exchange.Meet), each of which must call Global
+// at the same virtual instant after a settle. fn may read and reset every node's counters
+// (mutexes, atomics), but must not call into another partition's event loops (pubsub's GetTopics
+// or ListPeers, a channel or a timer).
+func (s *Network) Global(fn func()) {
+	if s.Part == nil {
+		fn()
+		return
+	}
+	s.Part.pn.x.Meet(s.Part.part, fn)
+}
+
+// Leads says whether this view logs what every partition would: always in one bubble, partition
+// 0 in a partitioned network.
+func (s *Network) Leads() bool { return s.Part == nil || s.Part.part == 0 }
 
 // New brings up the topology, starts gossipsub on every node and dials every edge.
 //
@@ -127,12 +167,17 @@ func New(t *testing.T, cfg NetworkConfig) (*Network, func()) {
 	opts = append(opts, cfg.PubsubOpts...)
 
 	out := &Network{Hosts: meta.Nodes, Pubsubs: make([]*pubsub.PubSub, n), Sim: network}
+	if cfg.OnHost != nil {
+		for i, h := range meta.Nodes {
+			cfg.OnHost(i, h)
+		}
+	}
 	for i, h := range meta.Nodes {
 		nodeOpts := opts
 		if cfg.PerNodeOpts != nil {
 			nodeOpts = append(append([]pubsub.Option{}, opts...), cfg.PerNodeOpts(i)...)
 		}
-		ps, err := pubsub.NewGossipSub(ctx, h, nodeOpts...)
+		ps, err := pubsub.NewGossipSub(ctx, pubsubHost(cfg, i, h), nodeOpts...)
 		require.NoError(t, err)
 		out.Pubsubs[i] = ps
 	}
@@ -154,6 +199,16 @@ func New(t *testing.T, cfg NetworkConfig) (*Network, func()) {
 		Settle(cfg.WallClock)
 	}
 	return out, stop
+}
+
+// pubsubHost is the host node i's gossipsub is made on (NetworkConfig.PubsubHost).
+func pubsubHost(cfg NetworkConfig, i int, h host.Host) host.Host {
+	if cfg.PubsubHost != nil {
+		if ph := cfg.PubsubHost(i, h); ph != nil {
+			return ph
+		}
+	}
+	return h
 }
 
 // Settle waits for the network to go quiet. Inside a bubble that is exact; on the real clock it
@@ -181,6 +236,9 @@ func JoinAndSubscribe(t *testing.T, nw *Network, topicStr string, wallClock bool
 	topics := make([]*pubsub.Topic, nw.Len())
 	subs := make([]*pubsub.Subscription, nw.Len())
 	for i, ps := range nw.Pubsubs {
+		if !nw.Owns(i) {
+			continue
+		}
 		topic, err := ps.Join(topicStr)
 		require.NoError(t, err)
 		// A generous subscription buffer. The default is small, and a batch publish of many
@@ -196,7 +254,9 @@ func JoinAndSubscribe(t *testing.T, nw *Network, topicStr string, wallClock bool
 	Settle(wallClock)
 	cancel := func() {
 		for _, s := range subs {
-			s.Cancel()
+			if s != nil { // another partition's node
+				s.Cancel()
+			}
 		}
 	}
 	return topics, subs, cancel
@@ -287,19 +347,38 @@ const MeshPollInterval = 100 * time.Millisecond
 // gsp is the caller's gossipsub parameters, so a study that overrides the mesh degree settles
 // against its own band rather than production's.
 func AwaitMesh(t *testing.T, tracers []*RecordingTracer, wallClock bool, gsp pubsub.GossipSubParams) []int {
+	return AwaitMeshOn(t, nil, tracers, wallClock, gsp)
+}
+
+// AwaitMeshOn is AwaitMesh on nw, which may be a partition's view: each check of every node's mesh
+// is then a step of the whole network (Global), taken by every partition at the same instants, so
+// they all stop waiting at the same one. nw nil is one bubble.
+func AwaitMeshOn(t *testing.T, nw *Network, tracers []*RecordingTracer, wallClock bool, gsp pubsub.GossipSubParams) []int {
 	t.Helper()
 	deadline := time.Now().Add(MeshSettleTimeout)
 	sizes := make([]int, len(tracers))
+	global := func(fn func()) { fn() }
+	if nw != nil {
+		global = nw.Global
+	}
 	for {
 		settled := 0
-		for i, tr := range tracers {
-			sizes[i] = tr.MeshPeers()
-			// Dlo..Dhi is the band gossipsub maintains. Accepting the whole band rather than
-			// insisting on exactly D is deliberate: D is a target the heartbeat converges on,
-			// not an invariant, and demanding it would make the wait flaky rather than correct.
-			if sizes[i] >= gsp.Dlo && sizes[i] <= gsp.Dhi {
-				settled++
+		global(func() {
+			for i, tr := range tracers {
+				sizes[i] = tr.MeshPeers()
+				// Dlo..Dhi is the band gossipsub maintains. Accepting the whole band rather than
+				// insisting on exactly D is deliberate: D is a target the heartbeat converges on,
+				// not an invariant, and demanding it would make the wait flaky rather than correct.
+				if sizes[i] >= gsp.Dlo && sizes[i] <= gsp.Dhi {
+					settled++
+				}
 			}
+			if nw != nil && nw.Part != nil {
+				nw.Part.pn.putMesh(settled, sizes) // only the leading partition's fn runs
+			}
+		})
+		if nw != nil && nw.Part != nil {
+			settled = nw.Part.pn.getMesh(sizes)
 		}
 		if settled == len(tracers) {
 			return sizes

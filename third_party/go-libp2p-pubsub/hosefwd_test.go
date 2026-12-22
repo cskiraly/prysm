@@ -71,7 +71,7 @@ func TestHoseForwardEstimate(t *testing.T) {
 			pop := t0.Add(time.Duration(i) * 10 * time.Millisecond)
 			h.noteForward(&p.minOWD, &p.haveOWD, pop, pop.Add(p.offset), int64(i*frame), false)
 		}
-		h.waiters, h.waitCls = []chan struct{}{make(chan struct{})}, []int{0}
+		h.waiters = []*hoseWaiter{{ch: make(chan struct{}), key: shareKey{kind: -1}}}
 		h.applyForward(t0.Add(2 * time.Second))
 		if h.est.valid.Load() != 0 {
 			t.Fatalf("%d samples from an idle link", h.est.valid.Load())

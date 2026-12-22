@@ -105,11 +105,16 @@ type PubSub struct {
 	// Preprocess and validation, and again when validation finishes (WithSpecV05's D′: a chunk of a
 	// group past its lifetime is ignored). processLoop goroutine.
 	admitMsg func(*Message) bool
+	// expiry holds the ids past their deadline (deadline.go): refused at ingress and when
+	// validation finishes, and filtered by the writer.
+	expiry expirySet
 	// upload counts the bytes this node has written to its streams, by class (upload.go).
 	upload uploadCounter
 	// writersBlocked counts the writer goroutines inside a stream write: the hose estimate's
 	// sign that the transport, not the node, is the bottleneck.
 	writersBlocked atomic.Int64
+	// reads counts what the inbound stream readers took from their streams (readcount.go).
+	reads readCounter
 
 	// incoming messages from other peers
 	incoming chan incomingUnion
@@ -1757,6 +1762,11 @@ func (p *PubSub) handleIncomingRPC(rpc *RPC) {
 			if p.admitMsg != nil && !p.admitMsg(msg) {
 				continue
 			}
+			if p.expiredMsg(msg) {
+				ExpiredRefused.Add(1)
+				ExpiredRefusedBytes.Add(int64(len(pmsg.GetData())))
+				continue
+			}
 			if p.shouldPush(msg) {
 				toPush = append(toPush, msg)
 			}
@@ -1878,6 +1888,12 @@ func (p *PubSub) publishMessage(msg *Message) {
 	if !msg.Local && p.admitMsg != nil && !p.admitMsg(msg) {
 		// Its group died while it was being validated: ignored, and the tracers that saw it enter
 		// validation see it end there.
+		p.tracer.RejectMessage(msg, RejectValidationIgnored)
+		return
+	}
+	if !msg.Local && p.expiredMsg(msg) {
+		// Past its deadline while it was being validated (deadline.go): the same.
+		ExpiredInValidation.Add(1)
 		p.tracer.RejectMessage(msg, RejectValidationIgnored)
 		return
 	}

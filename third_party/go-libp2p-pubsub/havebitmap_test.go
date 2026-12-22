@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p-pubsub/timecache"
@@ -767,7 +769,7 @@ func TestDispatchProjectionDropsAtPop(t *testing.T) {
 	root := strings.Repeat("g", 32)
 	q := newRpcQueue(16)
 	q.enableHave(testQueueIndex, true, false)
-	q.enableProjection(4, 2)
+	q.enableProjection(4, 2, nil)
 	var theirs haveBits
 	theirs.Set(0)
 	theirs.Set(1)
@@ -961,7 +963,7 @@ func TestSolicitedFramesAtDispatch(t *testing.T) {
 	t.Run("never projected away", func(t *testing.T) {
 		q := newRpcQueue(16)
 		q.enableHave(testQueueIndex, true, false)
-		q.enableProjection(4, 2)
+		q.enableProjection(4, 2, nil)
 		var theirs haveBits
 		theirs.Set(0)
 		theirs.Set(1)
@@ -991,7 +993,7 @@ func TestSolicitedFramesAtDispatch(t *testing.T) {
 	t.Run("written when the projection already says complete, with no claim", func(t *testing.T) {
 		q := newRpcQueue(16)
 		q.enableHave(testQueueIndex, true, false)
-		q.enableProjection(4, 2)
+		q.enableProjection(4, 2, nil)
 		var theirs haveBits
 		theirs.Set(0)
 		theirs.Set(1)
@@ -1051,7 +1053,7 @@ func TestClaimAtDispatch(t *testing.T) {
 	}
 	q := newRpcQueue(16)
 	q.enableHave(testQueueIndex, true, false)
-	q.enableProjection(64, 2)
+	q.enableProjection(64, 2, nil)
 	_, enc, _ := decodeHave(claim)
 	q.haveClaim(root, enc)
 	if err := q.Push(testDataRPC(root, 5), false); err != nil {
@@ -1580,7 +1582,7 @@ func TestFrameClassAtPop(t *testing.T) {
 		q := newRpcQueue(16)
 		q.enableHave(testQueueIndex, true, false)
 		if releaseMargin > 0 {
-			q.enableProjection(4, 1)
+			q.enableProjection(4, 1, nil)
 			var b haveBits
 			b.Set(5) // the peer announced one frame of a's group, not one queued here
 			q.have.theirs[rootA] = &b
@@ -2009,5 +2011,121 @@ func TestOwnViewAndPeerHolds(t *testing.T) {
 	h.peers["p"] = map[string]*haveEntry{root: {bits: b}}
 	if !gs.havePeerHolds("p", root, 5) || gs.havePeerHolds("p", root, 6) || gs.havePeerHolds("q", root, 5) {
 		t.Fatal("havePeerHolds: p holds 5 only, q nothing")
+	}
+}
+
+// TestMsgIndexMemo: the memo gives compute's answer, computes it once per message however often
+// it is asked (one entry per message, not per content), never stores a nil message, agrees with
+// itself under concurrent asks, and drops an entry once its message is collected.
+func TestMsgIndexMemo(t *testing.T) {
+	var calls atomic.Int64
+	memo := newMsgIndexMemo(func(m *pb.Message) (string, uint32, bool) {
+		calls.Add(1)
+		if m == nil {
+			return "", 0, false
+		}
+		return testIndex(string(m.Data))
+	})
+	entries := func() int {
+		n := 0
+		memo.m.Range(func(_, _ any) bool { n++; return true })
+		return n
+	}
+	root := strings.Repeat("r", 32)
+	a := &pb.Message{Data: []byte(testMid(root, 5))}
+	b := &pb.Message{Data: []byte(testMid(root, 5))} // a's content, another message
+	c := &pb.Message{Data: []byte("not an indexed id")}
+	for round := 0; round < 3; round++ {
+		for _, m := range []*pb.Message{a, b, c} {
+			gotRoot, gotIndex, gotOK := memo.lookup(m)
+			wantRoot, wantIndex, wantOK := testIndex(string(m.Data))
+			if gotRoot != wantRoot || gotIndex != wantIndex || gotOK != wantOK {
+				t.Fatalf("round %d: lookup(%q) = (%q, %d, %v), want (%q, %d, %v)", round, m.Data,
+					gotRoot, gotIndex, gotOK, wantRoot, wantIndex, wantOK)
+			}
+		}
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("compute ran %d times for 3 messages asked 3 times each, want 3", got)
+	}
+	if n := entries(); n != 3 {
+		t.Fatalf("%d entries for 3 messages, want 3", n)
+	}
+	memo.lookup(nil)
+	memo.lookup(nil)
+	if got, n := calls.Load(), entries(); got != 5 || n != 3 {
+		t.Fatalf("after two nil asks: compute ran %d times and %d entries, want 5 and 3", got, n)
+	}
+
+	d := &pb.Message{Data: []byte(testMid(root, 9))}
+	var wg sync.WaitGroup
+	var wrong atomic.Int64
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 1000; i++ {
+				if r, idx, ok := memo.lookup(d); r != root || idx != 9 || !ok {
+					wrong.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if wrong.Load() != 0 || entries() != 4 {
+		t.Fatalf("concurrent asks: %d wrong answers and %d entries, want 0 and 4", wrong.Load(), entries())
+	}
+
+	runtime.KeepAlive(a)
+	runtime.KeepAlive(b)
+	runtime.KeepAlive(c)
+	runtime.KeepAlive(d) // the last use: from here the four messages are unreachable
+	deadline := time.Now().Add(30 * time.Second)
+	for entries() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d entries left 30 s after their messages became unreachable", entries())
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// memoRouterStandIn holds its messages, as the router does (its message cache), and the memo's
+// compute reaches it, as the router's compute reaches the router.
+type memoRouterStandIn struct {
+	msgs []*pb.Message
+}
+
+// memoWithRouterCycle builds a memo whose compute reaches a stand-in router that holds the one
+// message it was asked about, and returns only weak pointers, so nothing outside is left holding them.
+func memoWithRouterCycle() (weak.Pointer[memoRouterStandIn], weak.Pointer[pb.Message]) {
+	r := &memoRouterStandIn{}
+	memo := newMsgIndexMemo(func(m *pb.Message) (string, uint32, bool) {
+		if len(r.msgs) > 1<<20 {
+			return "", 0, false
+		}
+		return testIndex(string(m.Data))
+	})
+	msg := &pb.Message{Data: []byte(testMid(strings.Repeat("r", 32), 3))}
+	r.msgs = append(r.msgs, msg)
+	if _, idx, ok := memo.lookup(msg); idx != 3 || !ok {
+		panic("memoWithRouterCycle: wrong answer")
+	}
+	return weak.Make(r), weak.Make(msg)
+}
+
+// TestMsgIndexMemoReleasesRouter: a router that is dropped (a node shut down) is collected with the
+// messages it still holds. A cleanup is a root while its message lives, so one that reached the
+// memo's compute would keep the router alive through the message and the message through the router.
+func TestMsgIndexMemoReleasesRouter(t *testing.T) {
+	wr, wm := memoWithRouterCycle()
+	deadline := time.Now().Add(30 * time.Second)
+	for wr.Value() != nil || wm.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("30 s after the last reference was dropped: router collected %v, message collected %v",
+				wr.Value() == nil, wm.Value() == nil)
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
 	}
 }

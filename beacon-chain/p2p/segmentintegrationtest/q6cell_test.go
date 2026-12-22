@@ -28,6 +28,7 @@ type q6Cell struct {
 	// Fields are ordered widest-first: nogo's maligned check rejects the natural grouping.
 	arms            []string
 	phaseR          int
+	wholePhaseR     int
 	phaseRSource    int
 	phaseRQuota     int
 	srcOfferPaceMS  int
@@ -66,6 +67,34 @@ type q6Cell struct {
 	pair            *pairState
 	buildJoint      func(t *testing.T, m int) (wireArm, int)
 	build           func(t *testing.T, m int) (whole, segs wireArm, unit int)
+	segment         func(t *testing.T, wirePayload []byte, slot primitives.Slot) (wireArm, int)
+	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm
+	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm
+}
+
+// groupShape is one kind's group under SMSG_SEG_SHAPES: k data chunks and parity coded ones.
+type groupShape struct{ k, parity int }
+
+func (s groupShape) String() string { return fmt.Sprintf("%d+%d", s.k, s.parity) }
+
+// shapedArm cuts a wire payload (compressed already, if the cell compresses first) into exactly
+// shape.k data chunks, each ceil(len / k) bytes, the last shorter, and shape.parity Reed-Solomon
+// ones (SEGMENT_RS_CODE) if more than 0. The unit follows the payload's own length, so a payload
+// that compression grew by a few bytes keeps its K. A payload too short for k chunks of one
+// unit fails the test: its group would have fewer.
+func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey) wireArm {
+	t.Helper()
+	unit := (len(wirePayload) + shape.k - 1) / shape.k
+	var arm wireArm
+	if shape.parity > 0 {
+		arm = codedArm(t, wirePayload, unit, shape.parity, sk, slot)
+	} else {
+		arm = segmentedArm(t, wirePayload, unit, sk, slot)
+	}
+	if len(arm.msgs) != shape.k+shape.parity || arm.completeAt() != shape.k {
+		t.Fatalf("a %d B payload cut %s: %d frames completing at %d", len(wirePayload), shape, len(arm.msgs), arm.completeAt())
+	}
+	return arm
 }
 
 // q6CellFromEnv reads the cell's arms, knobs and payload from the environment and builds the wire
@@ -96,6 +125,20 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 			t.Fatalf("bad SEGMENT_A_PHASE_R %q", v)
 		}
 		c.phaseR = k // 0 = gossipsub-native pull-only: announce everything, push nothing.
+	}
+	// SEGMENT_WHOLE_PHASE_R=<r> puts the whole-message arm on phase forwarding too: a node pushes
+	// the message to max(0, r - holders) mesh peers, where holders are the mesh peers that sent an
+	// IDONTWANT for it, and sends an immediate IHAVE to the rest. Unset keeps stock eager push.
+	// 0 is pull-only. phasePubsubOpts' other knobs apply to it as they do to the phase arm
+	// (SEGMENT_PHASE_FIXED_BUDGET=1 pushes to r non-holders without the decay), and so does its
+	// MaxIHaveMessages of 4096: set SEGMENT_MAX_IHAVE_MESSAGES=10 to keep stock's limit.
+	c.wholePhaseR = -1
+	if v := os.Getenv("SEGMENT_WHOLE_PHASE_R"); v != "" {
+		k, err := strconv.Atoi(v)
+		if err != nil || k < 0 {
+			t.Fatalf("bad SEGMENT_WHOLE_PHASE_R %q", v)
+		}
+		c.wholePhaseR = k
 	}
 	// SEGMENT_STOP_PULL is the receiver-side decline-on-complete half of the coded-group
 	// byte-suppression design: once a node holds enough distinct segments
@@ -407,6 +450,34 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 		}
 		t.Logf("coded groups: Reed-Solomon code %s (descriptor version %d, at most %d chunks a group)", name, code, rsCodeMaxChunks(code))
 	}
+	// segment cuts a wire payload (compressed already, if the cell compresses first) into the
+	// segmented arms' frames and gives their segment size: K = SEGMENT_FIXED_COUNT frames, else
+	// SEGMENT_SIZE_BYTES ones, coded with SEGMENT_PARITY parity frames if set. build uses it for
+	// every message; TestSmallMessages for each of its own.
+	segment := func(t *testing.T, wirePayload []byte, slot primitives.Slot) (wireArm, int) {
+		var unit int
+		if fixedK > 0 {
+			unit = (len(wirePayload) + fixedK - 1) / fixedK
+		} else {
+			unit = segmentSizeBytes(t)
+		}
+		if parity > 0 {
+			return codedArm(t, wirePayload, unit, parity, sk, slot), unit
+		}
+		return segmentedArm(t, wirePayload, unit, sk, slot), unit
+	}
+	c.segment = segment
+	// segmentOne cuts a wire payload into one uncoded chunk, the phase arm's shape at
+	// SEGMENT_FIXED_COUNT=1, whatever this cell's cut: TestSmallMessages' votes when SMSG_SEG_KINDS
+	// names them beside a kind that segment cuts.
+	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm {
+		return segmentedArm(t, wirePayload, len(wirePayload), sk, slot)
+	}
+	// segmentShaped cuts a wire payload to a shape of its own, whatever this cell's cut:
+	// TestSmallMessages' kinds under SMSG_SEG_SHAPES.
+	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm {
+		return shapedArm(t, wirePayload, slot, shape, sk)
+	}
 	// build makes message m's wire forms and its segment size. Message 1 is the single-message
 	// cell's payload; each later message of a multi-message cell has its own content and slot,
 	// so the seen cache and the HAVE bitmaps treat it as new.
@@ -424,15 +495,8 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 		if compress {
 			wirePayload = snappy.Encode(nil, payload)
 		}
-		if fixedK > 0 {
-			unit = (len(wirePayload) + fixedK - 1) / fixedK
-		} else {
-			unit = segmentSizeBytes(t)
-		}
-		if parity > 0 {
-			return whole, codedArm(t, wirePayload, unit, parity, sk, slot), unit
-		}
-		return whole, segmentedArm(t, wirePayload, unit, sk, slot), unit
+		segs, unit = segment(t, wirePayload, slot)
+		return whole, segs, unit
 	}
 	// buildJoint codes message m's pair as one group (SEGMENT_PAIR=joint): a and b compressed
 	// apart, a padded to a whole number of frames, then K = 2·fixedK systematic frames (a's first)
@@ -494,6 +558,7 @@ func (c q6Cell) variant(t *testing.T, armName string, rate int, oneWay time.Dura
 		warm:            warm,
 		whole:           c.whole,
 		phaseR:          c.phaseR,
+		wholePhaseR:     c.wholePhaseR,
 		phaseRSource:    c.phaseRSource,
 		phaseRQuota:     c.phaseRQuota,
 		srcOfferPace:    time.Duration(c.srcOfferPaceMS) * time.Millisecond,

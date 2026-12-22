@@ -32,6 +32,9 @@ import (
 type phaseForwarding struct {
 	match  func(topic string) bool
 	degree int
+	// topicDegree, when set, gives the topics it accepts their own push degree in place of
+	// degree (WithPhaseTopicDegree).
+	topicDegree func(topic string) (int, bool)
 
 	// Source policy: what the *publisher* of a message does with the mesh peers it does not
 	// push to. The default -- announce to all of them immediately -- turns the source into
@@ -106,6 +109,10 @@ type phaseForwarding struct {
 	// connected topic peer, so a fast source spreads distinct frames over all its first-hop
 	// uplinks; the announce stays mesh-scoped.
 	srcConnections bool
+
+	// scopePull confines the per-message pull rules to the topics match accepts
+	// (WithPhaseScopedPull, scopedpull.go).
+	scopePull bool
 }
 
 // WithPhaseSourceConnections makes the publisher rank its own messages over every connected
@@ -880,12 +887,49 @@ func WithPhaseForwarding(match func(topic string) bool, degree int) Option {
 	}
 }
 
-// trim caps the mesh members of tosend at max(0, degree - knownHolders), removing the
-// over-budget ones and returning them, rank-ordered, so the caller can announce to them
-// instead. Peers outside the mesh set (direct and floodsub peers) are never trimmed.
-// fromSelf applies the source policy: it may widen the push (WidePush), and the caller
-// narrows or defers the returned announce list per srcMode; a held peer is never pushed.
+// WithPhaseTopicDegree gives the phase topics that fn accepts their own push degree in place
+// of WithPhaseForwarding's: a node pushes such a topic's message to max(0, degree - holders)
+// mesh peers and announces it to the rest. fn returns false for a topic that keeps the
+// node's degree, and a negative degree is ignored the same way. The publisher's overrides
+// (WithPhaseSourcePushDegree and the wide-push source policy) still take precedence, and the
+// proof guard (WithPhaseSelectFewestGuard) still compares against the node's degree. Apply it
+// after WithPhaseForwarding.
+func WithPhaseTopicDegree(fn func(topic string) (int, bool)) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("per-topic push degree requires a gossipsub router")
+		}
+		if gs.phaseForward == nil || fn == nil {
+			return fmt.Errorf("per-topic push degree needs phase forwarding (apply WithPhaseForwarding first) and a function")
+		}
+		gs.phaseForward.topicDegree = fn
+		return nil
+	}
+}
+
+// degreeFor is topic's push degree: its own (WithPhaseTopicDegree) or the node's.
+func (pf *phaseForwarding) degreeFor(topic string) int {
+	if pf.topicDegree != nil {
+		if d, ok := pf.topicDegree(topic); ok && d >= 0 {
+			return d
+		}
+	}
+	return pf.degree
+}
+
+// trim is trimTopic at the node's push degree, for callers that name no topic.
 func (pf *phaseForwarding) trim(gs *GossipSubRouter, mid string, csum checksum, gmap map[peer.ID]struct{}, tosend map[peer.ID]struct{}, fromSelf bool) []peer.ID {
+	return pf.trimTopic(gs, "", mid, csum, gmap, tosend, fromSelf)
+}
+
+// trimTopic caps the mesh members of tosend at max(0, degree - knownHolders), where degree
+// is topic's push degree (degreeFor), removing the over-budget ones and returning them,
+// rank-ordered, so the caller can announce to them instead. Peers outside the mesh set
+// (direct and floodsub peers) are never trimmed. fromSelf applies the source policy: it may
+// widen the push (WidePush), and the caller narrows or defers the returned announce list per
+// srcMode; a held peer is never pushed.
+func (pf *phaseForwarding) trimTopic(gs *GossipSubRouter, topic, mid string, csum checksum, gmap map[peer.ID]struct{}, tosend map[peer.ID]struct{}, fromSelf bool) []peer.ID {
 	holders := 0
 	if !pf.fixedBudget {
 		for p := range gmap {
@@ -896,7 +940,7 @@ func (pf *phaseForwarding) trim(gs *GossipSubRouter, mid string, csum checksum, 
 			}
 		}
 	}
-	degree := pf.degree
+	degree := pf.degreeFor(topic)
 	if fromSelf && pf.srcMode == PhaseSourceWidePush {
 		degree = pf.srcDegree
 	} else if fromSelf && pf.srcPushDegree > 0 {
@@ -1360,6 +1404,48 @@ func WithIWantDiscipline(window time.Duration) Option {
 		gs.iwantAsked = make(map[string]time.Time)
 		return nil
 	}
+}
+
+// WithIWantTopicWindow gives the topics that fn accepts their own ask wait in place of
+// WithIWantDiscipline's window. An id takes its topic's wait when an IHAVE that names it
+// reaches the ask decision. That wait then governs everything the window governs for the id:
+// how long an ask stays outstanding, when it may be repeated, and the retry timer. Ids of
+// other topics keep the node's window, and so do ids that another path asks before any IHAVE
+// names them. fn returns false for a topic that keeps the node's window, and a non-positive
+// wait is ignored the same way. It acts only together with WithIWantDiscipline.
+func WithIWantTopicWindow(fn func(topic string) (time.Duration, bool)) Option {
+	return func(ps *PubSub) error {
+		gs, ok := ps.rt.(*GossipSubRouter)
+		if !ok {
+			return fmt.Errorf("per-topic iwant window requires a gossipsub router")
+		}
+		if fn == nil {
+			return fmt.Errorf("per-topic iwant window needs a function")
+		}
+		gs.iwantTopicWin = fn
+		gs.iwantWin = make(map[string]time.Duration)
+		return nil
+	}
+}
+
+// noteIWantTopic records the ask wait of mid's topic before an ask decision, if the topic has
+// its own (WithIWantTopicWindow). The entry lives as long as mid's outstanding ask:
+// clearIWantAsked drops it once no ask for mid is recorded.
+func (gs *GossipSubRouter) noteIWantTopic(mid, topic string) {
+	if gs.iwantTopicWin == nil || gs.iwantAsked == nil {
+		return
+	}
+	if w, ok := gs.iwantTopicWin(topic); ok && w > 0 {
+		gs.iwantWin[mid] = w
+	}
+}
+
+// iwantWindowOf is mid's ask wait: its topic's (noteIWantTopic) or the node's window.
+func (gs *GossipSubRouter) iwantWindowOf(mid string) time.Duration {
+	if w, ok := gs.iwantWin[mid]; ok {
+		return w
+	}
+	return gs.iwantWindow
 }
 
 // WithIWantHedge lets a second IWANT for the same id go out once `after` has elapsed since
@@ -1958,7 +2044,7 @@ func (gs *GossipSubRouter) iwantAllowed(mid string, from peer.ID) bool {
 	if gs.iwantAsked == nil {
 		return true
 	}
-	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
 		elapsed := time.Since(at)
 		// Tail hedge: in the tail, a fresh announcer of an outstanding id is asked at once, up
 		// to the cap, never the same peer twice.
@@ -2001,7 +2087,7 @@ func (gs *GossipSubRouter) iwantAllowed(mid string, from peer.ID) bool {
 		}
 		gs.offerTried[mid][from] = time.Now()
 		m := mid
-		time.AfterFunc(gs.iwantWindow+5*time.Millisecond, func() {
+		time.AfterFunc(gs.iwantWindowOf(mid)+5*time.Millisecond, func() {
 			select {
 			case gs.p.eval <- func() { gs.retryOfferedPull(m) }:
 			case <-gs.p.ctx.Done():
@@ -2123,13 +2209,19 @@ func (gs *GossipSubRouter) clearIWantAsked() {
 		return
 	}
 	for mid, at := range gs.iwantAsked {
-		if time.Since(at) >= gs.iwantWindow {
+		if time.Since(at) >= gs.iwantWindowOf(mid) {
 			// Two-timer enforcement: expiry here just moves the discipline on; any open
 			// promise keeps running to its own deadline (promiseDue charges it there).
 			delete(gs.iwantAsked, mid)
 			if gs.iwantCount != nil {
 				delete(gs.iwantCount, mid)
 			}
+		}
+	}
+	// A topic's ask wait lives as long as its id's outstanding ask, however that ask ended.
+	for mid := range gs.iwantWin {
+		if _, ok := gs.iwantAsked[mid]; !ok {
+			delete(gs.iwantWin, mid)
 		}
 	}
 	// With pull memory, freed windows re-ask remembered announcers instead of waiting
@@ -2863,7 +2955,7 @@ func (gs *GossipSubRouter) retryOfferedPull(mid string) {
 	if gs.expiredID(mid) {
 		return // the group passed its lifetime (v0.5's D′)
 	}
-	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindow {
+	if at, ok := gs.iwantAsked[mid]; ok && time.Since(at) < gs.iwantWindowOf(mid) {
 		return // an ask is in flight; its own retry timer will fire
 	}
 	if gs.v05LastResort() {
@@ -3034,11 +3126,11 @@ func (gs *GossipSubRouter) redrivePulls() {
 
 // pullOutstandingLive sweeps expired entries and reports the live outstanding count.
 func (gs *GossipSubRouter) pullOutstandingLive() int {
-	window := gs.iwantWindow
-	if window <= 0 {
-		window = time.Second
-	}
 	for mid, at := range gs.pullOutstanding {
+		window := gs.iwantWindowOf(mid)
+		if window <= 0 {
+			window = time.Second
+		}
 		if time.Since(at) >= window {
 			delete(gs.pullOutstanding, mid)
 		}
