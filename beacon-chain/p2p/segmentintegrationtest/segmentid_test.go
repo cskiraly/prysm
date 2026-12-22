@@ -341,7 +341,17 @@ func structuredIDOpts() []pubsub.Option {
 			opts = append(opts, pubsub.WithHaveDispatch(cancel, attach))
 			// The dispatch ledger (pop and HAVE times per peer and frame) rides along: the horizon
 			// classes each duplicate by whether its sender could have cancelled it (§7c, after Q116).
-			opts = append(opts, pubsub.WithHaveLedger())
+			// SEGMENT_HAVE_LEDGER=off leaves it out. It is measurement only and never aged, so a
+			// many-slot cell that doesn't read it (TestSmallMessages; only horizon_test.go and
+			// delaysplit_test.go call HaveLedger) holds ~7 GB more live heap a slot at 1,000 nodes
+			// (as measured).
+			switch v := os.Getenv("SEGMENT_HAVE_LEDGER"); v {
+			case "":
+				opts = append(opts, pubsub.WithHaveLedger())
+			case "off":
+			default:
+				panic("bad SEGMENT_HAVE_LEDGER " + v + " (want off)")
+			}
 			// SEGMENT_HAVE_RAREST=1: the writer pops the rarest queued frame first (§7c D3).
 			if os.Getenv("SEGMENT_HAVE_RAREST") != "" {
 				opts = append(opts, pubsub.WithHaveRarestDispatch())
