@@ -19,6 +19,21 @@ func downlinkBytes(nw *simNetwork) []uint64 {
 	return out
 }
 
+// uplinkBytes is each node's uplink byte counter now: bytes enqueued less bytes dropped, what the node put
+// on the wire for every protocol, framing included. It is the upload that compares arms whose own
+// counters sit in different places (the fork's writer, seacast-go's chunk writes).
+func uplinkBytes(nw *simNetwork) []uint64 {
+	if nw == nil || nw.Sim == nil {
+		return nil
+	}
+	stats := nw.Sim.LinkStats()
+	out := make([]uint64, len(stats))
+	for i, s := range stats {
+		out[i] = s.Uplink.BytesEnqueued - s.Uplink.BytesDropped
+	}
+	return out
+}
+
 // socketBytes is each node's socket receive counter now: what its downlink handed it. downlinkBytes
 // counts at the queue's intake instead, so over an interval the two differ by the change in what
 // waits in the queue (more at the end than the start makes link rx the larger).

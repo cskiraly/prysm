@@ -184,8 +184,7 @@ func (r *smallSGAggRule) covered(c int, set []uint64) bool {
 }
 
 // smallSGAggregate is one node's aggregates type on its binding: payload-like chunks with the claim attached, and the
-// node's rule. aggSet gives a message's vote set (nil for an aggregate never sent), groupOf a group's message. linked
-// counts the binding's link notices (Linked) of each peer.
+// node's rule. aggSet gives a message's vote set (nil for an aggregate never sent), groupOf a group's message.
 type smallSGAggregate struct {
 	smallSGPayloadLike
 	rule    *smallSGAggRule
@@ -193,7 +192,6 @@ type smallSGAggregate struct {
 	aggSet  func(k int) *[]uint64
 	mu      sync.Mutex
 	told    map[peer.ID]map[seacast.GroupID]bool
-	linked  map[peer.ID]int
 }
 
 var (
@@ -203,7 +201,7 @@ var (
 
 func newSmallSGAggregate(rule *smallSGAggRule, groupOf map[seacast.GroupID]int, aggSet func(int) *[]uint64) *smallSGAggregate {
 	return &smallSGAggregate{smallSGPayloadLike: smallSGPayloadLike{smallSGTypeAggregate}, rule: rule, groupOf: groupOf,
-		aggSet: aggSet, told: map[peer.ID]map[seacast.GroupID]bool{}, linked: map[peer.ID]int{}}
+		aggSet: aggSet, told: map[peer.ID]map[seacast.GroupID]bool{}}
 }
 
 // Write is c as the payload's chunk, with the claim when p has not been told of c's group by this node; a held
@@ -274,25 +272,11 @@ func (a *smallSGAggregate) Told(g seacast.GroupID, p peer.ID) {
 	a.tell(p, g)
 }
 
-// Linked forgets what p was told: the claim goes with the next chunk of each group written to it. It counts the notice.
+// Linked forgets what p was told: the claim goes with the next chunk of each group written to it.
 func (a *smallSGAggregate) Linked(p peer.ID) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.told, p)
-	a.linked[p]++
-}
-
-// relinks is the link notices past each peer's first: an upper bound on the node's relinks (a LinkDown followed by a
-// LinkUp to the same peer), and exact at 0. The binding gives a notice at each new link to a peer, before its LinkUp,
-// and one when a message to the peer was not handed to Waggle, after which the link fails and comes up again.
-func (a *smallSGAggregate) relinks() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	n := 0
-	for _, c := range a.linked {
-		n += max(c-1, 0)
-	}
-	return n
 }
 
 // smallSGAggCommittee is message k's committee key under the aggregates' stagger: its slot's and committee's first

@@ -69,8 +69,8 @@ type q6Cell struct {
 	buildJoint      func(t *testing.T, m int) (wireArm, int)
 	build           func(t *testing.T, m int) (whole, segs wireArm, unit int)
 	segment         func(t *testing.T, wirePayload []byte, slot primitives.Slot) (wireArm, int)
-	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm
-	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm
+	segmentOne      func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm
+	segmentShaped   func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm
 }
 
 // groupShape is one kind's group under SMSG_SEG_SHAPES: k data chunks and parity coded ones.
@@ -82,16 +82,15 @@ func (s groupShape) String() string { return fmt.Sprintf("%d+%d", s.k, s.parity)
 // shape.k data chunks, each ceil(len / k) bytes, the last shorter, and shape.parity Reed-Solomon
 // ones (SEGMENT_RS_CODE) if more than 0. The unit follows the payload's own length, so a payload
 // that compression grew by a few bytes keeps its K. A payload too short for k chunks of one
-// unit fails the test: its group would have fewer. Each frame carries its structured prefix if
-// prefix is set (putStructuredPrefixes), whatever the cell's ids.
-func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey, prefix bool) wireArm {
+// unit fails the test: its group would have fewer.
+func shapedArm(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, sk bls.SecretKey) wireArm {
 	t.Helper()
 	unit := (len(wirePayload) + shape.k - 1) / shape.k
 	var arm wireArm
 	if shape.parity > 0 {
-		arm = codedArmPrefixed(t, wirePayload, unit, shape.parity, slot, prefix)
+		arm = codedArm(t, wirePayload, unit, shape.parity, sk, slot)
 	} else {
-		arm = segmentedArmPrefixed(t, wirePayload, unit, sk, slot, prefix)
+		arm = segmentedArm(t, wirePayload, unit, sk, slot)
 	}
 	if len(arm.msgs) != shape.k+shape.parity || arm.completeAt() != shape.k {
 		t.Fatalf("a %d B payload cut %s: %d frames completing at %d", len(wirePayload), shape, len(arm.msgs), arm.completeAt())
@@ -471,16 +470,14 @@ func q6CellFromEnv(t *testing.T) q6Cell {
 	c.segment = segment
 	// segmentOne cuts a wire payload into one uncoded chunk, the phase arm's shape at
 	// SEGMENT_FIXED_COUNT=1, whatever this cell's cut: TestSmallMessages' votes when SMSG_SEG_KINDS
-	// names them beside a kind that segment cuts. Both put each frame's structured prefix on it if
-	// prefix is set, whatever the cell's ids: SMSG_SG_KINDS' frames, whose group seacast-go reads
-	// from it, need it beside the whole arm too.
-	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot, prefix bool) wireArm {
-		return segmentedArmPrefixed(t, wirePayload, len(wirePayload), sk, slot, prefix)
+	// names them beside a kind that segment cuts.
+	c.segmentOne = func(t *testing.T, wirePayload []byte, slot primitives.Slot) wireArm {
+		return segmentedArm(t, wirePayload, len(wirePayload), sk, slot)
 	}
 	// segmentShaped cuts a wire payload to a shape of its own, whatever this cell's cut:
 	// TestSmallMessages' kinds under SMSG_SEG_SHAPES.
-	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape, prefix bool) wireArm {
-		return shapedArm(t, wirePayload, slot, shape, sk, prefix)
+	c.segmentShaped = func(t *testing.T, wirePayload []byte, slot primitives.Slot, shape groupShape) wireArm {
+		return shapedArm(t, wirePayload, slot, shape, sk)
 	}
 	// build makes message m's wire forms and its segment size. Message 1 is the single-message
 	// cell's payload; each later message of a multi-message cell has its own content and slot,
