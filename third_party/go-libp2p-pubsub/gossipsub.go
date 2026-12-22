@@ -2486,7 +2486,12 @@ func (gs *GossipSubRouter) doSendRPC(rpc *RPC, p peer.ID, q *rpcQueue, urgent bo
 	}
 	// An IWANT answer is exempt from the dispatch-time cancel and projection (havebitmap.go):
 	// the asker proved it lacks the frame after any bitmap it sent.
-	rpc.solicited = gs.sendingSolicited
+	// Written only when it changes: a publish RPC goes to every peer as one object, and the
+	// queues it already sits in read the flag on their writers' goroutines. It is always false
+	// there; only an answer, built for its one peer, sets it.
+	if rpc.solicited != gs.sendingSolicited {
+		rpc.solicited = gs.sendingSolicited
+	}
 	var err error
 	switch {
 	case urgent:
